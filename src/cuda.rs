@@ -1,0 +1,338 @@
+//! Direct launches for the T4 backend. Each worker owns one context and cuBLAS handle.
+use cudarc::{
+    cublas::{
+        self, CudaBlas, Gemm, GemmConfig,
+        sys::cublasOperation_t::{CUBLAS_OP_N, CUBLAS_OP_T},
+    },
+    driver::{self, CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg},
+    nvrtc::{self, CompileOptions},
+};
+use half::f16;
+use std::sync::Arc;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum CudaError {
+    #[error("missing CUDA driver, NVRTC or cuBLAS shared library")]
+    MissingLibrary,
+    #[error("unsupported compute capability {0:?}")]
+    Unsupported((i32, i32)),
+    #[error(transparent)]
+    Driver(#[from] driver::result::DriverError),
+    #[error(transparent)]
+    Blas(#[from] cublas::result::CublasError),
+    #[error(transparent)]
+    Compiler(#[from] nvrtc::result::NvrtcError),
+    #[error(transparent)]
+    Kernel(#[from] nvrtc::CompileError),
+    #[error("invalid shape, device, or page mapping")]
+    Layout,
+    #[error("GPU buffer guard overwritten")]
+    Guard,
+}
+
+#[derive(Debug)]
+pub struct Versions {
+    pub driver: i32,
+    pub nvrtc: (i32, i32),
+    pub cublas: i32,
+}
+
+pub struct Cuda {
+    stream: Arc<CudaStream>,
+    blas: CudaBlas,
+    attention: CudaFunction,
+    square: CudaFunction,
+}
+
+#[derive(Clone, Copy)]
+pub struct Attention<'a> {
+    pub dim: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub block: usize,
+    pub tables: &'a [&'a [u32]],
+    /// (sequence index, last visible logical position) for each packed query.
+    pub rows: &'a [(usize, u32)],
+}
+
+impl Attention<'_> {
+    fn pack(&self, queries: usize, cache: usize) -> Result<(Vec<u32>, Vec<u32>), CudaError> {
+        let Self {
+            dim,
+            heads,
+            kv_heads,
+            block,
+            tables,
+            rows,
+        } = *self;
+        if !matches!(dim, 64 | 128)
+            || !(1..=65535).contains(&heads)
+            || kv_heads == 0
+            || !heads.is_multiple_of(kv_heads)
+            || block == 0
+            || rows.is_empty()
+            || rows.len().checked_mul(dim * heads) != Some(queries)
+            || [queries, cache, block]
+                .iter()
+                .any(|&n| n > u32::MAX as usize)
+        {
+            return Err(CudaError::Layout);
+        }
+        let stride = block.checked_mul(dim * kv_heads).ok_or(CudaError::Layout)?;
+        if !cache.is_multiple_of(stride) {
+            return Err(CudaError::Layout);
+        }
+        let mut offsets = Vec::with_capacity(tables.len());
+        let mut pages = Vec::new();
+        for table in tables {
+            if pages
+                .len()
+                .checked_add(table.len())
+                .is_none_or(|n| n > u32::MAX as usize)
+                || table.iter().any(|&id| id as usize >= cache / stride)
+            {
+                return Err(CudaError::Layout);
+            }
+            offsets.push(pages.len() as u32);
+            pages.extend_from_slice(table);
+        }
+        let mut packed = Vec::with_capacity(rows.len() * 2);
+        for &(sequence, end) in rows {
+            // Validate against this sequence before indexing the flattened page tables.
+            if end == u32::MAX
+                || tables
+                    .get(sequence)
+                    .is_none_or(|t| end as usize / block >= t.len())
+            {
+                return Err(CudaError::Layout);
+            }
+            packed.extend([offsets[sequence], end]);
+        }
+        Ok((pages, packed))
+    }
+}
+
+impl Cuda {
+    pub fn new(ordinal: usize) -> Result<Self, CudaError> {
+        // SAFETY: probe the same trusted system libraries that cudarc will load.
+        if !unsafe {
+            driver::sys::is_culib_present()
+                && cublas::sys::is_culib_present()
+                && nvrtc::sys::is_culib_present()
+        } {
+            return Err(CudaError::MissingLibrary);
+        }
+        let context = CudaContext::new(ordinal)?;
+        let sm = context.compute_capability()?;
+        if sm < (7, 5) {
+            return Err(CudaError::Unsupported(sm));
+        }
+        let stream = context.new_stream()?;
+        let blas = CudaBlas::new(stream.clone())?;
+        let opts = CompileOptions {
+            arch: Some("compute_75"),
+            include_paths: vec![
+                std::env::var("CUDA_INCLUDE_DIR")
+                    .unwrap_or_else(|_| "/usr/local/cuda/include".into()),
+            ],
+            ..Default::default()
+        };
+        let ptx = nvrtc::compile_ptx_with_opts(include_str!("../kernels/phase0.cu"), opts)?;
+        let module = context.load_module(ptx)?;
+        Ok(Self {
+            stream,
+            blas,
+            attention: module.load_function("paged_gqa")?,
+            square: module.load_function("square")?,
+        })
+    }
+    pub fn stream(&self) -> &Arc<CudaStream> {
+        &self.stream
+    }
+    pub fn versions(&self) -> Result<Versions, CudaError> {
+        let (mut driver, mut major, mut minor, mut cublas) = (0, 0, 0, 0);
+        // SAFETY: all output parameters point to live integers and the handle belongs to self.
+        unsafe {
+            driver::sys::cuDriverGetVersion(&mut driver).result()?;
+            nvrtc::sys::nvrtcVersion(&mut major, &mut minor).result()?;
+            cublas::sys::cublasGetVersion_v2(*self.blas.handle(), &mut cublas).result()?;
+        }
+        Ok(Versions {
+            driver,
+            nvrtc: (major, minor),
+            cublas,
+        })
+    }
+
+    /// `Y = X W^T` for row-major `X[m,k]` and checkpoint weights `W[n,k]`.
+    pub fn linear(
+        &self,
+        x: &CudaSlice<f16>,
+        w: &CudaSlice<f16>,
+        width: usize,
+    ) -> Result<CudaSlice<f16>, CudaError> {
+        if width == 0
+            || [x, w].iter().any(|a| {
+                a.is_empty()
+                    || !a.len().is_multiple_of(width)
+                    || !Arc::ptr_eq(a.stream(), &self.stream)
+            })
+        {
+            return Err(CudaError::Layout);
+        }
+        let dim = |v: usize| i32::try_from(v).map_err(|_| CudaError::Layout);
+        let (m, n, k) = (dim(x.len() / width)?, dim(w.len() / width)?, dim(width)?);
+        let len = (m as usize)
+            .checked_mul(n as usize)
+            .filter(|&v| v <= isize::MAX as usize / 2)
+            .ok_or(CudaError::Layout)?;
+        let mut out = self.stream.alloc_zeros::<f16>(len)?;
+        // cuBLAS sees column-major Y^T = W X^T.
+        let cfg = GemmConfig {
+            transa: CUBLAS_OP_T,
+            transb: CUBLAS_OP_N,
+            m: n,
+            n: m,
+            k,
+            alpha: f16::ONE,
+            beta: f16::ZERO,
+            lda: k,
+            ldb: k,
+            ldc: n,
+        };
+        // SAFETY: extents were checked above, output is disjoint and all use the handle's stream.
+        unsafe { self.blas.gemm(cfg, w, x, &mut out)? };
+        Ok(out)
+    }
+
+    /// Validation path for pre-populated paged KV. Copies probes back for comparison.
+    pub fn attention(
+        &self,
+        layout: Attention<'_>,
+        q: &[f16],
+        k: &[f16],
+        v: &[f16],
+    ) -> Result<Vec<f32>, CudaError> {
+        if k.len() != v.len() {
+            return Err(CudaError::Layout);
+        }
+        let (pages, packed) = layout.pack(q.len(), k.len())?;
+        let stream = &self.stream;
+        let query = stream.clone_htod(q)?;
+        let keys = stream.clone_htod(k)?;
+        let values = stream.clone_htod(v)?;
+        let tables = stream.clone_htod(&pages)?;
+        let rows = stream.clone_htod(&packed)?;
+        let mut output = stream.alloc_zeros::<f32>(q.len() + 32)?;
+        let block = layout.block as u32;
+        let groups = layout.kv_heads as u32;
+        let cfg = LaunchConfig {
+            grid_dim: (layout.rows.len() as u32, layout.heads as u32, 1),
+            block_dim: (layout.dim as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: pack checked every page and row against its pool and dim is 64 or 128.
+        unsafe {
+            stream
+                .launch_builder(&self.attention)
+                .arg(&query)
+                .arg(&keys)
+                .arg(&values)
+                .arg(&tables)
+                .arg(&rows)
+                .arg(&block)
+                .arg(&groups)
+                .arg(&mut output)
+                .launch(cfg)?
+        };
+        let mut result = stream.clone_dtoh(&output)?;
+        stream.synchronize()?;
+        if result[q.len()..].iter().any(|&v| v != 0.) {
+            return Err(CudaError::Guard);
+        }
+        result.truncate(q.len());
+        Ok(result)
+    }
+
+    /// Exercise independent reads and fence both before overwriting their shared input.
+    pub fn check_readers(&self) -> Result<(), CudaError> {
+        let input = (0..1025).map(|v| v as f32).collect::<Vec<_>>();
+        let mut source = self.stream.clone_htod(&input)?;
+        let ready = self.stream.record_event(None)?;
+        let n = input.len() as u32;
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            let stream = self.stream.context().new_stream()?;
+            stream.wait(&ready)?;
+            let mut out = stream.alloc_zeros::<f32>(input.len() + 32)?;
+            // SAFETY: square checks i < n, source and destination have at least n elements.
+            unsafe {
+                stream
+                    .launch_builder(&self.square)
+                    .arg(&source)
+                    .arg(&mut out)
+                    .arg(&n)
+                    .launch(LaunchConfig::for_num_elems(n))?
+            };
+            results.push((stream.record_event(None)?, out));
+        }
+        for (done, _) in &results {
+            self.stream.wait(done)?
+        }
+        self.stream.memset_zeros(&mut source)?;
+        self.stream.synchronize()?;
+        for (_, out) in results {
+            let host = self.stream.clone_dtoh(&out)?;
+            if host[..input.len()]
+                .iter()
+                .zip(&input)
+                .any(|(&v, &x)| v != x * x)
+                || host[input.len()..].iter().any(|&v| v != 0.)
+            {
+                return Err(CudaError::Guard);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_tables_do_not_spill_into_neighbors() {
+        let a = Attention {
+            dim: 64,
+            heads: 14,
+            kv_heads: 2,
+            block: 16,
+            tables: &[&[1], &[0]],
+            rows: &[(0, 15), (1, 0)],
+        };
+        let q = 2 * 14 * 64;
+        let cache = 2 * 16 * 2 * 64;
+        assert_eq!(a.pack(q, cache).unwrap(), (vec![1, 0], vec![0, 15, 1, 0]));
+        for rows in [
+            [(0, 16), (1, 0)],
+            [(1, 16), (1, 0)],
+            [(2, 0), (0, 0)],
+            [(0, u32::MAX), (0, 0)],
+        ] {
+            assert!(Attention { rows: &rows, ..a }.pack(q, cache).is_err());
+        }
+        assert!(
+            Attention {
+                tables: &[&[2], &[1]],
+                ..a
+            }
+            .pack(q, cache)
+            .is_err()
+        );
+        assert!(Attention { block: 0, ..a }.pack(q, cache).is_err());
+        assert!(Attention { kv_heads: 3, ..a }.pack(q, cache).is_err());
+        assert!(a.pack(q, cache - 1).is_err());
+        assert!(a.pack(q - 1, cache).is_err());
+    }
+}

@@ -1,0 +1,8 @@
+/target/
+.DS_Store
+*.safetensors
+__pycache__/
+.venv/
+/models/
+.env
+.env.local
