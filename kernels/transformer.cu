@@ -1,16 +1,17 @@
 #include <cuda_fp16.h>
 
 extern "C" __global__ void embedding(const unsigned *ids, const half *weights,
-                                     unsigned width, half *out) {
+                                     unsigned vocab, unsigned width, half *out) {
     const unsigned row = blockIdx.x;
+    if (ids[row] >= vocab) return;
     const size_t offset = size_t(ids[row]) * width;
     for (unsigned i = threadIdx.x; i < width; i += blockDim.x)
         out[row * width + i] = weights[offset + i];
 }
 
 // One block per token. Round the normalized activation before scaling, like Qwen2.
-extern "C" __global__ void rms_norm(const half *x, const half *weight, unsigned width,
-                                    float epsilon, half *out) {
+static __device__ void normalize(const half *x, const half *weight, unsigned width,
+                                 float epsilon, half *out) {
     __shared__ float sums[256];
     const unsigned lane = threadIdx.x, start = blockIdx.x * width;
     float total = 0.f;
@@ -27,6 +28,19 @@ extern "C" __global__ void rms_norm(const half *x, const half *weight, unsigned 
     const float scale = rsqrtf(sums[0] / width + epsilon);
     for (unsigned i = lane; i < width; i += blockDim.x)
         out[start + i] = __hmul(__float2half_rn(__half2float(x[start + i]) * scale), weight[i]);
+}
+
+extern "C" __global__ void rms_norm(const half *x, const half *weight, unsigned width,
+                                    float epsilon, half *out) {
+    normalize(x, weight, width, epsilon, out);
+}
+
+extern "C" __global__ void residual_norm(half *x, const half *y, const half *weight, unsigned width,
+                                         float epsilon, half *out) {
+    const unsigned start = blockIdx.x * width;
+    for (unsigned i = threadIdx.x; i < width; i += blockDim.x)
+        x[start + i] = __hadd(x[start + i], y[start + i]);
+    normalize(x, weight, width, epsilon, out);
 }
 
 // The addend is either one bias row or a full residual.

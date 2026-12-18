@@ -17,6 +17,7 @@ pub(super) struct Counters {
 pub(super) async fn report(State(a): State<Shared>) -> String {
     let m = a.client.metrics();
     let p = m.pages;
+    let e = &m.execution;
     let c = &a.counters;
     let mut output = String::with_capacity(1500);
     macro_rules! emit {
@@ -65,7 +66,27 @@ pub(super) async fn report(State(a): State<Shared>) -> String {
         backpressure_total = m.stalled,
         gap_misses_total = m.gap_misses,
         steps_total = m.steps,
+        direct_steps_total = e.direct,
+        graph_replays_total = e.graph_replays,
+        graph_fallbacks_total = e.graph_fallbacks,
+        graphs = e.captures,
+        graph_capture_failures_total = e.capture_failures,
+        graph_capture_seconds = e.capture_time.as_secs_f64(),
+        graph_memory_delta_bytes = e.graph_bytes,
+        pinned_host_bytes = e.pinned_bytes,
+        workspace_bytes = e.workspace_bytes,
+        previews_total = e.prepared,
+        previews_reused_total = e.reused,
+        previews_rebuilt_total = e.rebuilt,
+        overlapping_steps_total = e.overlapped,
+        planning_seconds_total = e.planning.as_secs_f64(),
+        preview_seconds_total = e.preview.as_secs_f64(),
+        gpu_wait_seconds_total = e.wait.as_secs_f64(),
+        commit_seconds_total = e.commit.as_secs_f64(),
     );
+    for (name, ms) in &e.device_ms {
+        let _ = writeln!(output, "vulk_device_{name}_seconds_total {}", ms / 1000.);
+    }
     for (name, times) in [
         ("ttft", &m.ttft),
         ("itl", &m.itl),

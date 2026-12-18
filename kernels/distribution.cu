@@ -1,6 +1,45 @@
 // Rows use 12 words: temperature, k, p, repetition, frequency, presence,
 // uniform draw, alternatives, history offset, prompt, generated, banned counts.
 using Rank = unsigned long long;
+static __device__ Rank pack_score(float x, unsigned id) {
+    unsigned bits = __float_as_uint(x == 0.f ? 0.f : x);
+    bits = x < 0 ? ~bits : bits ^ 0x80000000u;
+    return ((Rank)bits << 32) | ~id;
+}
+
+// Zero denotes a masked entry. All ones propagates a nonfinite legal score.
+static __device__ Rank best_in_block(Rank x) {
+    __shared__ Rank winners[8];
+    const unsigned t = threadIdx.x;
+    for (unsigned d = 16; d; d >>= 1) x = max(x, __shfl_down_sync(0xffffffff, x, d));
+    if ((t & 31) == 0) winners[t / 32] = x;
+    __syncthreads();
+    if (t < 32) {
+        x = t < 8 ? winners[t] : 0;
+        for (unsigned d = 16; d; d >>= 1) x = max(x, __shfl_down_sync(0xffffffff, x, d));
+    }
+    return x;
+}
+
+extern "C" __global__ void greedy_tiles(const half *logits, const unsigned char *legal,
+                                        unsigned vocab, Rank *tiles) {
+    Rank winner = 0;
+    for (unsigned i = blockIdx.x * 256 + threadIdx.x; i < vocab; i += gridDim.x * 256) {
+        if (legal[i]) {
+            float x = __half2float(logits[size_t(blockIdx.y) * vocab + i]);
+            winner = isfinite(x) ? max(winner, pack_score(x, i)) : ~0ull;
+        }
+    }
+    winner = best_in_block(winner);
+    if (!threadIdx.x) tiles[blockIdx.y * gridDim.x + blockIdx.x] = winner;
+}
+
+extern "C" __global__ void greedy_finish(const Rank *tiles, unsigned count, unsigned *out) {
+    Rank x = threadIdx.x < count ? tiles[blockIdx.x * count + threadIdx.x] : 0;
+    x = best_in_block(x);
+    if (!threadIdx.x) out[blockIdx.x] = x == ~0ull ? ~0u : ~(unsigned)x;
+}
+
 static __device__ float rank_value(Rank key) {
     unsigned hi = key >> 32;
     return __uint_as_float(hi & 0x80000000u ? hi ^ 0x80000000u : ~hi);
@@ -37,9 +76,12 @@ extern "C" __global__ void rank_tiles(const half *logits, const unsigned char *l
         if (flags) x = x > 0 ? x / penalty : x * penalty;
         if (n) x -= __fadd_rn(__fmul_rn(__uint_as_float(p[4]), (float)n), __uint_as_float(p[5]));
         if (!isfinite(x)) atomicExch(bad + r, 1u);
-        unsigned bits = __float_as_uint(x == 0.f ? 0.f : x);
-        bits = x < 0 ? ~bits : bits ^ 0x80000000u;
-        key = ((Rank)bits << 32) | ~i;
+        key = pack_score(x,i);
+    }
+    if (p[1] == 1) {
+        key = best_in_block(key);
+        if (!t) keys[r * pitch + i] = key;
+        return;
     }
     tile[t] = key;
     __syncthreads();
@@ -139,7 +181,8 @@ extern "C" __global__ void sample_ranked(const Rank *keys, const unsigned *param
         unsigned i = t ? t - 1 : chosen;
         Rank key = i < retained ? keys[i] : 0;
         out[2 * t] = ~(unsigned)key;
-        out[2 * t + 1] = __float_as_uint(
-            key ? (float)(((double)rank_value(key) - peak) / temp - log(denom)) : 0.f);
+        if (words > 1)
+            out[2 * t + 1] = __float_as_uint(
+                key ? (float)(((double)rank_value(key) - peak) / temp - log(denom)) : 0.f);
     }
 }

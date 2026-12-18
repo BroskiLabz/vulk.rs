@@ -9,13 +9,15 @@ use std::{
 use tokio::{net::TcpListener, sync::oneshot};
 use vulk::{
     cuda::Cuda,
-    engine::{Engine, EngineConfig},
+    engine::{Engine, EngineConfig, ExecutionOptions, Profiling},
     server,
 };
 
 const USAGE: &str =
     "vulk-server --model DIR [--model-name NAME] [--host IP] [--port N] [--device N]
     [--context N] [--max-active N] [--max-batch-tokens N] [--max-waiting N]
+    [--execution auto|direct] [--cuda-graphs on|off] [--overlap on|off]
+    [--profile off|summary|detailed]
 Defaults to 127.0.0.1 port 8000. Set VULK_API_KEY for bearer authentication.
 A non-loopback listener requires an API key and a trusted TLS terminator.";
 
@@ -25,6 +27,7 @@ struct Options {
     addr: SocketAddr,
     device: usize,
     config: EngineConfig,
+    execution: ExecutionOptions,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Box<dyn Error>> {
@@ -34,12 +37,38 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Box<
     let mut port = 8000;
     let mut device = 0;
     let mut config = EngineConfig::default();
+    let mut execution = ExecutionOptions::optimized();
+    let mut graphs = None;
+    let mut overlap = None;
+    let mut profile = Profiling::Off;
+    let toggle = |s: &str| match s {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(USAGE),
+    };
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
             return Ok(None);
         }
         let val = args.next().ok_or(USAGE)?;
         match flag.as_str() {
+            "--execution" => {
+                execution = match val.as_str() {
+                    "auto" => ExecutionOptions::optimized(),
+                    "direct" => ExecutionOptions::default(),
+                    _ => return Err(USAGE.into()),
+                }
+            }
+            "--cuda-graphs" => graphs = Some(toggle(&val)?),
+            "--overlap" => overlap = Some(toggle(&val)?),
+            "--profile" => {
+                profile = match val.as_str() {
+                    "off" => Profiling::Off,
+                    "summary" => Profiling::Summary,
+                    "detailed" => Profiling::Detailed,
+                    _ => return Err(USAGE.into()),
+                }
+            }
             "--model" => dir = Some(PathBuf::from(val)),
             "--model-name" => name = Some(val),
             "--host" => host = val.parse()?,
@@ -57,7 +86,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Box<
         .or_else(|| dir.file_name()?.to_str().map(String::from))
         .filter(|v| !v.is_empty() && v.len() <= 128 && !v.chars().any(char::is_control))
         .ok_or("invalid model name")?;
+    execution.graphs = graphs.unwrap_or(execution.graphs);
+    execution.overlap = overlap.unwrap_or(execution.overlap);
+    execution.profile = profile;
     Ok(Some(Options {
+        execution,
         dir,
         name,
         addr: SocketAddr::new(host, port),
@@ -98,8 +131,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .name("vulk-inference".into())
         .spawn(move || -> Result<(), String> {
             let gpu = Cuda::new(opts.device).map_err(|e| e.to_string())?;
-            let mut engine =
-                Engine::load(&gpu, &opts.dir, opts.config).map_err(|e| e.to_string())?;
+            let mut engine = Engine::load_with(&gpu, &opts.dir, opts.config, opts.execution)
+                .map_err(|e| e.to_string())?;
             ready
                 .send(engine.client())
                 .map_err(|_| "startup cancelled")?;
@@ -143,10 +176,23 @@ fn options_are_strict() {
         "--port",
         "--model x --port 70000",
         "--model x --device -1",
+        "--model x --execution bad",
+        "--model x --cuda-graphs true",
+        "--model x --overlap auto",
+        "--model x --profile none",
     ] {
         assert!(parse(args.split_whitespace().map(String::from)).is_err());
     }
     assert!(parse(["--help".into()].into_iter()).unwrap().is_none());
+    let e = parse(
+        "--model m --overlap off --execution auto --cuda-graphs off --profile summary"
+            .split_whitespace()
+            .map(String::from),
+    )
+    .unwrap()
+    .unwrap()
+    .execution;
+    assert!(e.fused && !e.graphs && !e.overlap && e.profile == Profiling::Summary);
     let args = "--model /tmp/m --model-name demo --host 127.0.0.1 --port 0 --device 2 \
                 --context 512 --max-active 3 --max-batch-tokens 5 --max-waiting 8";
     let opts = parse(args.split_whitespace().map(String::from))

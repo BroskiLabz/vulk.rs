@@ -242,35 +242,87 @@ fn packed_isolation() -> Result<(), Box<dyn Error>> {
         let ids: Vec<u32> = serde_json::from_value(fixture["tokens"].clone())?;
         let bytes = fs::read(path.join(format!("forward-{size}.safetensors")))?;
         let data = SafeTensors::deserialize(&bytes)?;
-        let (mut model, pages) = Qwen2::pooled(&gpu, &dir, Config::load(&dir)?, 4096, 4, Some(13))?;
-        assert_eq!(pages, 13);
-        let mut b = Batch::default();
-        b.push(&[1], 0, [13], true)?;
-        assert!(model.packed(&b).is_err());
-        let mut baseline = None;
-        for neighbour in [12, 345] {
-            b.clear();
-            b.push(&ids[..16], 0, [8], false)?;
-            b.push(&ids[..32], 0, [4, 1], false)?;
-            b.push(&[neighbour; 12], 0, [6], false)?;
-            assert!(model.packed(&b)?.is_none());
-            b.clear();
-            b.push(&ids[16..17], 16, [8, 3], true)?;
-            b.push(&[neighbour; 6], 12, [6, 9], false)?;
-            b.push(&ids[32..33], 32, [4, 1, 7], true)?;
-            b.push(&ids[..31], 0, [10, 0], true)?;
-            let logits = stream.clone_dtoh(&model.packed(&b)?.unwrap())?;
+        let required = ids.len().div_ceil(crate::model::cache::BLOCK) as u32;
+        for options in [ExecutionOptions::default(), ExecutionOptions::optimized()] {
             stream.synchronize()?;
-            for (n, row) in [17, 33, 31]
-                .into_iter()
-                .zip(logits.as_chunks::<151936>().0.iter())
-            {
-                common::compare_logits(&data, &format!("length_{n}"), row, 0.35, 0.03);
+            let (mut model, pages) = Qwen2::pooled(
+                &gpu,
+                &dir,
+                Config::load(&dir)?,
+                4096,
+                4,
+                Some(required),
+                options,
+            )?;
+            assert_eq!(pages, required);
+            let mut b = Batch::default();
+            b.push(&[1], 0, [pages], true)?;
+            assert!(model.packed(&b).is_err());
+            let mut baseline = None;
+            for neighbour in [12, 345] {
+                b.clear();
+                b.push(&ids[..16], 0, [8], false)?;
+                b.push(&ids[..32], 0, [4, 1], false)?;
+                b.push(&[neighbour; 12], 0, [6], false)?;
+                assert!(model.packed(&b)?.is_none());
+                b.clear();
+                b.push(&ids[16..17], 16, [8, 3], true)?;
+                b.push(&[neighbour; 6], 12, [6, 9], false)?;
+                b.push(&ids[32..33], 32, [4, 1, 7], true)?;
+                b.push(&ids[..31], 0, [10, 0], true)?;
+                let logits = stream.clone_dtoh(&model.packed(&b)?.unwrap())?;
+                stream.synchronize()?;
+                for (n, row) in [17, 33, 31]
+                    .into_iter()
+                    .zip(logits.as_chunks::<151936>().0.iter())
+                {
+                    common::compare_logits(&data, &format!("length_{n}"), row, 0.35, 0.03);
+                }
+                if let Some(prev) = baseline.take() {
+                    assert_eq!(logits, prev);
+                }
+                baseline = Some(logits);
             }
-            if let Some(prev) = baseline.take() {
-                assert_eq!(logits, prev);
+            if options.fused {
+                let bytes = fs::read(path.join(format!("decode-{size}.safetensors")))?;
+                let reference = SafeTensors::deserialize(&bytes)?;
+                let ends: Vec<usize> = serde_json::from_value(fixture["boundaries"].clone())?;
+                let mut start = 0;
+                for end in ends {
+                    b.clear();
+                    b.push(
+                        &ids[start..end],
+                        start,
+                        0..end.div_ceil(crate::model::cache::BLOCK) as u32,
+                        true,
+                    )?;
+                    let logits = stream.clone_dtoh(&model.packed(&b)?.unwrap())?;
+                    stream.synchronize()?;
+                    common::compare_logits(
+                        &reference,
+                        &format!("cached_{end}"),
+                        &logits,
+                        0.55,
+                        0.025,
+                    );
+                    start = end;
+                }
+                let w = &model.workspace;
+                for i in [0, model.layers.len() / 2, model.layers.len() - 1] {
+                    for (kind, buf) in [("k", &w.cache[i].k), ("v", &w.cache[i].v)] {
+                        let data = stream.clone_dtoh(&buf.slice(w.layout.range(0, ids.len())?))?;
+                        stream.synchronize()?;
+                        common::compare(
+                            &reference,
+                            &format!("{kind}_{i}"),
+                            &data,
+                            ids.len(),
+                            0.15,
+                            0.015,
+                        );
+                    }
+                }
             }
-            baseline = Some(logits);
         }
     }
     Ok(())

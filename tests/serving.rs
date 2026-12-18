@@ -35,15 +35,20 @@ fn models() -> Result<PathBuf, Box<dyn Error>> {
 #[ignore = "opt-in sustained T4 exercise"]
 fn serving_soak() -> Result<(), Box<dyn Error>> {
     let gpu = Cuda::new(0)?;
-    let dir = models()?.join("0.5B");
-    let mut e = Engine::load(
+    let model = std::env::var("VULK_SOAK_MODEL").unwrap_or_else(|_| "0.5B".into());
+    let pages = std::env::var("VULK_SOAK_PAGES")
+        .unwrap_or_else(|_| "32".into())
+        .parse::<u32>()?;
+    let dir = models()?.join(&model);
+    let mut e = Engine::load_with(
         &gpu,
         &dir,
         EngineConfig {
             max_active: 8,
-            pages: Some(32),
+            pages: Some(pages),
             ..Default::default()
         },
+        vulk::engine::ExecutionOptions::optimized(),
     )?;
     let c = e.client();
     let duration = Duration::from_secs(
@@ -85,7 +90,7 @@ fn serving_soak() -> Result<(), Box<dyn Error>> {
         }
         let m = e.metrics();
         assert_eq!(m.pages.live + m.pages.reserved + m.waiting, 0);
-        assert_eq!(m.pages.idle + m.pages.free, 32);
+        assert_eq!(m.pages.idle + m.pages.free, pages as usize);
         rounds += 1;
         if rounds >= 3 {
             let now = free();
@@ -105,6 +110,14 @@ fn serving_soak() -> Result<(), Box<dyn Error>> {
             }
         }
     }
+    let stats = e.metrics();
+    assert!(stats.execution.graph_replays > 0 && stats.execution.overlapped > 0);
+    assert_eq!(stats.completed, rounds * 8);
+    assert_eq!(stats.cancelled + stats.failed + stats.rejected, 0);
+    println!(
+        "{model} pages {pages} preemptions {} IDs {} {:?}",
+        stats.preemptions, stats.committed, stats.execution
+    );
     println!(
         "elapsed {:?} rounds {rounds} free at warmup {baseline:?} minimum {low} final {}",
         start.elapsed(),

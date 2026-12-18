@@ -36,10 +36,21 @@ impl Greedy {
         logits: CudaView<'_, f16>,
         host: &mut [u32],
     ) -> Result<(), CudaError> {
+        let result = self.enqueue(gpu, logits, host.len())?;
+        gpu.stream.memcpy_dtoh(&result, host)?;
+        gpu.stream.synchronize()?;
+        Ok(())
+    }
+    pub(super) fn enqueue(
+        &mut self,
+        gpu: &Cuda,
+        logits: CudaView<'_, f16>,
+        count: usize,
+    ) -> Result<CudaView<'_, u32>, CudaError> {
         let n = self.legal.len() as u32;
-        if host.is_empty()
-            || host.len() > self.result.len()
-            || logits.len() != self.legal.len() * host.len()
+        if count == 0
+            || count > self.result.len()
+            || logits.len() != self.legal.len() * count
             || !Arc::ptr_eq(logits.stream(), &gpu.stream)
             || !Arc::ptr_eq(self.legal.stream(), &gpu.stream)
         {
@@ -55,15 +66,12 @@ impl Greedy {
                 .arg(&n)
                 .arg(&mut self.result)
                 .launch(LaunchConfig {
-                    grid_dim: (host.len() as u32, 1, 1),
+                    grid_dim: (count as u32, 1, 1),
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 })?
         };
-        gpu.stream
-            .memcpy_dtoh(&self.result.slice(..host.len()), host)?;
-        gpu.stream.synchronize()?;
-        Ok(())
+        Ok(self.result.slice(..count))
     }
 }
 

@@ -1,12 +1,36 @@
 use super::*;
+#[path = "planning.rs"]
+mod planning;
+pub(super) use planning::InFlight;
+use planning::Preview;
 use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+enum SamplingCost {
+    Greedy,
+    Tile,
+    Full,
+}
+
+impl SamplingCost {
+    fn for_request(cfg: &GenerationConfig, vocab: usize) -> Self {
+        if cfg.fast() {
+            Self::Greedy
+        } else if cfg.rank_limit(vocab) <= 256 {
+            Self::Tile
+        } else {
+            Self::Full
+        }
+    }
+}
+type ServiceKey = (usize, usize, usize, SamplingCost);
 
 // Bucket similar decoder counts and history lengths. Learn the p95 for
 // progressively larger chunks without delaying a due decode to fill a batch.
 #[derive(Default)]
 struct Service {
-    samples: HashMap<(usize, usize, usize), Timings>,
-    pending: Option<(usize, usize, usize)>,
+    samples: HashMap<ServiceKey, Timings>,
+    pending: Option<ServiceKey>,
 }
 
 impl Service {
@@ -14,6 +38,7 @@ impl Service {
         &mut self,
         decoders: usize,
         longest: usize,
+        cost: SamplingCost,
         remaining: Duration,
         available: usize,
     ) -> usize {
@@ -25,7 +50,7 @@ impl Service {
         let mut chosen = 0;
         for chunk in [16, 32, 64, 128, 256] {
             let cap = chunk.min(available);
-            let key = (shape.0, shape.1, cap.next_power_of_two());
+            let key = (shape.0, shape.1, cap.next_power_of_two(), cost);
             let sample = self.samples.get(&key);
             let p95 = sample.and_then(|times| times.percentile(95));
             if p95.is_some_and(|time| time >= remaining) {
@@ -118,11 +143,12 @@ pub(super) struct Scheduler {
     paused: VecDeque<Job>,
     eos: Vec<u32>,
     batch: Batch,
+    preview: Preview,
     work: Vec<Work>,
     results: Vec<u32>,
     healthy: bool,
     draining: bool,
-    stats: Metrics,
+    pub(super) stats: Metrics,
     mixed_service: Service,
     last_snapshot: Option<Instant>,
 }
@@ -177,6 +203,7 @@ impl Scheduler {
             paused: VecDeque::new(),
             eos,
             batch: Batch::default(),
+            preview: Preview::default(),
             work: Vec::with_capacity(config.max_active),
             results: vec![0; config.max_active],
             healthy: true,
@@ -366,26 +393,56 @@ impl Scheduler {
                 .iter()
                 .map(|j| (j.target() - j.sub.request.valid_kv()).min(cfg.prefill_chunk))
                 .sum::<usize>();
+            // A single full ranking determines the merge work for a mixed batch.
+            let cost = self
+                .active
+                .iter()
+                .map(|j| SamplingCost::for_request(&j.sub.config, self.shared.legal.len()))
+                .max()
+                .unwrap_or(SamplingCost::Greedy);
             budget = decodes
-                + self
-                    .mixed_service
-                    .budget(decodes, longest, left, optional.min(budget - decodes));
+                + self.mixed_service.budget(
+                    decodes,
+                    longest,
+                    cost,
+                    left,
+                    optional.min(budget - decodes),
+                );
         }
         let step = self
             .stats
             .steps
             .checked_add(1)
             .ok_or(RequestError::InvalidStep)?;
-        for job in &mut self.active {
+        let reuse = !self.preview.owners.is_empty() && self.preview.matches(&self.active);
+        if reuse {
+            std::mem::swap(&mut self.batch, &mut self.preview.batch);
+            self.stats.execution.reused += 1;
+        } else if !self.preview.owners.is_empty() {
+            self.stats.execution.rebuilt += 1;
+        }
+        self.preview.owners.clear();
+        for (i, job) in self.active.iter_mut().enumerate() {
             if budget == 0 {
                 break;
             }
-            let work = job.pack(
-                &mut self.pool,
-                &mut self.batch,
-                step,
-                budget.min(cfg.prefill_chunk),
-            )?;
+            let work = if reuse {
+                let r = &mut job.sub.request;
+                self.batch.ids[i] = r.pending_input().ok_or(RequestError::InvalidStep)?.1;
+                Work {
+                    ticket: r.begin(step, 1)?,
+                    result: Some(i),
+                    replay: false,
+                    n: 1,
+                }
+            } else {
+                job.pack(
+                    &mut self.pool,
+                    &mut self.batch,
+                    step,
+                    budget.min(cfg.prefill_chunk),
+                )?
+            };
             budget -= work.n;
             if work.result.is_some() {
                 let r = &job.sub.request;
@@ -493,8 +550,9 @@ impl Scheduler {
 
     fn advance(
         &mut self,
-        execute: impl FnOnce(&mut Batch, &mut [u32]) -> Result<(), GenerationError>,
+        execute: impl FnOnce(&mut Batch, &mut [u32], InFlight<'_>) -> Result<(), GenerationError>,
     ) -> Result<bool, GenerationError> {
+        let planning = Instant::now();
         self.retire_cancelled();
         self.protect_decodes()?;
         self.admit()?;
@@ -509,7 +567,18 @@ impl Scheduler {
         self.stats.scored += results.len() as u64;
         // The executor synchronizes even when no logits are requested. Until
         // it returns all table pins, including cancelled readers, stay live.
-        execute(&mut self.batch, results)?;
+        self.stats.execution.planning += planning.elapsed();
+        execute(
+            &mut self.batch,
+            results,
+            InFlight {
+                jobs: &self.active,
+                work: &self.work,
+                next: &mut self.preview,
+                metrics: &mut self.stats.execution,
+            },
+        )?;
+        let commit = Instant::now();
         if let Some(t) = self.batch.elapsed {
             self.stats.sampling.record(t);
         }
@@ -528,15 +597,24 @@ impl Scheduler {
             self.pool.release(job.table);
             job.sub.finish(outcome, &mut self.stats);
         }
+        self.stats.execution.commit += commit.elapsed();
         if mixed != self.stats.mixed_steps {
             self.mixed_service.record(start.elapsed());
         }
         Ok(true)
     }
 
+    #[cfg(test)]
     pub fn step(
         &mut self,
         execute: impl FnOnce(&mut Batch, &mut [u32]) -> Result<(), GenerationError>,
+    ) -> Result<bool, GenerationError> {
+        self.drive(|batch, out, _| execute(batch, out))
+    }
+
+    pub fn drive(
+        &mut self,
+        execute: impl FnOnce(&mut Batch, &mut [u32], InFlight<'_>) -> Result<(), GenerationError>,
     ) -> Result<bool, GenerationError> {
         if !self.healthy {
             return Err(GenerationError::Unhealthy);
@@ -585,14 +663,30 @@ fn deadline_calibration_separates_history_and_shape() {
     let mut service = Service::default();
     let ms = Duration::from_millis;
     for _ in 0..3 {
-        assert_eq!(service.budget(3, 128, ms(50), 64), 16);
+        assert_eq!(service.budget(3, 128, SamplingCost::Greedy, ms(50), 64), 16);
         service.record(ms(17));
     }
-    assert_eq!(service.budget(3, 128, ms(50), 64), 32);
+    assert_eq!(service.budget(3, 128, SamplingCost::Greedy, ms(50), 64), 32);
     service.record(ms(52));
-    assert_eq!(service.budget(3, 128, ms(50), 64), 16);
-    assert_eq!(service.budget(3, 128, ms(12), 64), 0);
-    assert_eq!(service.budget(3, 1024, ms(50), 64), 16);
-    assert_eq!(service.budget(16, 128, ms(50), 4), 4);
-    assert_eq!(service.budget(16, 128, ms(0), 4), 0);
+    for (t, k, expected) in [
+        (0., None, SamplingCost::Greedy),
+        (0.8, Some(256), SamplingCost::Tile),
+        (0.8, None, SamplingCost::Full),
+    ] {
+        let cfg = GenerationConfig {
+            temperature: t,
+            top_k: k,
+            ..Default::default()
+        };
+        assert_eq!(SamplingCost::for_request(&cfg, 151936), expected);
+    }
+    assert_eq!(service.budget(3, 128, SamplingCost::Full, ms(12), 64), 16);
+    assert_eq!(service.budget(3, 128, SamplingCost::Greedy, ms(50), 64), 16);
+    assert_eq!(service.budget(3, 128, SamplingCost::Greedy, ms(12), 64), 0);
+    assert_eq!(
+        service.budget(3, 1024, SamplingCost::Greedy, ms(50), 64),
+        16
+    );
+    assert_eq!(service.budget(16, 128, SamplingCost::Greedy, ms(50), 4), 4);
+    assert_eq!(service.budget(16, 128, SamplingCost::Greedy, ms(0), 4), 0);
 }

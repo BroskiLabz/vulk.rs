@@ -13,15 +13,19 @@ done
 
 source tools/reference/cuda12.sh
 tests=(cargo test --locked --release --all-features)
-"${tests[@]}" --lib --tests -- --include-ignored --skip replay_latency --skip batching_latency --skip serving_soak --skip sampling_latency --test-threads=1 --nocapture
+"${tests[@]}" --lib --tests -- --include-ignored --skip replay_latency --skip execution_latency --skip batching_latency --skip serving_soak --skip sampling_latency --test-threads=1 --nocapture
 cargo build --locked --release --all-features --bin vulk-server
-python tools/reference/serving.py
+if [[ ${VULK_BENCH:-0} == 1 ]]; then
+    VULK_EXECUTION=direct VULK_HTTP_SOAK_SECONDS=0 python tools/reference/serving.py
+fi
+VULK_EXECUTION=auto python tools/reference/serving.py
 if [[ ${VULK_SOAK:-0} == 1 ]]; then
     "${tests[@]}" --test serving serving_soak -- --ignored --nocapture
 fi
 if [[ ${VULK_BENCH:-0} == 1 ]]; then
     "${tests[@]}" --lib replay_latency -- --ignored --nocapture
     "${tests[@]}" --test batching batching_latency -- --ignored --nocapture
+    "${tests[@]}" --test execution execution_latency -- --ignored --nocapture
     "${tests[@]}" --test serving sampling_latency -- --ignored --nocapture
 fi
 
@@ -33,7 +37,9 @@ if [[ ${VULK_SANITIZE:-0} == 1 ]]; then
         # Check all project kernels that access shared memory. Avoid instrumenting
         # billions of internal cuBLAS operations in the race detector.
         if [[ $tool == racecheck ]]; then
-            opts+=" --kernel-name kne=paged_gqa --kernel-name kne=rms_norm --kernel-name kne=greedy --kernel-name kne=rank_tiles --kernel-name kne=sample_ranked"
+            for kernel in paged_gqa paged_gqa_half rms_norm residual_norm greedy greedy_tiles greedy_finish rank_tiles sample_ranked; do
+                opts+=" --kernel-name kne=$kernel"
+            done
             # The focused split-decode probe covers both widths. Avoid tracing
             # every shared access on every prefix of the full replay.
             skip+=(--skip cached_replay)

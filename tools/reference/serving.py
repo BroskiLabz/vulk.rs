@@ -138,9 +138,28 @@ class Server:
             RAW,
             {"model": self.model, "prompt": "Hello", "max_tokens": 5, "logprobs": 3},
         )
-        for _ in range(3):
+        for _ in range(5):
             for mode in ("json", "sse"):
                 self.burst(mode)
+        self.cancel_and_drain()
+        self.compare(CHAT, self.base, TEXT)
+        m = self.metrics()
+        assert (
+            m["vulk_direct_steps_total"] + m["vulk_graph_replays_total"]
+            == m["vulk_steps_total"]
+        )
+        assert m["vulk_pinned_host_bytes"] > 0 and m["vulk_workspace_bytes"] > 0
+        if os.getenv("VULK_EXECUTION", "auto") == "auto":
+            assert m["vulk_graph_replays_total"] and m["vulk_previews_reused_total"]
+        else:
+            assert not m["vulk_graphs"] and not m["vulk_overlapping_steps_total"]
+        print(
+            self.model,
+            "HTTP and SSE checks passed, cancellation reclaimed pages",
+            flush=True,
+        )
+
+    def cancel_and_drain(self):
         before = self.metrics()["vulk_cancelled_total"]
         self.request(
             CHAT, self.base | {"max_tokens": 256, "stream": True}, disconnect=True
@@ -153,12 +172,35 @@ class Server:
         else:
             raise AssertionError(m)
         assert not m["vulk_pages_reserved"] and not m["vulk_failed_total"]
-        self.compare(CHAT, self.base, TEXT)
+
+    def soak(self, pid, seconds):
+        def rss_kib():
+            for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+            raise AssertionError("missing Linux RSS")
+
+        start = time.monotonic()
+        baseline = peak = rss_kib()
+        rounds = 0
+        while time.monotonic() - start < seconds:
+            self.compare(CHAT, self.base, TEXT)
+            self.cancel_and_drain()
+            self.request("/ready")
+            peak = max(peak, rss_kib())
+            rounds += 1
+        m = self.metrics()
+        assert (
+            rounds
+            and not m["vulk_invalid_rows_total"]
+            and not m["vulk_backpressure_total"]
+        )
         print(
             self.model,
-            "HTTP and SSE checks passed, cancellation reclaimed pages",
+            f"HTTP soak {time.monotonic() - start:.1f}s {rounds} rounds, RSS KiB {baseline} -> {rss_kib()} peak {peak}",
             flush=True,
         )
+        assert peak <= baseline + 64 * 1024, "post-warmup server RSS grew over 64 MiB"
 
     def compare(self, path, data, expected=None, forbidden=None):
         plain = self.request(path, data)
@@ -215,6 +257,8 @@ class Server:
         print(self.model, mode, f"{200 / duration:.1f} IDs/s", timing, flush=True)
 
     def run(self):
+        mode = os.getenv("VULK_EXECUTION", "auto")
+        print(self.model, "execution", mode, flush=True)
         args = [
             "target/release/vulk-server",
             "--model",
@@ -223,6 +267,8 @@ class Server:
             str(self.port),
             "--max-active",
             "8",
+            "--execution",
+            mode,
             "--device",
             "0",
         ]
@@ -238,6 +284,9 @@ class Server:
                 else:
                     raise TimeoutError("server startup")
                 self.check()
+                seconds = int(os.getenv("VULK_HTTP_SOAK_SECONDS", "0"))
+                if self.model == "0.5B" and seconds > 0:
+                    self.soak(p.pid, seconds)
             finally:
                 p.terminate()
                 try:

@@ -9,6 +9,10 @@ use cudarc::{
 };
 use driver::{CudaView, CudaViewMut, DeviceSlice};
 use half::f16;
+mod graph;
+pub(crate) use graph::Graphs;
+mod timing;
+pub(crate) use timing::{Readback, Timeline};
 mod ops;
 mod sampling;
 pub(crate) use ops::{DeviceAttention, DeviceBatch};
@@ -42,6 +46,8 @@ pub enum CudaError {
         position: usize,
         vocab: usize,
     },
+    #[error("captured decoder returned different or nonfinite logits during startup")]
+    GraphMismatch,
     #[error("GPU buffer guard overwritten")]
     Guard,
 }
@@ -54,6 +60,8 @@ pub struct Versions {
 }
 
 pub struct Cuda {
+    capture_owner: std::sync::Mutex<()>,
+    worker: std::sync::OnceLock<Box<Self>>,
     stream: Arc<CudaStream>,
     blas: CudaBlas,
     attention: CudaFunction,
@@ -166,12 +174,16 @@ impl Cuda {
                 "\n",
                 include_str!("../kernels/cache.cu"),
                 "\n",
-                include_str!("../kernels/distribution.cu")
+                include_str!("../kernels/distribution.cu"),
+                "\n",
+                include_str!("../kernels/fused.cu")
             ),
             opts,
         )?;
         let module = context.load_module(ptx)?;
         Ok(Self {
+            capture_owner: Default::default(),
+            worker: Default::default(),
             stream,
             blas,
             attention: module.load_function("paged_gqa")?,
@@ -180,6 +192,35 @@ impl Cuda {
             distribution: distribution::Kernels::load(&module)?,
             ops: ops::Kernels::load(&module)?,
         })
+    }
+    /// Settle async frees before sizing the next pool. Only one engine may
+    /// ever submit to the capture stream at a time. A second engine can
+    /// still use the normal event-tracked path while that lease is held.
+    pub(crate) fn acquire(
+        &self,
+        graphs: bool,
+    ) -> Result<(&Self, Option<std::sync::MutexGuard<'_, ()>>), CudaError> {
+        self.stream.synchronize()?;
+        let Ok(owner) = self.capture_owner.try_lock() else {
+            return Ok((self, None));
+        };
+        if let Some(worker) = self.worker.get() {
+            worker.stream.synchronize()?;
+        }
+        if !graphs {
+            return Ok((self, None));
+        }
+        if self.worker.get().is_none() {
+            let private = Self::new(self.stream.context().ordinal())?;
+            // SAFETY: the private context wrapper has its own tracking flag.
+            // No buffer allocated through it escapes the packed engine. All
+            // kernels, copies and frees use its one non-blocking stream.
+            unsafe {
+                private.stream.context().disable_event_tracking();
+            }
+            let _ = self.worker.set(Box::new(private));
+        }
+        Ok((self.worker.get().ok_or(CudaError::Layout)?, Some(owner)))
     }
     pub fn stream(&self) -> &Arc<CudaStream> {
         &self.stream

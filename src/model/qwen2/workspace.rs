@@ -6,6 +6,8 @@ pub(crate) const STEP: usize = 256;
 
 /// Maximum sizes. The device kernels index elements with unsigned 32-bit offsets.
 pub(super) struct Layout {
+    pub fused: bool,
+    pub tiled: bool,
     capacity: usize,
     hidden: usize,
     kv: KvLayout,
@@ -37,6 +39,8 @@ impl Layout {
             return Err(CudaError::Layout.into());
         }
         Ok(Self {
+            fused: false,
+            tiled: false,
             capacity,
             hidden: elements(capacity, p.hidden_size)?,
             kv,
@@ -97,9 +101,9 @@ impl Layout {
 
     pub fn bytes(&self) -> u64 {
         // Three FP16 hidden buffers plus FP32 context, K/V, gate/up, RoPE and logits.
-        let halfs = 5 * self.hidden as u64
+        let halfs = (5 - 2 * u64::from(self.tiled)) * self.hidden as u64
             + 2 * self.elements() as u64 * self.layers as u64
-            + 2 * self.mlp as u64
+            + (2 + u64::from(self.fused)) * self.mlp as u64
             + self.angles as u64
             + self.vocab as u64 * self.sequences.max(1) as u64;
         let packed = if self.sequences == 0 {
@@ -132,7 +136,7 @@ pub(super) struct Workspace {
     pub q: Buffer,
     pub layout: KvLayout,
     pub cache: Vec<LayerKv>,
-    pub context: CudaSlice<f32>,
+    pub context: Option<CudaSlice<f32>>,
     pub gate: Buffer,
     pub up: Buffer,
     pub logits: Buffer,
@@ -210,9 +214,13 @@ impl Workspace {
                     })
                 })
                 .collect::<Result<_, CudaError>>()?,
-            context: s.alloc_zeros(layout.hidden)?,
+            context: if layout.tiled {
+                None
+            } else {
+                Some(s.alloc_zeros(layout.hidden)?)
+            },
             gate: s.alloc_zeros(layout.mlp)?,
-            up: s.alloc_zeros(layout.mlp)?,
+            up: s.alloc_zeros(layout.mlp * (1 + usize::from(layout.fused)))?,
             logits: s.alloc_zeros(layout.vocab * layout.sequences.max(1))?,
         })
     }

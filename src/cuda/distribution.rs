@@ -5,6 +5,8 @@ const WORDS: usize = 2 * (1 + MAX_TOP);
 const HISTORY: usize = crate::model::KvLayout::MAX_CONTEXT + MAX_BANNED;
 
 pub(super) struct Kernels {
+    greedy_tiles: CudaFunction,
+    greedy_finish: CudaFunction,
     counts: CudaFunction,
     rank: CudaFunction,
     merge: CudaFunction,
@@ -13,6 +15,8 @@ pub(super) struct Kernels {
 impl Kernels {
     pub fn load(m: &Arc<driver::CudaModule>) -> Result<Self, CudaError> {
         Ok(Self {
+            greedy_tiles: m.load_function("greedy_tiles")?,
+            greedy_finish: m.load_function("greedy_finish")?,
             counts: m.load_function("token_counts")?,
             rank: m.load_function("rank_tiles")?,
             merge: m.load_function("merge_ranks")?,
@@ -46,11 +50,7 @@ impl SamplingRows {
         draw: f32,
         vocab: usize,
     ) {
-        let k = if c.temperature == 0. && !c.logprobs {
-            1
-        } else {
-            c.top_k.unwrap_or(vocab)
-        };
+        let k = c.rank_limit(vocab);
         self.max_k = self.max_k.max(k);
         self.general |= !c.fast();
         let prompt = if c.repetition_penalty != 1. {
@@ -91,6 +91,7 @@ impl SamplingRows {
 
 pub(crate) struct Sampler {
     greedy: Greedy,
+    input: timing::Upload,
     params: CudaSlice<u32>,
     history: CudaSlice<u32>,
     counts: CudaSlice<u32>,
@@ -98,7 +99,7 @@ pub(crate) struct Sampler {
     a: CudaSlice<u64>,
     b: CudaSlice<u64>,
     results: CudaSlice<u32>,
-    host: Vec<u32>,
+    compact: bool,
 }
 impl Sampler {
     pub fn bytes(vocab: usize, n: usize) -> u64 {
@@ -113,6 +114,7 @@ impl Sampler {
         let s = &gpu.stream;
         Ok(Self {
             greedy,
+            input: timing::Upload::new(gpu, n * (HISTORY + PARAMS))?,
             params: s.alloc_zeros(n * PARAMS)?,
             history: s.alloc_zeros(n * HISTORY)?,
             counts: s.alloc_zeros(len)?,
@@ -120,9 +122,20 @@ impl Sampler {
             a: s.alloc_zeros(len)?,
             b: s.alloc_zeros(len)?,
             results: s.alloc_zeros(n * WORDS)?,
-            host: vec![0; n * WORDS],
+            compact: false,
         })
     }
+    pub fn pinned_bytes(&self) -> usize {
+        self.input.bytes()
+    }
+    pub fn compact(&mut self, compact: bool) {
+        self.compact = compact;
+    }
+    pub fn words(n: usize) -> usize {
+        n * WORDS
+    }
+
+    #[cfg(test)]
     pub fn select(
         &mut self,
         gpu: &Cuda,
@@ -130,11 +143,24 @@ impl Sampler {
         rows: &mut SamplingRows,
         out: &mut [u32],
     ) -> Result<(), CudaError> {
-        if !rows.general {
-            return self.greedy.select_rows(gpu, logits, out);
+        let (src, stride) = self.enqueue(gpu, logits, rows, out.len())?;
+        let host = gpu.stream.clone_dtoh(&src)?;
+        gpu.stream.synchronize()?;
+        rows.unpack(&host, stride, out)
+    }
+
+    pub fn enqueue(
+        &mut self,
+        gpu: &Cuda,
+        logits: CudaView<'_, f16>,
+        rows: &SamplingRows,
+        n: usize,
+    ) -> Result<(CudaView<'_, u32>, usize), CudaError> {
+        if !rows.general && !self.compact {
+            return Ok((self.greedy.enqueue(gpu, logits, n)?, 1));
         }
         let s = &gpu.stream;
-        let n = out.len();
+        let stride = if self.compact { rows.stride() } else { WORDS };
         let v = self.greedy.legal.len();
         let pitch = v.next_multiple_of(256);
         if n == 0
@@ -144,10 +170,12 @@ impl Sampler {
             || logits.len() != v * n
             || !Arc::ptr_eq(s, logits.stream())
             || !Arc::ptr_eq(s, self.a.stream())
+            || stride > WORDS
             || rows.history.len() > self.history.len()
             || rows.history.iter().any(|&id| id as usize >= v)
             || rows.params.as_chunks::<PARAMS>().0.iter().any(|p| {
                 p[1] == 0
+                    || (p[7] != 0 && 2 * (1 + p[7] as usize) > stride)
                     || p[1] as usize > v
                     || p[7] as usize > MAX_TOP
                     || p[8..].iter().map(|&x| x as usize).sum::<usize>() > rows.history.len()
@@ -155,9 +183,6 @@ impl Sampler {
         {
             return Err(CudaError::Layout);
         }
-        s.memcpy_htod(&rows.params, &mut self.params)?;
-        s.memset_zeros(&mut self.bad.slice_mut(..n))?;
-        s.memset_zeros(&mut self.counts.slice_mut(..n * pitch))?;
         let k = &gpu.distribution;
         let pitch = pitch as u32;
         let grid = |x, y| LaunchConfig {
@@ -165,11 +190,38 @@ impl Sampler {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
+        if !rows.general {
+            let tiles = (pitch / 256).min(128);
+            // SAFETY: each row has at least pitch words in a. The second
+            // reduction reads at most 128 winners per row and emits one ID.
+            unsafe {
+                s.launch_builder(&k.greedy_tiles)
+                    .arg(&logits)
+                    .arg(&self.greedy.legal)
+                    .arg(&(v as u32))
+                    .arg(&mut self.a)
+                    .launch(grid(tiles, n as u32))?;
+                s.launch_builder(&k.greedy_finish)
+                    .arg(&self.a)
+                    .arg(&tiles)
+                    .arg(&mut self.results)
+                    .launch(grid(n as u32, 1))?;
+            }
+            return Ok((self.results.slice(..n), 1));
+        }
+        self.input.copy(
+            gpu,
+            [
+                (&rows.params, &mut self.params),
+                (&rows.history, &mut self.history),
+            ],
+        )?;
+        s.memset_zeros(&mut self.bad.slice_mut(..n))?;
+        s.memset_zeros(&mut self.counts.slice_mut(..n * pitch as usize))?;
         // SAFETY: all allocations share this stream. IDs and per-row offsets were
         // checked above. Padded tiles and both merge buffers have n*pitch entries.
         unsafe {
             if !rows.history.is_empty() {
-                s.memcpy_htod(&rows.history, &mut self.history)?;
                 s.launch_builder(&k.counts)
                     .arg(&self.params)
                     .arg(&self.history)
@@ -208,18 +260,47 @@ impl Sampler {
                 .arg(&self.bad)
                 .arg(&pitch)
                 .arg(&mut self.results)
-                .arg(&(WORDS as u32))
+                .arg(&(stride as u32))
                 .launch(grid(n as u32, 1))?;
         }
-        let host = &mut self.host[..n * WORDS];
-        s.memcpy_dtoh(&self.results.slice(..host.len()), host)?;
-        s.synchronize()?;
-        for (i, row) in host.as_chunks::<WORDS>().0.iter().enumerate() {
+        Ok((self.results.slice(..n * stride), stride))
+    }
+}
+
+impl SamplingRows {
+    fn stride(&self) -> usize {
+        self.params
+            .as_chunks::<PARAMS>()
+            .0
+            .iter()
+            .zip(&self.details)
+            .filter(|(_, d)| d.is_some())
+            .map(|(p, _)| 2 * (1 + p[7] as usize))
+            .max()
+            .unwrap_or(1)
+    }
+
+    pub fn unpack(
+        &mut self,
+        host: &[u32],
+        stride: usize,
+        out: &mut [u32],
+    ) -> Result<(), CudaError> {
+        if stride == 0
+            || stride > WORDS
+            || host.len() < out.len() * stride
+            || self.details.len() != out.len()
+            || self.params.len() != out.len() * PARAMS
+            || self.stride() > stride
+        {
+            return Err(CudaError::Layout);
+        }
+        for (i, row) in host.chunks_exact(stride).take(out.len()).enumerate() {
             out[i] = row[0];
-            if let Some(d) = &mut rows.details[i] {
+            if let Some(d) = &mut self.details[i] {
                 d.id = row[0];
                 d.logprob = f32::from_bits(row[1]);
-                let count = rows.params[i * PARAMS + 7] as usize;
+                let count = self.params[i * PARAMS + 7] as usize;
                 d.top.extend(
                     row[2..]
                         .as_chunks::<2>()
@@ -247,6 +328,7 @@ fn distribution_parity() -> Result<(), CudaError> {
         let mut legal = vec![1; v];
         legal[0] = 0;
         let mut sampler = Sampler::new(&gpu, &legal, 6)?;
+        sampler.compact(true);
         let mut rows = SamplingRows::default();
         let mut logits = Vec::new();
         let mut expected = Vec::new();
@@ -363,4 +445,77 @@ fn torch_parity() -> Result<(), Box<dyn std::error::Error>> {
     check(rows.details[0].as_ref().unwrap());
     assert_eq!(out[0], f.selected);
     Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn compact_selection_handles_tails_masks_ties_and_invalid_rows() -> Result<(), CudaError> {
+    let gpu = Cuda::new(0)?;
+    for v in [3, 255, 256, 257, 151936] {
+        let mut legal = vec![1; v];
+        legal[0] = 0;
+        let mut sampler = Sampler::new(&gpu, &legal, 4)?;
+        sampler.compact(true);
+        let mut data = vec![f16::NEG_ONE; 4 * v];
+        data[0] = f16::NAN;
+        data[v - 1] = f16::ONE;
+        data[v + 1] = f16::NEG_ZERO;
+        data[2 * v - 1] = f16::ZERO;
+        data[3 * v - 1] = f16::INFINITY;
+        data[4 * v - 1] = f16::ONE;
+        let device = gpu.stream.clone_htod(&data)?;
+        for mixed in [false, true] {
+            let mut rows = SamplingRows::default();
+            for i in 0..4 {
+                let mut c = GenerationConfig::default();
+                if mixed && i == 3 {
+                    c.banned_tokens.push((v - 1) as u32);
+                }
+                rows.push(&c, &[], &[], 0., v);
+            }
+            let (pending, stride) = sampler.enqueue(&gpu, device.as_view(), &rows, 4)?;
+            assert_eq!((pending.len(), stride), (4, 1));
+            let mut host = Readback::new(&gpu, Sampler::words(4))?;
+            assert!(
+                Readback::new(&gpu, 3)?
+                    .submit(&gpu, Some(&pending))
+                    .is_err()
+            );
+            host.submit(&gpu, Some(&pending))?;
+            let mut ids = [0; 4];
+            rows.unpack(host.wait()?, stride, &mut ids)?;
+            assert_eq!(
+                ids,
+                [
+                    (v - 1) as u32,
+                    1,
+                    u32::MAX,
+                    if mixed { 1 } else { (v - 1) as u32 }
+                ]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_scoring_metadata_is_rejected() {
+    let mut rows = SamplingRows::default();
+    rows.push(
+        &GenerationConfig {
+            logprobs: true,
+            top_logprobs: 2,
+            ..Default::default()
+        },
+        &[],
+        &[],
+        0.,
+        4,
+    );
+    assert_eq!(rows.stride(), 6);
+    for (host, stride) in [(&[0; 6][..], 1), (&[0; 5][..], 6), (&[0; 6][..], 0)] {
+        assert!(rows.unpack(host, stride, &mut [0]).is_err());
+    }
+    rows.params.clear();
+    assert!(rows.unpack(&[0; 6], 6, &mut [0]).is_err());
 }

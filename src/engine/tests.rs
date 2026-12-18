@@ -446,3 +446,117 @@ fn stop_and_failed_publication_do_not_leak() {
     assert_eq!(m.committed, 4);
     assert_eq!(m.stalled, 1);
 }
+
+#[test]
+fn preview_only_materializes_unchanged_decodes() {
+    let (mut s, c) = replica(EngineConfig::default(), 12);
+    let a = c.submit_ids(vec![0; 13], 6).unwrap();
+    let next = |s: &mut Scheduler| {
+        s.drive(|batch, out, mut flight| {
+            assert_eq!(batch.ids.len(), batch.rows.len() / 2);
+            out.fill(1);
+            flight.preview();
+            Ok(())
+        })
+        .unwrap()
+    };
+    assert!(next(&mut s));
+    assert!(next(&mut s));
+    assert_eq!(s.metrics().execution.reused, 1);
+    let b = c.submit_ids(vec![0; 3], 1).unwrap();
+    assert!(next(&mut s));
+    assert_eq!(s.metrics().execution.rebuilt, 1);
+    assert_eq!(b.result.try_recv().unwrap().unwrap().request.output(), [1]);
+    while next(&mut s) {}
+    assert_eq!(
+        a.result.try_recv().unwrap().unwrap().request.output(),
+        [1; 6]
+    );
+    assert_eq!(s.metrics().pages.free, 12);
+}
+
+#[test]
+fn cancelled_preview_cannot_publish_or_reassign_a_slot() {
+    let (mut s, c) = replica(EngineConfig::default(), 2);
+    let a = c.submit_ids(vec![0; 2], 2).unwrap();
+    s.drive(|_, out, mut flight| {
+        flight.preview();
+        a.cancel();
+        out.fill(1);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        a.result.try_recv().unwrap().unwrap().finish,
+        Finish::Cancelled
+    );
+    let b = c.submit_ids(vec![1], 1).unwrap();
+    while tick(&mut s) {}
+    assert_eq!(b.result.try_recv().unwrap().unwrap().request.output(), [1]);
+    assert_eq!(s.metrics().execution.reused, 0);
+    assert_eq!(s.metrics().committed, 1);
+}
+
+proptest::proptest! {
+    #[test]
+    fn speculative_metadata_matches_serial_execution(
+        prompts in proptest::collection::vec((1usize..=32, 1usize..=16), 1..=5),
+        cancel_at in 1usize..=10,
+        pages in 3u32..=12,
+    ) {
+        let run=|overlap:bool| {
+            let (mut scheduler,c)=replica(EngineConfig{max_active:5,max_positions:24,prefill_chunk:16,..Default::default()},pages);
+            let responses:Vec<_>=prompts.iter().map(|&(n,limit)| c.submit_ids(vec![0;n],limit).unwrap()).collect();
+            for step in 1..=300 {
+                let busy=scheduler.drive(|b,out,mut next| {
+                    if overlap {next.preview();}
+                    if step==cancel_at { responses[0].cancel(); }
+                    for (&row,id) in b.scores.iter().zip(out) {
+                        *id=1-b.ids[row as usize];
+                    }
+                    Ok(())
+                }).unwrap();
+                if !busy {break;}
+            }
+            assert_eq!(scheduler.metrics().pages.free,pages as usize);
+            responses.iter().map(|response|{
+                let g=response.result.try_recv().unwrap().unwrap();
+                (g.finish,g.request.output().to_vec(),g.request.valid_kv())
+            }).collect::<Vec<_>>()
+        };
+        proptest::prop_assert_eq!(run(true),run(false));
+    }
+}
+
+#[test]
+#[ignore = "requires 0.5B on T4"]
+fn graph_lease_is_exclusive_and_reusable() -> Result<(), Box<dyn std::error::Error>> {
+    let gpu = Cuda::new(0)?;
+    let dir = std::path::PathBuf::from(std::env::var("VULK_MODELS")?).join("0.5B");
+    let cfg = EngineConfig {
+        context: 160,
+        pages: Some(12),
+        max_active: 2,
+        ..Default::default()
+    };
+    let mut owner = Engine::load(&gpu, &dir, cfg)?;
+    let mut other = Engine::load(&gpu, &dir, cfg)?;
+    assert_eq!(owner.metrics().execution.captures, 4);
+    assert_eq!(other.metrics().execution.captures, 0);
+    let a = owner.submit_ids(vec![198; 128], 4)?;
+    let b = other.submit_ids(vec![198; 128], 4)?;
+    while owner.step()? | other.step()? {}
+    assert_eq!(
+        a.result.try_recv()??.request.output(),
+        b.result.try_recv()??.request.output()
+    );
+    assert!(owner.metrics().execution.graph_replays > 0);
+    assert_eq!(other.metrics().execution.graph_replays, 0);
+    assert_eq!(
+        other.metrics().execution.graph_fallbacks,
+        other.metrics().steps
+    );
+    drop(owner);
+    assert!(gpu.acquire(true)?.1.is_some());
+    Ok(())
+}

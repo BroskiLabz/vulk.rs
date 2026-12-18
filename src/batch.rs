@@ -18,6 +18,9 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
+    pub fn split_attention(&self) -> bool {
+        self.ids.len() <= 32 && self.rows.as_chunks::<2>().0.iter().all(|row| row[1] >= 128)
+    }
     pub fn clear(&mut self) {
         self.ids.clear();
         self.pages.clear();

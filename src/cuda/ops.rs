@@ -6,6 +6,10 @@ mod packed;
 pub(crate) use packed::DeviceBatch;
 
 pub(super) struct Kernels {
+    qkv_store: CudaFunction,
+    gate_up: CudaFunction,
+    residual_norm: CudaFunction,
+    half_attention: CudaFunction,
     embedding: CudaFunction,
     norm: CudaFunction,
     add: CudaFunction,
@@ -19,6 +23,10 @@ pub(super) struct Kernels {
 impl Kernels {
     pub(super) fn load(module: &Arc<CudaModule>) -> Result<Self, CudaError> {
         Ok(Self {
+            qkv_store: module.load_function("qkv_store")?,
+            gate_up: module.load_function("gate_up")?,
+            residual_norm: module.load_function("residual_norm")?,
+            half_attention: module.load_function("paged_gqa_half")?,
             embedding: module.load_function("embedding")?,
             norm: module.load_function("rms_norm")?,
             add: module.load_function("add_rows")?,
@@ -80,14 +88,14 @@ impl Cuda {
         })
     }
 
-    pub(crate) fn attention_into(
+    pub(crate) fn attention_into<T: driver::DeviceRepr + 'static>(
         &self,
         plan: &DeviceAttention,
         start: usize,
         q: CudaView<'_, f16>,
         k: &CudaSlice<f16>,
         v: &CudaSlice<f16>,
-        mut out: CudaViewMut<'_, f32>,
+        mut out: CudaViewMut<'_, T>,
     ) -> Result<(), CudaError> {
         let n = self.extent(&q)?;
         let width = plan.heads * plan.dim;
@@ -102,6 +110,14 @@ impl Cuda {
         {
             return Err(CudaError::Layout);
         }
+        use std::any::TypeId;
+        let kernel = if TypeId::of::<T>() == TypeId::of::<f32>() {
+            &self.attention
+        } else if TypeId::of::<T>() == TypeId::of::<f16>() && plan.block == 16 {
+            &self.ops.half_attention
+        } else {
+            return Err(CudaError::Layout);
+        };
         // Each row is a pair of (table offset, inclusive absolute position).
         let rows = plan
             .rows
@@ -116,7 +132,7 @@ impl Cuda {
         // or eight whole warps, and dim is constrained to 64 or 128.
         unsafe {
             self.stream
-                .launch_builder(&self.attention)
+                .launch_builder(kernel)
                 .arg(&q)
                 .arg(k)
                 .arg(v)
@@ -136,11 +152,24 @@ impl Cuda {
         ids: &[u32],
         device_ids: &mut CudaSlice<u32>,
         weights: &CudaSlice<f16>,
-        mut out: CudaViewMut<'_, f16>,
+        out: CudaViewMut<'_, f16>,
     ) -> Result<(), CudaError> {
-        let n = self.extent(&out)? as usize;
+        self.check_ids(ids, device_ids, weights, out.len())?;
+        self.stream.memcpy_htod(ids, device_ids)?;
+        self.embed_uploaded(ids.len(), device_ids, weights, out)
+    }
+
+    pub(crate) fn check_ids(
+        &self,
+        ids: &[u32],
+        device_ids: &CudaSlice<u32>,
+        weights: &CudaSlice<f16>,
+        n: usize,
+    ) -> Result<(), CudaError> {
         if ids.is_empty()
             || ids.len() > self.extent(device_ids)? as usize
+            || n == 0
+            || n > u32::MAX as usize
             || !n.is_multiple_of(ids.len())
             || !Arc::ptr_eq(weights.stream(), &self.stream)
         {
@@ -158,16 +187,38 @@ impl Cuda {
                 vocab,
             });
         }
-        self.stream.memcpy_htod(ids, device_ids)?;
-        // SAFETY: all IDs address whole rows, and each block writes exactly one output row.
+        Ok(())
+    }
+    pub(crate) fn embed_uploaded(
+        &self,
+        count: usize,
+        device_ids: &CudaSlice<u32>,
+        weights: &CudaSlice<f16>,
+        mut out: CudaViewMut<'_, f16>,
+    ) -> Result<(), CudaError> {
+        let n = self.extent(&out)? as usize;
+        if count == 0
+            || count > self.extent(device_ids)? as usize
+            || !n.is_multiple_of(count)
+            || !Arc::ptr_eq(weights.stream(), &self.stream)
+        {
+            return Err(CudaError::Layout);
+        }
+        let width = (n / count) as u32;
+        let vocab = u32::try_from(weights.len() / width as usize).map_err(|_| CudaError::Layout)?;
+        if !weights.len().is_multiple_of(width as usize) || vocab == 0 || width > i32::MAX as u32 {
+            return Err(CudaError::Layout);
+        }
+        // SAFETY: the kernel bounds device IDs and each block owns one complete row.
         unsafe {
             self.stream
                 .launch_builder(&self.ops.embedding)
-                .arg(&*device_ids)
+                .arg(device_ids)
                 .arg(weights)
+                .arg(&vocab)
                 .arg(&width)
                 .arg(&mut out)
-                .launch(grid(ids.len() as u32, 1, 256))?
+                .launch(grid(count as u32, 1, 256))?
         };
         Ok(())
     }
@@ -366,6 +417,11 @@ mod tests {
             let mut out = s.alloc_zeros::<f32>(width)?;
             gpu.attention_into(&plan, end, q.as_view(), &kv, &kv, out.as_view_mut())?;
             let actual = s.clone_dtoh(&out)?;
+            let mut tiled = s.alloc_zeros::<f16>(width)?;
+            gpu.attention_into(&plan, end, q.as_view(), &kv, &kv, tiled.as_view_mut())?;
+            let halves = s.clone_dtoh(&tiled)?;
+            s.synchronize()?;
+            assert!(actual.iter().map(|&x| f16::from_f32(x)).eq(halves));
             let expected = gpu.attention(
                 Attention {
                     rows: &rows[end..],

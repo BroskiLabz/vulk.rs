@@ -1,8 +1,11 @@
+#[path = "fused.rs"]
+mod fused;
 use super::*;
 use crate::{batch::Batch, model::cache::BLOCK};
 
 pub(crate) struct DeviceBatch {
     pub plan: DeviceAttention,
+    input: timing::Upload,
     slots: CudaSlice<u32>,
     scores: CudaSlice<u32>,
     pub angles: CudaSlice<f16>,
@@ -35,6 +38,12 @@ impl DeviceBatch {
         }
         let width = layout.kv_heads * layout.dim;
         Ok(Self {
+            input: timing::Upload::new(
+                gpu,
+                table_entries
+                    .checked_add(4 * capacity + results)
+                    .ok_or(CudaError::Layout)?,
+            )?,
             plan: DeviceAttention {
                 pages: s.alloc_zeros(table_entries)?,
                 rows: s.alloc_zeros(2 * capacity)?,
@@ -56,11 +65,15 @@ impl DeviceBatch {
         })
     }
 
+    pub fn pinned_bytes(&self) -> usize {
+        self.input.bytes()
+    }
     pub fn upload(
         &mut self,
         gpu: &Cuda,
         b: &Batch,
         table: &CudaSlice<f16>,
+        ids: &mut CudaSlice<u32>,
     ) -> Result<(), CudaError> {
         let p = &mut self.plan;
         let n = b.ids.len();
@@ -92,16 +105,20 @@ impl DeviceBatch {
             }
         }
         p.active = n;
-        p.split = n <= 32 && b.rows.as_chunks::<2>().0.iter().all(|row| row[1] >= 128);
+        p.split = b.split_attention();
         self.scored = b.scores.len();
         self.max_score = b.scores.iter().copied().max().unwrap_or(0) as usize;
         let stream = gpu.stream();
-        stream.memcpy_htod(&b.pages, &mut p.pages)?;
-        stream.memcpy_htod(&b.rows, &mut p.rows)?;
-        stream.memcpy_htod(&b.slots, &mut self.slots)?;
-        if self.scored > 0 {
-            stream.memcpy_htod(&b.scores, &mut self.scores)?;
-        }
+        self.input.copy(
+            gpu,
+            [
+                (&b.pages, &mut p.pages),
+                (&b.rows, &mut p.rows),
+                (&b.slots, &mut self.slots),
+                (&b.scores, &mut self.scores),
+                (&b.ids, ids),
+            ],
+        )?;
         // SAFETY: the second word of each checked row addresses a complete angle row.
         unsafe {
             stream
@@ -195,7 +212,8 @@ fn physical_writes_and_batched_sampler() -> Result<(), CudaError> {
     batch.push(&[1, 2], 15, [2, 0], true)?;
     batch.push(&[1], 0, [3], true)?;
     let table = s.alloc_zeros::<f16>(64 * 17)?;
-    device.upload(&gpu, &batch, &table)?;
+    let mut ids = s.alloc_zeros(4)?;
+    device.upload(&gpu, &batch, &table, &mut ids)?;
     let mut k = s.alloc_zeros::<f16>(64 * 64)?;
     let mut v = s.alloc_zeros::<f16>(64 * 64)?;
     s.memcpy_htod(&[f16::ONE; 256], &mut device.keys)?;

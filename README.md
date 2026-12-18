@@ -2,7 +2,7 @@
 
 Rust inference engine for text generation. [Architecture](docs/architecture.md) · [Diagram](Architecture.svg)
 
-Phase 4 serves Qwen2.5 Instruct 0.5B or 3B on one NVIDIA T4 per replica.
+Phase 5 serves Qwen2.5 Instruct 0.5B or 3B on one NVIDIA T4 per replica.
 Clients can share the Rust engine or connect over HTTP. Requests share model
 weights and a paged KV pool. Each request owns its sampling and output state.
 Python is used for independent validation.
@@ -108,6 +108,69 @@ also includes any outstanding forward work on the same CUDA stream. Measure
 network receipt separately. The worker publishes snapshots at step boundaries
 approximately every 100 ms and when idle.
 
+## Phase 5 execution
+
+`Engine::load` and `vulk-server` use the optimized path by default.
+For a comparison on the same checkpoint, use `--execution direct` or call
+`Engine::load_with` with `ExecutionOptions::default()`. The standalone
+`vulk` command and `Qwen2::forward` retain the single-request path.
+
+| Server setting | Effect |
+| --- | --- |
+| `--execution auto` | Pack projections, fuse decoder operations, tile paged attention, transfer compact sampling results, replay eligible graphs and prepare the next batch. |
+| `--execution direct` | Use split projections, the FP32 attention output buffer, ordinary launches and serial planning. Both paths use the same scheduler, checked copies and completion event. |
+| `--cuda-graphs on\|off` | Override graph capture independently of the execution preset. |
+| `--overlap on\|off` | Control tentative CPU planning while waiting for the current result. |
+| `--profile off\|summary\|detailed` | Default off. Summary records CUDA stage times. Detailed adds per-operation totals across layers on ordinary launches. A replay has a single graph interval. |
+
+Rust callers can vary each optimization in [ExecutionOptions](src/engine/execution.rs)
+without changing `EngineConfig`. The paths share the checkpoint validator,
+model, KV pool, sampling contract and output handling. No checkpoint conversion
+or additional runtime dependency is required.
+
+* At load, [Qwen2](src/model/qwen2.rs) groups Q/K/V weights and biases and
+  gate/up weights by layer. Only one weight layout resides on the device.
+  The [fused kernels](kernels/fused.cu) apply bias, rotate Q/K and store K/V
+  at the checked physical slots. The post-attention residual and RMSNorm
+  share a launch. Ineligible projection layouts retain split operations.
+* [Paged attention](kernels/phase0.cu) stages four history positions per warp
+  iteration, accumulates in FP32 and writes FP16 directly. Attention uses
+  eight warps for up to 32 packed rows when every position is at least 128.
+  The table and absolute causal bound remain specific to each row.
+* [Sampling](src/cuda/distribution.rs) uses parallel reductions for greedy
+  requests. The entire batch reads back one word per row when nobody needs
+  logprobs. Otherwise the stride covers the largest requested alternatives
+  plus the sampled token, with two words per entry. Vocabulary logits stay
+  on the GPU during serving.
+* [Graphs](src/cuda/graph.rs) cover embedding through the vocabulary projection.
+  The worker warms and verifies finite, bit-identical replay logits at startup.
+  Up to 12 graphs cover exact batches of 1, 2, 4, 8, 16 and 32 one-token
+  scored requests, each with a short and a split-attention variant. There
+  are no padding rows. Capture stops at a 128 MiB free-memory delta or
+  512 MiB free-memory floor, sampled between captures. These are retention
+  limits and transient allocations can be larger.
+* One engine leases a private capture stream per `Cuda`. A second engine
+  sharing the handle uses ordinary launches. A missing graph, an unsupported
+  shape or a recoverable startup capture failure also uses ordinary launches.
+  A failed live GPU step quarantines the replica. Retrying the same step
+  could duplicate writes.
+* [Pinned copies](src/cuda/timing.rs) and a completion event protect uploads
+  and results. There is one GPU step in flight. A second CPU batch holds
+  [tentative metadata](src/engine/planning.rs) without allocating pages,
+  consuming draws or advancing tickets. The scheduler commits first, then
+  rechecks owners, order, pending positions and full page tables before
+  inserting the real IDs. Page crossings, changed membership or stale
+  mappings cause ordinary planning.
+
+Use `metrics.execution` or `/metrics` to track graph hits, ordinary launches,
+retained graph memory, pinned bytes, workspace estimates, preview reuse,
+planning, event wait and commit times. `vulk_graph_fallbacks_total` counts
+all ordinary launches with graphs enabled, including prefill.
+`vulk_overlapping_steps_total` counts steps whose completion event was still
+pending after the CPU attempted a preview. Use `vulk_previews_reused_total`
+to measure useful reuse. Profiling adds CUDA event overhead. Leave it off
+when measuring throughput.
+
 ## Concurrent Rust API
 
 Enable `--features cuda`. Create a [single Engine](src/engine.rs) on the thread
@@ -182,10 +245,10 @@ the p95 between nonempty updates sent to the local channel.
 * [Packed rows](src/batch.rs) carry absolute positions and exclusive write slots.
   The [GPU worker](src/cuda/packed.rs) gathers RoPE rows, scatters keys and
   values, and gathers only the rows that need scores. All requests share the
-  existing transformer layers and paged attention. The worker synchronizes its
-  stream before the scheduler commits or reuses any page.
+  existing transformer layers and paged attention. The worker waits for the
+  step completion event before the scheduler commits or reuses any page.
 * Decodes get priority. With `gap_target` configured, the scheduler uses recent
-  p95 service times grouped by decoder count, history length and chunk size to
+  p95 service times grouped by decoder count, history length, sampling cost and chunk size to
   limit optional prefill. This is a best-effort latency target. The default
   leaves it unset. Measure both visible gaps and waiting time when tuning it.
 
@@ -298,12 +361,33 @@ The device tests require the T4 and pinned libraries. A missing prerequisite fai
 For subsequent runs, keep the same environment and paths and omit `--download`.
 The script also tests the real HTTP server over loopback with both checkpoints.
 Set `VULK_BENCH=1` to include fixed-input latency, concurrent generation
-and mixed sampling measurements. Set `VULK_SOAK=1` to add 30 minutes of
-sustained 0.5B inference. `VULK_SOAK_SECONDS` overrides that duration. To repeat only the concurrent benchmark after setup, run
+and mixed sampling measurements. This also measures both execution presets
+over loopback and runs the [paired engine benchmark](tests/execution.rs)
+with one warmup and five timed trials for each configuration.
+
+Set `VULK_SOAK=1` to add 30 minutes of sustained 0.5B inference.
+`VULK_SOAK_SECONDS`, `VULK_SOAK_MODEL` and `VULK_SOAK_PAGES` override
+duration, model directory name and the default 32-page pool.
+`VULK_HTTP_SOAK_SECONDS=900` adds 15 minutes of loopback JSON, SSE and
+disconnect checks with Linux server RSS sampling. For example, after setup
+
+```sh
+source tools/reference/cuda12.sh
+for scenario in '0.5B 32 3600' '3B 32 1800' '0.5B 6 900'; do
+    read -r model pages seconds <<< "$scenario"
+    VULK_SOAK_MODEL="$model" VULK_SOAK_PAGES="$pages" VULK_SOAK_SECONDS="$seconds" \
+        cargo test --release --locked --all-features --test serving serving_soak -- --ignored --nocapture
+done
+cargo build --locked --release --all-features --bin vulk-server
+VULK_HTTP_SOAK_SECONDS=900 python tools/reference/serving.py
+```
+
+To repeat only the concurrent benchmark after setup, run
 `bash tools/reference/cuda12.sh cargo test --release --locked --features cuda --test batching batching_latency -- --ignored --nocapture`.
 Set `VULK_SANITIZE=1` to additionally run Compute Sanitizer on the GPU unit tests,
 including both real decoder stacks, the synthetic checkpoint and the Phase 0 probes.
-Racecheck targets `rms_norm`, `paged_gqa`, `greedy`, `rank_tiles` and `sample_ranked`. It exercises the two attention
+Racecheck targets both RMSNorm and attention kernels, both greedy paths,
+`rank_tiles` and `sample_ranked`. It exercises the two attention
 head widths with a focused split-decode test and skips the long replay. Memcheck,
 synccheck and initcheck include that replay and run without kernel filters.
 The script expects `0.5B/` and `3B/` under `VULK_MODELS`, with regular checkpoint files.
@@ -348,6 +432,78 @@ The absolute error limit of `2e-5` applies to the seeded FP32 attention probes o
 | --- | ---: | ---: | ---: | ---: |
 | 0.5B | 290 | 14 / 2 | 64 | 4.77e-7 |
 | 3B | 434 | 16 / 2 | 128 | 7.16e-7 |
+
+## Phase 5 T4 measurements
+
+On 2026-12-18 the release suite passed **69 correctness tests in 16 binaries**
+on Kaggle, including the Phase 0–4 regressions. All 69 passed again under
+LLVM instrumentation. Combined with the loopback server exercise, Rust line
+coverage was 4,376 of 4,542 executable lines (96.35%, excluding tests).
+Compute Sanitizer reported zero errors, leaked allocations and shared-memory
+hazards in the checks described above. Its race check used the listed kernel
+filters. The local debug run included 4,096 randomized comparisons between
+serial and overlapped scheduling.
+
+The [execution tests](tests/execution.rs) compared output IDs across five
+configurations on each checkpoint. Each fully optimized run replayed 66 of
+90 steps and used ordinary launches for 24. The [packed model checks](src/model/qwen2/tests.rs)
+also compared the optimized decoder against the independent cached logits
+and three layers of keys and values. Both models used the existing tolerances.
+
+### Engine throughput
+
+Each cell reports the median of five timed bursts after one warmup. Each
+burst submitted 32 copies of the counting prompt and checked every generated
+ID. With eight active slots, output lengths cycled through 1, 4, 8 and 12
+for 200 committed IDs. With 32 slots, every request generated 12 IDs for
+384 total. Compare across execution presets within a row. Loading, capture
+and tokenization were outside the timed interval.
+
+| Model | Active limit | Direct IDs/s | Optimized IDs/s | Change |
+| --- | ---: | ---: | ---: | ---: |
+| 0.5B | 8 | 640.60 | 791.62 | +23.6% |
+| 0.5B | 32 | 1,818.41 | 2,178.65 | +19.8% |
+| 3B | 8 | 143.39 | 149.51 | +4.3% |
+| 3B | 32 | 364.00 | 417.60 | +14.7% |
+
+In a separate mixed sampling run at eight active requests, throughput rose
+from 707.2 to 813.7 IDs/s on 0.5B and from 186.0 to 193.8 IDs/s on 3B
+compared with the Phase 4 checkout at `3d3bb8a`. These single runs are
+more sensitive to system load than the five-trial comparisons.
+
+### Loopback clients
+
+The [HTTP check](tools/reference/serving.py) used the same 200-ID workload,
+with 32 concurrent clients and eight active slots. Values are medians of
+five bursts. For latency, each burst first computed its own p95 from client
+receipt times of nonempty text. Both presets ran on the same T4 and shared
+host. Timing varies with host load. The 3B streaming gap changed little.
+
+| Model | Execution | JSON IDs/s | SSE IDs/s | SSE first text p95 (ms) | SSE visible gap p95 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 0.5B | Direct | 622.9 | 651.0 | 234.41 | 12.99 |
+| 0.5B | Auto | 814.3 | 805.7 | 187.32 | 11.56 |
+| 3B | Direct | 150.4 | 146.3 | 1,031.87 | 69.72 |
+| 3B | Auto | 163.6 | 157.8 | 942.14 | 69.21 |
+
+### Sustained operation
+
+The [soak tests](tests/serving.rs) completed all eight requests in each round.
+Live and reserved pages returned to zero. Free GPU memory sampled between
+rounds stayed at the warmup value. These samples cannot detect transient peaks.
+
+| Model | Pages | Duration | Rounds | Committed IDs | Preemptions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.5B | 32 | 60 min | 30,388 | 2,916,512 | 0 |
+| 3B | 32 | 30 min | 3,636 | 341,439 | 0 |
+| 0.5B | 6 | 15 min | 2,760 | 264,912 | 8,279 |
+
+The hour-long run preceded pinned input staging and the exclusive capture
+lease. The 3B run included those changes and preceded final validation
+hardening. The six-page run, both correctness passes, sanitizer checks and
+benchmarks used the final source. A separate 15-minute 0.5B HTTP run
+completed 4,467 rounds of JSON, SSE and deliberate disconnects. Sampled
+server RSS grew by 196 KiB from warmup, with no failed generation.
 
 ## Phase 4 T4 measurements
 

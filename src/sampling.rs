@@ -90,6 +90,14 @@ impl GenerationConfig {
         Ok(())
     }
     #[cfg(feature = "cuda")]
+    pub(crate) fn rank_limit(&self, vocab: usize) -> usize {
+        if self.temperature == 0. && !self.logprobs {
+            1
+        } else {
+            self.top_k.unwrap_or(vocab)
+        }
+    }
+    #[cfg(feature = "cuda")]
     pub(crate) fn fast(&self) -> bool {
         self.temperature == 0.
             && !self.logprobs
