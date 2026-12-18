@@ -85,6 +85,7 @@ struct Location {
 pub struct Checkpoint {
     shards: Vec<File>,
     tensors: BTreeMap<String, Location>,
+    bytes: u64,
 }
 
 impl Checkpoint {
@@ -161,7 +162,16 @@ impl Checkpoint {
                 "missing tensors or inconsistent index".into(),
             ));
         }
-        Ok(Self { shards, tensors })
+        Ok(Self {
+            shards,
+            tensors,
+            bytes: total,
+        })
+    }
+
+    /// BF16 on disk and FP16 on device have the same size. Tied weights count once.
+    pub fn weight_bytes(&self) -> u64 {
+        self.bytes
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {

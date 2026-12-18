@@ -18,4 +18,20 @@ ln -s "$nvidia/cuda_nvrtc/lib/libnvrtc.so.12" "$links/libnvrtc.so"
 ln -s "$nvidia/cublas/lib/libcublas.so.12" "$links/libcublas.so"
 export CUDA_INCLUDE_DIR="$nvidia/cuda_runtime/include"
 export LD_LIBRARY_PATH="$links:$nvidia/cuda_nvrtc/lib:$nvidia/cublas/lib:$nvidia/cuda_runtime/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-cargo test --locked --release --features cuda --tests -- --include-ignored --test-threads=1 --nocapture
+tests=(cargo test --locked --release --features cuda)
+"${tests[@]}" --lib --tests -- --include-ignored --test-threads=1 --nocapture
+
+if [[ ${VULK_SANITIZE:-0} == 1 ]]; then
+    for tool in memcheck racecheck synccheck initcheck; do
+        opts="--tool $tool --error-exitcode 97"
+        if [[ $tool == memcheck ]]; then opts+=" --leak-check full"; fi
+        # Only these two project kernels access shared memory. Avoid instrumenting
+        # billions of internal cuBLAS operations in the race detector.
+        if [[ $tool == racecheck ]]; then
+            opts+=" --kernel-name kne=paged_gqa --kernel-name kne=rms_norm"
+        fi
+        echo "Testing $tool"
+        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="compute-sanitizer $opts" \
+            "${tests[@]}" --lib --test cuda --test checkpoint -- --include-ignored --test-threads=1
+    done
+fi

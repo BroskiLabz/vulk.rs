@@ -1,4 +1,4 @@
-//! Model validation and request state for the vulk inference engine.
+//! Qwen2.5 model loading, CUDA prefill and request state for the vulk inference engine.
 pub mod model;
 pub mod request;
 

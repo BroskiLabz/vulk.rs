@@ -10,6 +10,7 @@ from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
 
 REVISIONS = {
     "0.5B": "7ae557604adf67be50417f59c2c2f167def9a775",
@@ -63,6 +64,75 @@ def check_conversion(path, model):
     print(path.name, "max BF16 to FP16 absolute error", error)
 
 
+def forward_reference(model, ids, cases, file):
+    """Keep the full first block and later checkpoints outside Git."""
+    core = model.model
+    layer = core.layers[0]
+    attn = layer.self_attn
+    context = []
+    hook = attn.o_proj.register_forward_pre_hook(
+        lambda _, args: context.append(args[0])
+    )
+    try:
+        result = model(
+            ids, use_cache=False, output_hidden_states=True, output_attentions=True
+        )
+    finally:
+        hook.remove()
+    x = result.hidden_states[0]
+    positions = torch.arange(x.size(1), device=x.device)[None, :]
+    cos, sin = core.rotary_emb(x, positions)
+    norm = layer.input_layernorm(x)
+    q, k, v = attn.q_proj(norm), attn.k_proj(norm), attn.v_proj(norm)
+
+    def heads(t):
+        return t.view(1, x.size(1), -1, attn.head_dim).transpose(1, 2)
+
+    qr, kr = apply_rotary_pos_emb(heads(q), heads(k), cos, sin)
+    residual = x + attn.o_proj(context[0])
+    post = layer.post_attention_layernorm(residual)
+    gate, up = layer.mlp.gate_proj(post), layer.mlp.up_proj(post)
+    product = layer.mlp.act_fn(gate) * up
+    torch.testing.assert_close(
+        residual + layer.mlp.down_proj(product), result.hidden_states[1], rtol=0, atol=0
+    )
+    values = {
+        "embedding": x,
+        "norm": norm,
+        "q": q,
+        "k": k,
+        "v": v,
+        "q_rope": qr.transpose(1, 2).reshape_as(q),
+        "k_rope": kr.transpose(1, 2).reshape_as(k),
+        "context": context[0],
+        "residual": residual,
+        "post": post,
+        "gate": gate,
+        "up": up,
+        "product": product,
+        "layer": result.hidden_states[1],
+        "middle": result.hidden_states[len(core.layers) // 2],
+        "final": result.hidden_states[-1][:, -1],
+        "logits": result.logits[:, -1],
+    }
+    for i, case in enumerate(cases[1:], 1):
+        prompt = torch.tensor([case["ids"]], device=x.device)
+        values[f"case_{i}"] = model(prompt, use_cache=False, logits_to_keep=1).logits
+    for length in (1, 15, 16, 17, 31, 32, 33, 100, 256):
+        prompt = ids.repeat(1, 1 + length // ids.size(1))[:, :length]
+        values[f"length_{length}"] = model(
+            prompt, use_cache=False, logits_to_keep=1
+        ).logits
+    tensors = {
+        name: t[0].reshape(-1, t.size(-1)).float().cpu().contiguous()
+        for name, t in values.items()
+    }
+    if any(not torch.isfinite(t).all() for t in tensors.values()):
+        raise ValueError("nonfinite forward reference")
+    save_file(tensors, file)
+    return result
+
+
 @torch.inference_mode()
 def generate(path, out):
     size = path.name
@@ -80,8 +150,9 @@ def generate(path, out):
     )
     check_conversion(path, model)
     prompt = torch.tensor([cases[0]["ids"]], device="cuda")
-    result = model(
-        prompt, use_cache=False, output_hidden_states=True, output_attentions=True
+    out.mkdir(parents=True, exist_ok=True)
+    result = forward_reference(
+        model, prompt, cases, out / f"forward-{size}.safetensors"
     )
     values = {
         "embedding": result.hidden_states[0][0, -1],
@@ -109,7 +180,6 @@ def generate(path, out):
         "top_logits": top.values.tolist(),
         "samples": {k: v[:16].tolist() for k, v in values.items()},
     }
-    out.mkdir(parents=True, exist_ok=True)
     save_file(
         {k: v.cpu().contiguous() for k, v in values.items()},
         out / f"{size}.safetensors",

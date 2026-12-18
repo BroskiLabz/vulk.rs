@@ -1,0 +1,308 @@
+//! Checked launches. All buffers belong to one stream and outputs are exclusive views.
+use super::*;
+use driver::CudaModule;
+
+pub(super) struct Kernels {
+    embedding: CudaFunction,
+    norm: CudaFunction,
+    add: CudaFunction,
+    rotary: CudaFunction,
+    swiglu: CudaFunction,
+    cast: CudaFunction,
+}
+
+impl Kernels {
+    pub(super) fn load(module: &Arc<CudaModule>) -> Result<Self, CudaError> {
+        Ok(Self {
+            embedding: module.load_function("embedding")?,
+            norm: module.load_function("rms_norm")?,
+            add: module.load_function("add_rows")?,
+            rotary: module.load_function("rotary")?,
+            swiglu: module.load_function("swiglu")?,
+            cast: module.load_function("cast_half")?,
+        })
+    }
+}
+
+/// Validated once for a maximum number of rows. Shorter launches use a prefix.
+pub(crate) struct DeviceAttention {
+    pages: CudaSlice<u32>,
+    rows: CudaSlice<u32>,
+    cache: usize,
+    dim: u32,
+    heads: u32,
+    groups: u32,
+    block: u32,
+}
+
+fn grid(rows: u32, heads: u32, threads: u32) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: (rows, heads, 1),
+        block_dim: (threads, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
+impl Cuda {
+    fn extent<T>(&self, x: &impl DeviceSlice<T>) -> Result<u32, CudaError> {
+        if x.is_empty() || !Arc::ptr_eq(x.stream(), &self.stream) {
+            return Err(CudaError::Layout);
+        }
+        u32::try_from(x.len()).map_err(|_| CudaError::Layout)
+    }
+
+    pub(crate) fn prepare_attention(
+        &self,
+        layout: Attention<'_>,
+        queries: usize,
+        cache: usize,
+    ) -> Result<DeviceAttention, CudaError> {
+        let (pages, rows) = layout.pack(queries, cache)?;
+        Ok(DeviceAttention {
+            pages: self.stream.clone_htod(&pages)?,
+            rows: self.stream.clone_htod(&rows)?,
+            cache,
+            dim: layout.dim as u32,
+            heads: layout.heads as u32,
+            groups: layout.kv_heads as u32,
+            block: layout.block as u32,
+        })
+    }
+
+    pub(crate) fn attention_into(
+        &self,
+        plan: &DeviceAttention,
+        q: CudaView<'_, f16>,
+        k: &CudaSlice<f16>,
+        v: &CudaSlice<f16>,
+        mut out: CudaViewMut<'_, f32>,
+    ) -> Result<(), CudaError> {
+        let n = self.extent(&q)?;
+        let width = plan.heads * plan.dim;
+        if !n.is_multiple_of(width)
+            || n != self.extent(&out)?
+            || n / width > self.extent(&plan.rows)? / 2
+            || self.extent(k)? as usize != plan.cache
+            || self.extent(v)? as usize != plan.cache
+        {
+            return Err(CudaError::Layout);
+        }
+        // SAFETY: pack validated every page and row for these cache extents, including this prefix.
+        unsafe {
+            self.stream
+                .launch_builder(&self.attention)
+                .arg(&q)
+                .arg(k)
+                .arg(v)
+                .arg(&plan.pages)
+                .arg(&plan.rows)
+                .arg(&plan.block)
+                .arg(&plan.groups)
+                .arg(&mut out)
+                .launch(grid(n / width, plan.heads, plan.dim))?
+        };
+        Ok(())
+    }
+
+    pub(crate) fn embedding(
+        &self,
+        ids: &[u32],
+        device_ids: &mut CudaSlice<u32>,
+        weights: &CudaSlice<f16>,
+        mut out: CudaViewMut<'_, f16>,
+    ) -> Result<(), CudaError> {
+        let n = self.extent(&out)? as usize;
+        if ids.is_empty()
+            || ids.len() > self.extent(device_ids)? as usize
+            || !n.is_multiple_of(ids.len())
+            || !Arc::ptr_eq(weights.stream(), &self.stream)
+        {
+            return Err(CudaError::Layout);
+        }
+        let width = (n / ids.len()) as u32;
+        if width > i32::MAX as u32 || !weights.len().is_multiple_of(width as usize) {
+            return Err(CudaError::Layout);
+        }
+        let vocab = weights.len() / width as usize;
+        if let Some(position) = ids.iter().position(|&id| id as usize >= vocab) {
+            return Err(CudaError::Token {
+                id: ids[position],
+                position,
+                vocab,
+            });
+        }
+        self.stream.memcpy_htod(ids, device_ids)?;
+        // SAFETY: all IDs address whole rows, and each block writes exactly one output row.
+        unsafe {
+            self.stream
+                .launch_builder(&self.ops.embedding)
+                .arg(&*device_ids)
+                .arg(weights)
+                .arg(&width)
+                .arg(&mut out)
+                .launch(grid(ids.len() as u32, 1, 256))?
+        };
+        Ok(())
+    }
+
+    pub(crate) fn rms_norm(
+        &self,
+        x: CudaView<'_, f16>,
+        w: &CudaSlice<f16>,
+        epsilon: f32,
+        mut out: CudaViewMut<'_, f16>,
+    ) -> Result<(), CudaError> {
+        let n = self.extent(&x)?;
+        let width = self.extent(w)?;
+        if !n.is_multiple_of(width) || n != self.extent(&out)? || width > i32::MAX as u32 {
+            return Err(CudaError::Layout);
+        }
+        // SAFETY: one whole row per block, with one shared reduction slot for each of 256 threads.
+        unsafe {
+            self.stream
+                .launch_builder(&self.ops.norm)
+                .arg(&x)
+                .arg(w)
+                .arg(&width)
+                .arg(&epsilon)
+                .arg(&mut out)
+                .launch(grid(n / width, 1, 256))?
+        };
+        Ok(())
+    }
+
+    pub(crate) fn add(
+        &self,
+        mut x: CudaViewMut<'_, f16>,
+        y: CudaView<'_, f16>,
+    ) -> Result<(), CudaError> {
+        let n = self.extent(&x)?;
+        let width = self.extent(&y)?;
+        if !n.is_multiple_of(width) {
+            return Err(CudaError::Layout);
+        }
+        // SAFETY: the kernel bounds-checks x and addresses y modulo its nonzero extent.
+        unsafe {
+            self.stream
+                .launch_builder(&self.ops.add)
+                .arg(&mut x)
+                .arg(&y)
+                .arg(&width)
+                .arg(&n)
+                .launch(grid(n.div_ceil(256), 1, 256))?
+        };
+        Ok(())
+    }
+
+    pub(crate) fn rotary(
+        &self,
+        mut x: CudaViewMut<'_, f16>,
+        table: CudaView<'_, f16>,
+        dim: usize,
+    ) -> Result<(), CudaError> {
+        let n = self.extent(&x)?;
+        let angles = self.extent(&table)?;
+        if !matches!(dim, 64 | 128)
+            || !angles.is_multiple_of(dim as u32)
+            || !n.is_multiple_of(angles)
+            || n / angles > 65535
+        {
+            return Err(CudaError::Layout);
+        }
+        // SAFETY: each thread owns two elements within a full head and reads the matching row.
+        unsafe {
+            self.stream
+                .launch_builder(&self.ops.rotary)
+                .arg(&mut x)
+                .arg(&table)
+                .launch(grid(angles / dim as u32, n / angles, dim as u32 / 2))?
+        };
+        Ok(())
+    }
+
+    pub(crate) fn swiglu(
+        &self,
+        mut gate: CudaViewMut<'_, f16>,
+        up: CudaView<'_, f16>,
+    ) -> Result<(), CudaError> {
+        let n = self.extent(&gate)?;
+        if n != self.extent(&up)? {
+            return Err(CudaError::Layout);
+        }
+        // SAFETY: both arrays have n elements and the kernel guards the final block.
+        unsafe {
+            self.stream
+                .launch_builder(&self.ops.swiglu)
+                .arg(&mut gate)
+                .arg(&up)
+                .arg(&n)
+                .launch(grid(n.div_ceil(256), 1, 256))?
+        };
+        Ok(())
+    }
+
+    pub(crate) fn cast_half(
+        &self,
+        x: CudaView<'_, f32>,
+        mut out: CudaViewMut<'_, f16>,
+    ) -> Result<(), CudaError> {
+        let n = self.extent(&x)?;
+        if n != self.extent(&out)? {
+            return Err(CudaError::Layout);
+        }
+        // SAFETY: both arrays have n elements and the kernel guards the final block.
+        unsafe {
+            self.stream
+                .launch_builder(&self.ops.cast)
+                .arg(&x)
+                .arg(&mut out)
+                .arg(&n)
+                .launch(grid(n.div_ceil(256), 1, 256))?
+        };
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn kernels_handle_tails_and_reject_invalid_views() -> Result<(), CudaError> {
+        let gpu = Cuda::new(0)?;
+        let s = gpu.stream();
+        let input: Vec<_> = (0..257).map(|i| i as f32 / 8. - 16.).collect();
+        let x = s.clone_htod(&input)?;
+        let mut gate = s.alloc_zeros::<f16>(input.len())?;
+        let up = s.clone_htod(&[f16::from_f32(2.); 257])?;
+        gpu.cast_half(x.as_view(), gate.as_view_mut())?;
+        gpu.swiglu(gate.as_view_mut(), up.as_view())?;
+        let values = s.clone_dtoh(&gate)?;
+        s.synchronize()?;
+        for (i, (&g, &y)) in input.iter().zip(&values).enumerate() {
+            let expected = f16::from_f32(g / (1. + (-g).exp())).to_f32() * 2.;
+            assert!((y.to_f32() - expected).abs() <= 1e-5, "at {i}");
+        }
+        let mut ids = s.alloc_zeros::<u32>(2)?;
+        let mut out = s.alloc_zeros::<f16>(257)?;
+        let foreign = s.context().new_stream()?.alloc_zeros::<f16>(257)?;
+        assert!(
+            gpu.embedding(&[1], &mut ids, &up, out.as_view_mut())
+                .is_err()
+        );
+        assert!(gpu.cast_half(x.as_view(), out.slice_mut(..256)).is_err());
+        assert!(gpu.swiglu(out.as_view_mut(), foreign.as_view()).is_err());
+        assert!(gpu.add(out.as_view_mut(), up.slice(..2)).is_err());
+        assert!(gpu.rotary(out.as_view_mut(), up.as_view(), 64).is_err());
+        assert!(
+            gpu.rms_norm(gate.as_view(), &up, 1e-6, out.slice_mut(..256))
+                .is_err()
+        );
+        assert!(
+            gpu.linear_into(up.as_view(), &up, 257, out.as_view_mut())
+                .is_err()
+        );
+        Ok(())
+    }
+}

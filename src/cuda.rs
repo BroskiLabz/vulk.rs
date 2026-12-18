@@ -7,7 +7,10 @@ use cudarc::{
     driver::{self, CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg},
     nvrtc::{self, CompileOptions},
 };
+use driver::{CudaView, CudaViewMut, DeviceSlice};
 use half::f16;
+mod ops;
+pub(crate) use ops::DeviceAttention;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -27,6 +30,12 @@ pub enum CudaError {
     Kernel(#[from] nvrtc::CompileError),
     #[error("invalid shape, device, or page mapping")]
     Layout,
+    #[error("token {id} at position {position} exceeds embedding vocabulary of {vocab} rows")]
+    Token {
+        id: u32,
+        position: usize,
+        vocab: usize,
+    },
     #[error("GPU buffer guard overwritten")]
     Guard,
 }
@@ -43,6 +52,7 @@ pub struct Cuda {
     blas: CudaBlas,
     attention: CudaFunction,
     square: CudaFunction,
+    ops: ops::Kernels,
 }
 
 #[derive(Clone, Copy)]
@@ -138,13 +148,21 @@ impl Cuda {
             ],
             ..Default::default()
         };
-        let ptx = nvrtc::compile_ptx_with_opts(include_str!("../kernels/phase0.cu"), opts)?;
+        let ptx = nvrtc::compile_ptx_with_opts(
+            concat!(
+                include_str!("../kernels/phase0.cu"),
+                "\n",
+                include_str!("../kernels/transformer.cu")
+            ),
+            opts,
+        )?;
         let module = context.load_module(ptx)?;
         Ok(Self {
             stream,
             blas,
             attention: module.load_function("paged_gqa")?,
             square: module.load_function("square")?,
+            ops: ops::Kernels::load(&module)?,
         })
     }
     pub fn stream(&self) -> &Arc<CudaStream> {
@@ -172,24 +190,38 @@ impl Cuda {
         w: &CudaSlice<f16>,
         width: usize,
     ) -> Result<CudaSlice<f16>, CudaError> {
+        let cfg = self.projection(&x.as_view(), w, width)?;
+        let mut out = self
+            .stream
+            .alloc_zeros::<f16>(cfg.m as usize * cfg.n as usize)?;
+        self.linear_into(x.as_view(), w, width, out.as_view_mut())?;
+        Ok(out)
+    }
+
+    fn projection(
+        &self,
+        x: &CudaView<'_, f16>,
+        w: &CudaSlice<f16>,
+        width: usize,
+    ) -> Result<GemmConfig<f16>, CudaError> {
         if width == 0
-            || [x, w].iter().any(|a| {
-                a.is_empty()
-                    || !a.len().is_multiple_of(width)
-                    || !Arc::ptr_eq(a.stream(), &self.stream)
-            })
+            || x.is_empty()
+            || w.is_empty()
+            || !x.len().is_multiple_of(width)
+            || !w.len().is_multiple_of(width)
+            || !Arc::ptr_eq(x.stream(), &self.stream)
+            || !Arc::ptr_eq(w.stream(), &self.stream)
         {
             return Err(CudaError::Layout);
         }
         let dim = |v: usize| i32::try_from(v).map_err(|_| CudaError::Layout);
         let (m, n, k) = (dim(x.len() / width)?, dim(w.len() / width)?, dim(width)?);
-        let len = (m as usize)
+        (m as usize)
             .checked_mul(n as usize)
             .filter(|&v| v <= isize::MAX as usize / 2)
             .ok_or(CudaError::Layout)?;
-        let mut out = self.stream.alloc_zeros::<f16>(len)?;
         // cuBLAS sees column-major Y^T = W X^T.
-        let cfg = GemmConfig {
+        Ok(GemmConfig {
             transa: CUBLAS_OP_T,
             transb: CUBLAS_OP_N,
             m: n,
@@ -200,10 +232,24 @@ impl Cuda {
             lda: k,
             ldb: k,
             ldc: n,
-        };
+        })
+    }
+
+    pub(crate) fn linear_into(
+        &self,
+        x: CudaView<'_, f16>,
+        w: &CudaSlice<f16>,
+        width: usize,
+        mut out: CudaViewMut<'_, f16>,
+    ) -> Result<(), CudaError> {
+        let cfg = self.projection(&x, w, width)?;
+        if out.len() != cfg.m as usize * cfg.n as usize || !Arc::ptr_eq(out.stream(), &self.stream)
+        {
+            return Err(CudaError::Layout);
+        }
         // SAFETY: extents were checked above, output is disjoint and all use the handle's stream.
-        unsafe { self.blas.gemm(cfg, w, x, &mut out)? };
-        Ok(out)
+        unsafe { self.blas.gemm(cfg, w, &x, &mut out)? };
+        Ok(())
     }
 
     /// Validation path for pre-populated paged KV. Copies probes back for comparison.
@@ -217,35 +263,19 @@ impl Cuda {
         if k.len() != v.len() {
             return Err(CudaError::Layout);
         }
-        let (pages, packed) = layout.pack(q.len(), k.len())?;
+        let plan = self.prepare_attention(layout, q.len(), k.len())?;
         let stream = &self.stream;
         let query = stream.clone_htod(q)?;
         let keys = stream.clone_htod(k)?;
         let values = stream.clone_htod(v)?;
-        let tables = stream.clone_htod(&pages)?;
-        let rows = stream.clone_htod(&packed)?;
         let mut output = stream.alloc_zeros::<f32>(q.len() + 32)?;
-        let block = layout.block as u32;
-        let groups = layout.kv_heads as u32;
-        let cfg = LaunchConfig {
-            grid_dim: (layout.rows.len() as u32, layout.heads as u32, 1),
-            block_dim: (layout.dim as u32, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // SAFETY: pack checked every page and row against its pool and dim is 64 or 128.
-        unsafe {
-            stream
-                .launch_builder(&self.attention)
-                .arg(&query)
-                .arg(&keys)
-                .arg(&values)
-                .arg(&tables)
-                .arg(&rows)
-                .arg(&block)
-                .arg(&groups)
-                .arg(&mut output)
-                .launch(cfg)?
-        };
+        self.attention_into(
+            &plan,
+            query.as_view(),
+            &keys,
+            &values,
+            output.slice_mut(..q.len()),
+        )?;
         let mut result = stream.clone_dtoh(&output)?;
         stream.synchronize()?;
         if result[q.len()..].iter().any(|&v| v != 0.) {

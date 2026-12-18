@@ -137,3 +137,8 @@ impl Tokenizer {
 
 mod weights;
 pub use weights::Checkpoint;
+
+#[cfg(feature = "cuda")]
+mod qwen2;
+#[cfg(feature = "cuda")]
+pub use qwen2::{ForwardError, Qwen2};
