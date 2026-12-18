@@ -2,9 +2,82 @@
 
 Rust inference engine for text generation. [Architecture](docs/architecture.md) · [Diagram](Architecture.svg)
 
-Phase 2 streams greedy completions from Qwen2.5 Instruct 0.5B and 3B on one NVIDIA T4.
-Each worker serves one request at a time and reuses its weights, KV storage and
+Phase 3 serves concurrent greedy completions from Qwen2.5 Instruct 0.5B or 3B on
+one NVIDIA T4. Each replica shares one model, a paged KV pool and reusable
 scratch buffers. Python generates independent test references.
+
+## Concurrent Rust API
+
+Enable `--features cuda`. Create a [single Engine](src/engine.rs) on the thread
+that owns the GPU. Clone its `Client` for producers. The engine rebuilds the
+batch after each step, so a producer can submit another request while earlier
+requests are still generating.
+
+```rust
+use std::{error::Error, path::Path};
+use vulk::{cuda::Cuda, engine::{Engine, EngineConfig}, model::Message};
+
+fn serve(dir: &Path) -> Result<(), Box<dyn Error>> {
+    let gpu = Cuda::new(0)?;
+    let mut engine = Engine::load(&gpu, dir, EngineConfig::default())?;
+    let client = engine.client();
+    let a = client.submit(&[Message::User("Count to ten.".into())], 32)?;
+    let b = client.submit(&[Message::User("What is 3 + 3?".into())], 16)?;
+    client.shutdown();
+    engine.run()?;
+    for response in [a, b] {
+        let answer = response.text.iter().collect::<String>();
+        let done = response.result.recv()??;
+        println!("{} {:?} {answer}", response.id, done.finish);
+    }
+    Ok(())
+}
+```
+
+The example bounds both answers below the default 64-update channel capacity.
+For longer answers, drain each `Response::text` concurrently. A full channel
+ends only that request with `GenerationError::Backpressure`. The separate
+`result` channel carries a single terminal outcome. Call `response.cancel()`
+or drop the response to cancel. The owner checks cancellation before scheduling
+and again before commit. A failed GPU step closes the replica and resolves all
+pending requests with errors. Recreate the worker before submitting more work.
+
+Use `step()` for a manually driven loop. It runs at most one packed pass and
+returns false when idle. `run()` waits for arrivals and exits once shutdown has
+closed admission and all accepted work has drained. `metrics()` returns queue
+depth, oldest age, physical page counts, replay and reuse counters, committed IDs,
+and rolling latency distributions. Use `metrics.visible_gap.percentile(95)` for
+the p95 between nonempty updates sent to the local channel.
+
+### Batching and KV ownership
+
+* The [scheduler](src/engine/scheduler.rs) starts with 32 active requests, a
+  256-position step budget, 128-token prompt chunks, and queue limits of 128
+  requests and 65,536 prompt tokens. All are configurable. Exhausting either
+  queue limit returns `Overloaded`. One smaller request may pass a blocked
+  queue head before the scheduler waits for that head to fit.
+* The [pool](src/kv.rs) reserves the remaining prompt once, then allocates
+  private 16-token pages as writes occur. It protects imminent decode crossings
+  before admitting more prompts. With `pages: None`, the worker sizes the pool
+  after weight upload, accounting for reusable buffers, a 512 MiB margin and
+  the maximum useful capacity of the active set. An explicit page count can
+  limit memory use. Each request must fit by itself, including its output budget.
+* Prefix sharing is opt-in. Use `client.submit_scoped(ids, limit, scope)` with
+  formatted token IDs and a trusted isolation scope. Each pool serves one loaded
+  checkpoint and tokenizer. Only complete, committed prompt blocks can be shared.
+  An exact page-aligned hit replays the final block to produce logits. The
+  scheduler evicts idle leaves first. Under continued pressure it pauses requests,
+  drains survivors, then rebuilds each paused history up to its last pending ID.
+  Replay neither samples nor sends previous output again.
+* [Packed rows](src/batch.rs) carry absolute positions and exclusive write slots.
+  The [GPU worker](src/cuda/packed.rs) gathers RoPE rows, scatters keys and
+  values, and gathers only the rows that need scores. All requests share the
+  existing transformer layers and paged attention. The worker synchronizes its
+  stream before the scheduler commits or reuses any page.
+* Decodes get priority. With `gap_target` configured, the scheduler uses recent
+  p95 service times grouped by decoder count, history length and chunk size to
+  limit optional prefill. This is a best-effort latency target. The default
+  leaves it unset. Measure both visible gaps and waiting time when tuning it.
 
 ## Generate text
 
@@ -27,7 +100,7 @@ history and starts a fresh request. The default budget is 128 new tokens.
 Formatted prompt length plus budget must fit `--context` (default and maximum
 4,096). The worker rejects overlong input without truncating it.
 
-### Rust API and cache lifetime
+### Single-request Rust API and cache lifetime
 
 Create a [Generator](src/generation.rs) with `Generator::load(&gpu, dir, capacity)`.
 Use `generate` with [plain-text messages](src/model/chat.rs) or `generate_ids`
@@ -113,7 +186,9 @@ on an image with CUDA 13 installed. It then runs the release correctness suite o
 The device tests require the T4 and pinned libraries. A missing prerequisite fails the run.
 
 For subsequent runs, keep the same environment and paths and omit `--download`.
-Set `VULK_BENCH=1` to include the fixed-input latency measurements.
+Set `VULK_BENCH=1` to include fixed-input latency and concurrent generation
+measurements. To repeat only the concurrent benchmark after setup, run
+`bash tools/reference/cuda12.sh cargo test --release --locked --features cuda --test batching batching_latency -- --ignored --nocapture`.
 Set `VULK_SANITIZE=1` to additionally run Compute Sanitizer on the GPU unit tests,
 including both real decoder stacks, the synthetic checkpoint and the Phase 0 probes.
 Racecheck targets `rms_norm`, `paged_gqa` and `greedy`. It exercises the two attention
@@ -137,6 +212,9 @@ existing snapshots, use `cargo test --locked --release --test models -- --includ
 | [Cached replay](src/model/qwen2/tests.rs) | Compare 13 boundaries through position count 513 with cached and uncached Transformers. Check every previous KV element for bitwise stability and compare three layers of stored keys and values with the reference. |
 | [Generation](tests/generation.rs) | Match independent greedy continuations, EOS, byte counts and cache length. Exercise cancellation, callback failure, context boundaries and worker reuse. |
 | [CLI](tests/cli.rs) | Check output and diagnostics in a subprocess, then follow-up chat, reset and exit. |
+| [Paging](src/kv.rs) | Verify reservation rollback, shared ownership, eviction and page conservation over 10,000 randomized operations. |
+| [Scheduler](src/engine/tests.rs) | Simulate arrivals, overload, replay, cancellation during execution, stalled streams, row failures, GPU failure and concurrent producers. |
+| [Batching](tests/batching.rs) | Check staggered requests, real model output, prefix isolation, long contexts, constrained pools, shutdown and threaded submission. |
 
 The reference checks converted weights against the BF16 originals with a maximum absolute
 error of 2⁻²⁵, half one FP16 subnormal step. Rust checks all converted weights for finiteness
@@ -151,6 +229,46 @@ The absolute error limit of `2e-5` applies to the seeded FP32 attention probes o
 | --- | ---: | ---: | ---: | ---: |
 | 0.5B | 290 | 14 / 2 | 64 | 4.77e-7 |
 | 3B | 434 | 16 / 2 | 128 | 7.16e-7 |
+
+## Phase 3 T4 measurements
+
+The 2026-12-18 Kaggle run passed all 47 correctness tests across 12 test
+binaries. A second run with LLVM instrumentation passed the same tests and
+covered 2,502 of 2,577 Rust source lines (97.09%, excluding tests).
+Both models matched the independent greedy continuations, including
+after forced preemption with six physical pages. Compute Sanitizer reported
+zero errors, leaked allocations or shared-memory hazards in the checks above.
+
+The [packed isolation test](src/model/qwen2/tests.rs) checks all 151,936
+logits at lengths 17, 33 and 31 in one mixed step with noncontiguous pages.
+Changing the neighboring request left every checked row unchanged. Compared
+with independent Transformers runs, the largest absolute difference was
+0.164062 and the largest relative L2 error was 1.54%.
+
+The [burst benchmark](tests/batching.rs) starts 32 requests together, each
+with the same 42-token prompt and a budget of 1, 4, 8 or 12 new tokens, in
+rotation. All three modes committed the same 200 expected IDs. Fixed groups
+wait for all eight members to finish. Continuous batching refills vacant slots
+after each step, reducing the step count from 52 to 32. Each run uses a warm
+worker on one T4, with prefix sharing off. Input IDs are already tokenized.
+Time to first text includes waiting from the common arrival. Visible gaps
+measure time between nonempty updates, observed at the callback or after
+each packed step.
+
+| Model | Mode | Output tokens/s | p95 first text (ms) | p95 visible gap (ms) |
+| --- | --- | ---: | ---: | ---: |
+| 0.5B | Sequential | 129.8 | 1,397 | 7.5 |
+| 0.5B | Fixed groups | 452.9 | 357 | 10.3 |
+| 0.5B | Continuous | 649.8 | 213 | 11.8 |
+| 3B | Sequential | 31.8 | 5,718 | 29.9 |
+| 3B | Fixed groups | 102.0 | 1,612 | 51.4 |
+| 3B | Continuous | 149.4 | 951 | 50.4 |
+
+For one request at a time, the packed path retained 93.4% (0.5B) and 99.9%
+(3B) of the single-request generator's throughput over five warm 12-token
+generations. A separate staggered run mixed seven prompts of 16 to 3,072
+tokens with the optional 100 ms gap target enabled. Five visible gaps exceeded
+the target on 0.5B and none on 3B. Timings vary with workload and host load.
 
 ## Phase 2 T4 measurements
 

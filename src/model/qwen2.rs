@@ -88,14 +88,43 @@ impl<'gpu> Qwen2<'gpu> {
         config: Config,
         context: Option<usize>,
     ) -> Result<Self, ForwardError> {
-        let layout = Layout::new(&config, context)?;
+        Self::load_inner(gpu, dir, config, context, None)
+    }
+    pub(crate) fn pooled(
+        gpu: &'gpu Cuda,
+        dir: &Path,
+        config: Config,
+        context: usize,
+        sequences: usize,
+        pages: Option<u32>,
+    ) -> Result<(Self, u32), ForwardError> {
+        let model = Self::load_inner(gpu, dir, config, Some(context), Some((sequences, pages)))?;
+        let count = model.workspace.cache[0].k.len()
+            / (crate::model::cache::BLOCK
+                * model.config.0.num_key_value_heads
+                * model.config.head_dim());
+        Ok((model, count as u32))
+    }
+
+    fn load_inner(
+        gpu: &'gpu Cuda,
+        dir: &Path,
+        config: Config,
+        context: Option<usize>,
+        pool: Option<(usize, Option<u32>)>,
+    ) -> Result<Self, ForwardError> {
+        let mut layout = Layout::new(&config, context)?;
         let mut checkpoint = Checkpoint::open(dir, &config)?;
         let stream = gpu.stream();
         // Leave room for library workspaces, allocator rounding and lazy module loads.
-        const HEADROOM: u64 = 256 << 20;
+        let headroom = if pool.is_some() {
+            512u64 << 20
+        } else {
+            256u64 << 20
+        };
         let required = checkpoint
             .weight_bytes()
-            .checked_add(layout.bytes() + HEADROOM)
+            .checked_add(layout.bytes() + headroom)
             .ok_or(CudaError::Layout)?;
         let (free, _) = stream.context().mem_get_info().map_err(CudaError::from)?;
         if required > free as u64 {
@@ -115,6 +144,16 @@ impl<'gpu> Qwen2<'gpu> {
             .map(|i| Layer::load(|key| upload(&format!("model.layers.{i}.{key}"))))
             .collect::<Result<_, _>>()?;
         let norm = upload("model.norm.weight")?;
+        if let Some((sequences, pages)) = pool {
+            stream.synchronize().map_err(CudaError::from)?;
+            let (free, _) = stream.context().mem_get_info().map_err(CudaError::from)?;
+            layout.size_pool(
+                &config,
+                (free as u64).saturating_sub(headroom),
+                pages,
+                sequences,
+            )?;
+        }
         let workspace = Workspace::new(gpu, &config, layout)?;
         stream.synchronize().map_err(CudaError::from)?;
         Ok(Self {
@@ -150,11 +189,45 @@ impl<'gpu> Qwen2<'gpu> {
         Ok(score.then_some(&self.workspace.logits))
     }
 
+    pub(crate) fn packed(
+        &mut self,
+        b: &crate::batch::Batch,
+    ) -> Result<Option<CudaView<'_, f16>>, ForwardError> {
+        let w = &mut self.workspace;
+        if b.ids.len() > w.ids.len() {
+            return Err(CudaError::Layout.into());
+        }
+        w.packed
+            .as_mut()
+            .ok_or(CudaError::Layout)?
+            .upload(self.gpu, b, &w.angles)?;
+        let rows = b.scores.len();
+        self.run_rows(&b.ids, 0, rows, |_, _| {})?;
+        Ok((rows > 0).then(|| {
+            self.workspace
+                .logits
+                .slice(..rows * self.config.vocab_size())
+        }))
+    }
+
     fn execute(
         &mut self,
         ids: &[u32],
         start: usize,
         score: bool,
+        observe: impl FnMut(&str, CudaView<'_, f16>),
+    ) -> Result<(), ForwardError> {
+        if self.workspace.packed.is_some() {
+            return Err(CudaError::Layout.into());
+        }
+        self.run_rows(ids, start, usize::from(score), observe)
+    }
+
+    fn run_rows(
+        &mut self,
+        ids: &[u32],
+        start: usize,
+        scores: usize,
         mut observe: impl FnMut(&str, CudaView<'_, f16>),
     ) -> Result<(), ForwardError> {
         let gpu = self.gpu;
@@ -172,7 +245,11 @@ impl<'gpu> Qwen2<'gpu> {
         let span = Step {
             start,
             tokens: t,
-            kv: w.layout.range(start, t)?,
+            kv: if w.packed.is_some() {
+                0..t * self.config.0.num_key_value_heads * self.config.head_dim()
+            } else {
+                w.layout.range(start, t)?
+            },
         };
         let p = &self.config.0;
         let h = p.hidden_size;
@@ -185,22 +262,27 @@ impl<'gpu> Qwen2<'gpu> {
                 observe("middle", w.hidden.slice(..n));
             }
         }
-        if !score {
+        if scores == 0 {
             return Ok(());
         }
-        // Scoring one row avoids a prompt-length by vocabulary allocation.
+        let selected = if let Some(batch) = &w.packed {
+            batch.gather(gpu, &w.hidden, &mut w.q)?;
+            w.q.slice(..scores * h)
+        } else {
+            w.hidden.slice(n - h..n)
+        };
         gpu.rms_norm(
-            w.hidden.slice(n - h..n),
+            selected,
             &self.norm,
             p.rms_norm_eps,
-            w.norm.slice_mut(..h),
+            w.norm.slice_mut(..scores * h),
         )?;
-        observe("final", w.norm.slice(..h));
+        observe("final", w.norm.slice(..scores * h));
         gpu.linear_into(
-            w.norm.slice(..h),
+            w.norm.slice(..scores * h),
             &self.embedding,
             h,
-            w.logits.as_view_mut(),
+            w.logits.slice_mut(..scores * p.vocab_size),
         )?;
         Ok(())
     }
@@ -252,10 +334,14 @@ impl Layer {
         )
         .map_err(check("input norm"))?;
         trace("norm", w.norm.slice(..n));
+        let (keys, values, angles) = match &mut w.packed {
+            Some(batch) => (&mut batch.keys, &mut batch.values, &batch.angles),
+            None => (&mut cache.k, &mut cache.v, &w.angles),
+        };
         for (name, weight, bias, buf, rows) in [
             ("q", &self.q, &self.q_bias, &mut w.q, 0..n),
-            ("k", &self.k, &self.k_bias, &mut cache.k, step.kv.clone()),
-            ("v", &self.v, &self.v_bias, &mut cache.v, step.kv.clone()),
+            ("k", &self.k, &self.k_bias, &mut *keys, step.kv.clone()),
+            ("v", &self.v, &self.v_bias, &mut *values, step.kv.clone()),
         ] {
             gpu.linear_into(w.norm.slice(..n), weight, h, buf.slice_mut(rows.clone()))
                 .map_err(check(name))?;
@@ -267,18 +353,26 @@ impl Layer {
         let rotary = step.start * dim..(step.start + t) * dim;
         for (name, buf, rows) in [
             ("q_rope", &mut w.q, 0..n),
-            ("k_rope", &mut cache.k, step.kv.clone()),
+            ("k_rope", &mut *keys, step.kv.clone()),
         ] {
             gpu.rotary(
                 buf.slice_mut(rows.clone()),
-                w.angles.slice(rotary.clone()),
+                angles.slice(rotary.clone()),
                 dim,
             )
             .map_err(check(name))?;
             trace(name, buf.slice(rows));
         }
+        let plan = if let Some(batch) = &w.packed {
+            batch
+                .scatter(gpu, &mut cache.k, &mut cache.v)
+                .map_err(check("KV scatter"))?;
+            &batch.plan
+        } else {
+            w.plan.as_ref().ok_or(CudaError::Layout)?
+        };
         gpu.attention_into(
-            &w.plan,
+            plan,
             step.start,
             w.q.slice(..n),
             &cache.k,

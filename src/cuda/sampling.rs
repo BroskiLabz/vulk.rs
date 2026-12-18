@@ -1,6 +1,6 @@
 use super::*;
 
-/// Persistent device-side mask and one-word readback. The valid ID range excludes
+/// Persistent device-side mask and one word per score row. The valid ID range excludes
 /// the sentinel returned for a nonfinite row or an empty candidate set.
 pub(crate) struct Greedy {
     legal: CudaSlice<u8>,
@@ -9,45 +9,61 @@ pub(crate) struct Greedy {
 
 impl Greedy {
     pub(crate) fn new(gpu: &Cuda, legal: &[u8]) -> Result<Self, CudaError> {
-        if legal.is_empty() || legal.len() > i32::MAX as usize {
+        Self::with_capacity(gpu, legal, 1)
+    }
+    pub fn with_capacity(gpu: &Cuda, legal: &[u8], count: usize) -> Result<Self, CudaError> {
+        if !(1..=256).contains(&count) || legal.is_empty() || legal.len() > i32::MAX as usize {
             return Err(CudaError::Layout);
         }
         Ok(Self {
             legal: gpu.stream.clone_htod(legal)?,
-            result: gpu.stream.alloc_zeros(1)?,
+            result: gpu.stream.alloc_zeros(count)?,
         })
     }
 
     pub(crate) fn select(&mut self, gpu: &Cuda, logits: &CudaSlice<f16>) -> Result<u32, CudaError> {
+        let mut host = [0u32];
+        self.select_rows(gpu, logits.as_view(), &mut host)?;
+        if host[0] as usize >= self.legal.len() {
+            return Err(CudaError::InvalidLogits);
+        }
+        Ok(host[0])
+    }
+
+    pub fn select_rows(
+        &mut self,
+        gpu: &Cuda,
+        logits: CudaView<'_, f16>,
+        host: &mut [u32],
+    ) -> Result<(), CudaError> {
         let n = self.legal.len() as u32;
-        if logits.len() != self.legal.len()
+        if host.is_empty()
+            || host.len() > self.result.len()
+            || logits.len() != self.legal.len() * host.len()
             || !Arc::ptr_eq(logits.stream(), &gpu.stream)
             || !Arc::ptr_eq(self.legal.stream(), &gpu.stream)
         {
             return Err(CudaError::Layout);
         }
-        // SAFETY: both inputs have n elements. One block with 256 shared slots
+        // SAFETY: each block reads one full row and the shared legal mask. It
         // writes a single ID, on the stream that owns all three buffers.
         unsafe {
             gpu.stream
                 .launch_builder(&gpu.greedy)
-                .arg(logits)
+                .arg(&logits)
                 .arg(&self.legal)
                 .arg(&n)
                 .arg(&mut self.result)
                 .launch(LaunchConfig {
-                    grid_dim: (1, 1, 1),
+                    grid_dim: (host.len() as u32, 1, 1),
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 })?
         };
-        let mut host = [0u32];
-        gpu.stream.memcpy_dtoh(&self.result, &mut host)?;
+        gpu.stream
+            .memcpy_dtoh(&self.result.slice(..host.len()), host)?;
         gpu.stream.synchronize()?;
-        if host[0] >= n {
-            return Err(CudaError::InvalidLogits);
-        }
-        Ok(host[0])
+        Ok(())
     }
 }
 

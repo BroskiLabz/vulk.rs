@@ -1,5 +1,5 @@
 use super::*;
-use crate::cuda::{Attention, DeviceAttention};
+use crate::cuda::{Attention, DeviceAttention, DeviceBatch};
 
 use crate::model::{KvLayout, cache::BLOCK};
 pub(crate) const STEP: usize = 256;
@@ -13,6 +13,8 @@ pub(super) struct Layout {
     mlp: usize,
     angles: usize,
     vocab: usize,
+    pub pages: usize,
+    pub sequences: usize,
 }
 
 impl Layout {
@@ -41,19 +43,77 @@ impl Layout {
             layers,
             mlp: elements(capacity, p.intermediate_size)?,
             angles: elements(limit, config.head_dim())?,
+            pages: limit.div_ceil(BLOCK),
+            sequences: 0,
             vocab: elements(1, p.vocab_size)?,
         })
+    }
+
+    pub fn size_pool(
+        &mut self,
+        config: &Config,
+        free: u64,
+        limit: Option<u32>,
+        sequences: usize,
+    ) -> Result<(), ForwardError> {
+        let page_bytes = (config.kv_bytes() as u64)
+            .checked_mul(BLOCK as u64)
+            .ok_or(CudaError::Layout)?;
+        if !(1..=STEP).contains(&sequences) || self.vocab > u32::MAX as usize / sequences {
+            return Err(CudaError::Layout.into());
+        }
+        // Packed rows can exceed an individual short context.
+        if self.capacity < STEP {
+            self.hidden = STEP
+                .checked_mul(config.0.hidden_size)
+                .filter(|&n| n <= u32::MAX as usize)
+                .ok_or(CudaError::Layout)?;
+            self.mlp = STEP
+                .checked_mul(config.0.intermediate_size)
+                .filter(|&n| n <= u32::MAX as usize)
+                .ok_or(CudaError::Layout)?;
+            self.capacity = STEP;
+        }
+        self.sequences = sequences;
+        self.pages = 0;
+        let fixed = self.bytes() + config.vocab_size() as u64 + 4 * sequences as u64;
+        let max = (free.saturating_sub(fixed) / page_bytes) as usize;
+        let per_request = self.kv.capacity.div_ceil(BLOCK);
+        let pages = limit.map_or(max.min(per_request * sequences), |n| n as usize);
+        if pages == 0
+            || pages > max
+            || pages
+                > u32::MAX as usize / (BLOCK * config.0.num_key_value_heads * config.head_dim())
+        {
+            return Err(CudaError::Layout.into());
+        }
+        self.pages = pages;
+        Ok(())
+    }
+
+    fn elements(&self) -> usize {
+        self.pages * (self.kv.elements() / self.kv.capacity.div_ceil(BLOCK))
     }
 
     pub fn bytes(&self) -> u64 {
         // Three FP16 hidden buffers plus FP32 context, K/V, gate/up, RoPE and logits.
         let halfs = 5 * self.hidden as u64
-            + 2 * self.kv.elements() as u64 * self.layers as u64
+            + 2 * self.elements() as u64 * self.layers as u64
             + 2 * self.mlp as u64
             + self.angles as u64
-            + self.vocab as u64;
+            + self.vocab as u64 * self.sequences.max(1) as u64;
+        let packed = if self.sequences == 0 {
+            0
+        } else {
+            4 * (self.sequences * self.kv.capacity.div_ceil(BLOCK)
+                + 3 * self.capacity
+                + self.sequences)
+                + 2 * self.capacity
+                    * (self.angles / self.kv.capacity
+                        + 2 * self.kv.elements() / self.kv.capacity.next_multiple_of(BLOCK))
+        };
         let metadata = self.capacity + 2 * self.kv.capacity + self.kv.capacity.div_ceil(BLOCK);
-        2 * halfs + 4 * metadata as u64
+        2 * halfs + 4 * metadata as u64 + packed as u64
     }
 }
 
@@ -64,7 +124,8 @@ pub(super) struct LayerKv {
 
 pub(super) struct Workspace {
     pub ids: CudaSlice<u32>,
-    pub plan: DeviceAttention,
+    pub plan: Option<DeviceAttention>,
+    pub packed: Option<DeviceBatch>,
     pub angles: Buffer,
     pub hidden: Buffer,
     pub norm: Buffer,
@@ -100,22 +161,42 @@ impl Workspace {
         let p = &config.0;
         let rows: Vec<_> = (0..layout.kv.capacity as u32).map(|i| (0, i)).collect();
         let pages: Vec<_> = (0..layout.kv.capacity.div_ceil(BLOCK) as u32).collect();
-        let plan = gpu.prepare_attention(
-            Attention {
-                dim: config.head_dim(),
-                heads: p.num_attention_heads,
-                kv_heads: p.num_key_value_heads,
-                block: BLOCK,
-                tables: &[&pages],
-                rows: &rows,
-            },
-            layout.kv.capacity * p.hidden_size,
-            layout.kv.elements(),
-        )?;
+        let tables = [pages.as_slice()];
+        let attention = Attention {
+            dim: config.head_dim(),
+            heads: p.num_attention_heads,
+            kv_heads: p.num_key_value_heads,
+            block: BLOCK,
+            tables: &tables,
+            rows: &rows,
+        };
+        let (plan, packed) = if layout.sequences == 0 {
+            (
+                Some(gpu.prepare_attention(
+                    attention,
+                    layout.kv.capacity * p.hidden_size,
+                    layout.elements(),
+                )?),
+                None,
+            )
+        } else {
+            (
+                None,
+                Some(DeviceBatch::new(
+                    gpu,
+                    attention,
+                    pages.len() * layout.sequences,
+                    layout.capacity,
+                    layout.elements(),
+                    layout.sequences,
+                )?),
+            )
+        };
         let table = angles(config.head_dim(), layout.kv.capacity, p.rope_theta)?;
         Ok(Self {
             ids: s.alloc_zeros(layout.capacity)?,
             plan,
+            packed,
             angles: s.clone_htod(&table)?,
             hidden: s.alloc_zeros(layout.hidden)?,
             norm: s.alloc_zeros(layout.hidden)?,
@@ -124,15 +205,15 @@ impl Workspace {
             cache: (0..layout.layers)
                 .map(|_| {
                     Ok(LayerKv {
-                        k: s.alloc_zeros(layout.kv.elements())?,
-                        v: s.alloc_zeros(layout.kv.elements())?,
+                        k: s.alloc_zeros(layout.elements())?,
+                        v: s.alloc_zeros(layout.elements())?,
                     })
                 })
                 .collect::<Result<_, CudaError>>()?,
             context: s.alloc_zeros(layout.hidden)?,
             gate: s.alloc_zeros(layout.mlp)?,
             up: s.alloc_zeros(layout.mlp)?,
-            logits: s.alloc_zeros(layout.vocab)?,
+            logits: s.alloc_zeros(layout.vocab * layout.sequences.max(1))?,
         })
     }
 }
@@ -150,6 +231,16 @@ mod tests {
             layout.bytes(),
             2 * (256 * (5 * 2048 + 2 * 256 + 2 * 11008 + 128) + 151936) + 4 * (3 * 256 + 16)
         );
+        let mut pooled = Layout::new(&c, Some(4096)).unwrap();
+        assert!(pooled.size_pool(&c, 0, None, 32).is_err());
+        assert!(pooled.size_pool(&c, 1 << 30, Some(u32::MAX), 32).is_err());
+        assert!(pooled.size_pool(&c, 1 << 30, None, 0).is_err());
+        pooled.size_pool(&c, 1 << 30, None, 32).unwrap();
+        assert!(pooled.bytes() <= 1 << 30);
+        assert!(pooled.bytes() + (576 << 10) + c.vocab_size() as u64 + 128 > 1 << 30);
+        let mut short_pool = Layout::new(&c, Some(17)).unwrap();
+        short_pool.size_pool(&c, 1 << 30, None, 32).unwrap();
+        assert_eq!((short_pool.capacity, short_pool.pages), (256, 64));
         let cached = Layout::new(&c, Some(4096)).unwrap();
         assert_eq!(cached.capacity, 256);
         assert_eq!(cached.hidden, layout.hidden);

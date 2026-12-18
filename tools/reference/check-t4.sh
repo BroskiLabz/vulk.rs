@@ -12,9 +12,10 @@ done
 
 source tools/reference/cuda12.sh
 tests=(cargo test --locked --release --features cuda)
-"${tests[@]}" --lib --tests -- --include-ignored --skip replay_latency --test-threads=1 --nocapture
+"${tests[@]}" --lib --tests -- --include-ignored --skip replay_latency --skip batching_latency --test-threads=1 --nocapture
 if [[ ${VULK_BENCH:-0} == 1 ]]; then
     "${tests[@]}" --lib replay_latency -- --ignored --nocapture
+    "${tests[@]}" --test batching batching_latency -- --ignored --nocapture
 fi
 
 if [[ ${VULK_SANITIZE:-0} == 1 ]]; then

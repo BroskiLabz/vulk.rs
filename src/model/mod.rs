@@ -115,6 +115,11 @@ impl Config {
 pub struct Tokenizer(tokenizers::Tokenizer);
 
 impl Tokenizer {
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn test_bpe() -> Self {
+        Self(tokenizers::from_str(r#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2},"merges":[]},"decoder":{"type":"ByteLevel"}}"#).unwrap())
+    }
+
     pub fn load(dir: &Path, config: &Config) -> Result<Self, ModelError> {
         let tokenizer = tokenizers::from_file(dir.join("tokenizer.json"))?;
         if tokenizer.token_to_id("<|endoftext|>") != Some(config.0.bos_token_id)
@@ -144,7 +149,7 @@ impl Tokenizer {
 
 mod chat;
 pub use chat::{Message, render_chat};
-mod cache;
+pub(crate) mod cache;
 pub use cache::KvLayout;
 mod weights;
 pub use weights::Checkpoint;

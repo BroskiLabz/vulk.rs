@@ -11,7 +11,7 @@ use driver::{CudaView, CudaViewMut, DeviceSlice};
 use half::f16;
 mod ops;
 mod sampling;
-pub(crate) use ops::DeviceAttention;
+pub(crate) use ops::{DeviceAttention, DeviceBatch};
 pub(crate) use sampling::Greedy;
 use std::sync::Arc;
 use thiserror::Error;
@@ -159,7 +159,9 @@ impl Cuda {
                 "\n",
                 include_str!("../kernels/transformer.cu"),
                 "\n",
-                include_str!("../kernels/sampling.cu")
+                include_str!("../kernels/sampling.cu"),
+                "\n",
+                include_str!("../kernels/cache.cu")
             ),
             opts,
         )?;

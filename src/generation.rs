@@ -14,6 +14,12 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum GenerationError {
+    #[error("replica queue full")]
+    Overloaded,
+    #[error("replica closed")]
+    Closed,
+    #[error("output consumer stalled")]
+    Backpressure,
     #[error(transparent)]
     Model(#[from] ModelError),
     #[error(transparent)]
@@ -62,7 +68,7 @@ struct Settings {
     eos_token_id: Stops,
 }
 
-fn stop_ids(json: &[u8], primary: u32, legal: &[u8]) -> Result<Vec<u32>, ModelError> {
+pub(crate) fn stop_ids(json: &[u8], primary: u32, legal: &[u8]) -> Result<Vec<u32>, ModelError> {
     let ids = match serde_json::from_slice::<Settings>(json)?.eos_token_id {
         Stops::One(id) => vec![id],
         Stops::Many(ids) => ids,
@@ -137,21 +143,7 @@ impl<'gpu> Generator<'gpu> {
         if !self.healthy {
             return Err(GenerationError::Unhealthy);
         }
-        let prompt = ids.len();
-        if prompt == 0 || limit == 0 || prompt.checked_add(limit).is_none_or(|n| n > self.capacity)
-        {
-            return Err(GenerationError::Budget {
-                capacity: self.capacity,
-                prompt,
-                limit,
-            });
-        }
-        if ids
-            .iter()
-            .any(|&id| self.legal.get(id as usize) != Some(&1))
-        {
-            return Err(ModelError::Config("prompt ID absent from tokenizer").into());
-        }
+        validate(&ids, limit, self.capacity, &self.legal)?;
         self.next_id = self
             .next_id
             .checked_add(1)
@@ -184,6 +176,66 @@ impl<'gpu> Generator<'gpu> {
         )?;
         Ok(Generation { request, finish })
     }
+}
+
+pub(crate) fn validate(
+    ids: &[u32],
+    limit: usize,
+    capacity: usize,
+    legal: &[u8],
+) -> Result<(), GenerationError> {
+    let prompt = ids.len();
+    if prompt == 0 || limit == 0 || prompt.checked_add(limit).is_none_or(|n| n > capacity) {
+        return Err(GenerationError::Budget {
+            capacity,
+            prompt,
+            limit,
+        });
+    }
+    if ids.iter().any(|&id| legal.get(id as usize) != Some(&1)) {
+        return Err(ModelError::Config("prompt ID absent from tokenizer").into());
+    }
+    Ok(())
+}
+
+pub(crate) fn stage(
+    tokenizer: &Tokenizer,
+    eos: &[u32],
+    limit: usize,
+    r: &Request,
+    decoder: &mut tokenizers::DecodeStream,
+    candidate: Option<u32>,
+) -> Result<(Option<Finish>, String), ModelError> {
+    let finish = candidate.and_then(|id| {
+        if eos.contains(&id) {
+            Some(Finish::Eos)
+        } else if r.output().len() + 1 == limit {
+            Some(Finish::Length)
+        } else {
+            None
+        }
+    });
+    let text = match candidate {
+        None => Ok(String::new()),
+        Some(id) if finish.is_some() => {
+            // Decode once at termination to reconcile an incomplete byte
+            // sequence or a literal replacement character held by DecodeStream.
+            let mut ids = r.output().to_vec();
+            if finish != Some(Finish::Eos) {
+                ids.push(id);
+            }
+            tokenizer.decode(&ids).and_then(|all| {
+                all.get(r.visible_bytes()..)
+                    .map(str::to_owned)
+                    .ok_or(ModelError::Config("invalid decoder prefix"))
+            })
+        }
+        Some(id) => decoder
+            .step(&[id])
+            .map(Option::unwrap_or_default)
+            .map_err(ModelError::Tokenizer),
+    }?;
+    Ok((finish, text))
 }
 
 struct Run<'a> {
@@ -226,35 +278,14 @@ impl Run<'_> {
                 r.fail(ticket);
                 return Err(RequestError::InvalidResult.into());
             }
-            let finish = candidate.and_then(|id| {
-                if self.eos.contains(&id) {
-                    Some(Finish::Eos)
-                } else if r.output().len() + 1 == self.limit {
-                    Some(Finish::Length)
-                } else {
-                    None
-                }
-            });
-            let text = match candidate {
-                None => Ok(String::new()),
-                Some(id) if finish.is_some() => {
-                    // Decode once at termination to reconcile an incomplete byte
-                    // sequence or a literal replacement character held by DecodeStream.
-                    let mut ids = r.output().to_vec();
-                    if finish != Some(Finish::Eos) {
-                        ids.push(id);
-                    }
-                    self.tokenizer.decode(&ids).and_then(|all| {
-                        all.get(r.visible_bytes()..)
-                            .map(str::to_owned)
-                            .ok_or(ModelError::Config("invalid decoder prefix"))
-                    })
-                }
-                Some(id) => decoder
-                    .step(&[id])
-                    .map(Option::unwrap_or_default)
-                    .map_err(ModelError::Tokenizer),
-            }
+            let (finish, text) = stage(
+                self.tokenizer,
+                self.eos,
+                self.limit,
+                r,
+                &mut decoder,
+                candidate,
+            )
             .inspect_err(|_| {
                 r.fail(ticket);
             })?;

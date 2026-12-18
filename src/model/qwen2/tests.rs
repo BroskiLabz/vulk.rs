@@ -227,3 +227,51 @@ fn replay_latency() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires T4, both pinned models and Transformers references"]
+fn packed_isolation() -> Result<(), Box<dyn Error>> {
+    use crate::batch::Batch;
+    let gpu = Cuda::new(0)?;
+    let stream = gpu.stream();
+    for size in ["0.5B", "3B"] {
+        let dir = PathBuf::from(std::env::var("VULK_MODELS")?).join(size);
+        let path = PathBuf::from(std::env::var("VULK_REFERENCE")?);
+        let fixture: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join(format!("decode-{size}.json")))?)?;
+        let ids: Vec<u32> = serde_json::from_value(fixture["tokens"].clone())?;
+        let bytes = fs::read(path.join(format!("forward-{size}.safetensors")))?;
+        let data = SafeTensors::deserialize(&bytes)?;
+        let (mut model, pages) = Qwen2::pooled(&gpu, &dir, Config::load(&dir)?, 4096, 4, Some(13))?;
+        assert_eq!(pages, 13);
+        let mut b = Batch::default();
+        b.push(&[1], 0, [13], true)?;
+        assert!(model.packed(&b).is_err());
+        let mut baseline = None;
+        for neighbour in [12, 345] {
+            b.clear();
+            b.push(&ids[..16], 0, [8], false)?;
+            b.push(&ids[..32], 0, [4, 1], false)?;
+            b.push(&[neighbour; 12], 0, [6], false)?;
+            assert!(model.packed(&b)?.is_none());
+            b.clear();
+            b.push(&ids[16..17], 16, [8, 3], true)?;
+            b.push(&[neighbour; 6], 12, [6, 9], false)?;
+            b.push(&ids[32..33], 32, [4, 1, 7], true)?;
+            b.push(&ids[..31], 0, [10, 0], true)?;
+            let logits = stream.clone_dtoh(&model.packed(&b)?.unwrap())?;
+            stream.synchronize()?;
+            for (n, row) in [17, 33, 31]
+                .into_iter()
+                .zip(logits.as_chunks::<151936>().0.iter())
+            {
+                common::compare_logits(&data, &format!("length_{n}"), row, 0.35, 0.03);
+            }
+            if let Some(prev) = baseline.take() {
+                assert_eq!(logits, prev);
+            }
+            baseline = Some(logits);
+        }
+    }
+    Ok(())
+}

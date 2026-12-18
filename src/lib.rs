@@ -1,4 +1,4 @@
-//! Qwen2.5 model loading, CUDA prefill and request state for the vulk inference engine.
+//! Qwen2.5 inference, paged KV storage and continuous batching on CUDA.
 pub mod model;
 pub mod request;
 
@@ -8,3 +8,12 @@ pub mod cuda;
 
 #[cfg(feature = "cuda")]
 pub mod generation;
+
+#[cfg(any(feature = "cuda", test))]
+mod kv;
+
+#[cfg(feature = "cuda")]
+mod batch;
+
+#[cfg(feature = "cuda")]
+pub mod engine;

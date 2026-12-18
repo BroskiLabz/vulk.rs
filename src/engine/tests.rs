@@ -1,0 +1,354 @@
+use super::*;
+
+fn replica(config: EngineConfig, pages: u32) -> (Scheduler, Client) {
+    config.check().unwrap();
+    let tokenizer = Tokenizer::test_bpe();
+    let scheduler = Scheduler::new(config, tokenizer, vec![1, 1, 1], vec![2], pages);
+    let client = Client(scheduler.shared.clone());
+    (scheduler, client)
+}
+
+fn tick(s: &mut Scheduler) -> bool {
+    s.step(|b, out| {
+        assert_eq!(out.len(), b.scores.len());
+        out.fill(1);
+        Ok(())
+    })
+    .unwrap()
+}
+
+#[test]
+fn staggered_mixed_batch_and_independent_cancellation() {
+    let (mut s, c) = replica(
+        EngineConfig {
+            max_positions: 8,
+            max_active: 4,
+            prefill_chunk: 6,
+            ..Default::default()
+        },
+        12,
+    );
+    let a = c.submit_ids(vec![0; 6], 4).unwrap();
+    let b = c.submit_ids(vec![1; 7], 3).unwrap();
+    assert!(tick(&mut s));
+    assert_eq!(a.text.try_recv().unwrap(), "b");
+    assert!(b.text.try_recv().is_err());
+    let d = c.submit_ids(vec![0; 8], 1).unwrap();
+    s.step(|batch, out| {
+        assert_eq!(batch.ids.len(), 8);
+        assert_eq!(batch.scores, [0, 5]);
+        a.cancel();
+        out.fill(1);
+        Ok(())
+    })
+    .unwrap();
+    let done = a.result.try_recv().unwrap().unwrap();
+    assert_eq!(done.finish, Finish::Cancelled);
+    assert_eq!(done.request.output(), [1]);
+    while tick(&mut s) {}
+    assert_eq!(
+        b.result.try_recv().unwrap().unwrap().request.output(),
+        [1; 3]
+    );
+    assert_eq!(d.result.try_recv().unwrap().unwrap().request.output(), [1]);
+    assert_eq!(s.metrics().committed, 5);
+    assert_eq!(s.metrics().pages.free, 12);
+    assert!(s.metrics().mixed_steps > 0);
+}
+
+#[test]
+fn replay_preserves_pending_ids_and_output() {
+    let (mut s, c) = replica(EngineConfig::default(), 3);
+    let streams: Vec<_> = (0..3)
+        .map(|_| c.submit_ids(vec![0; 16], 18).unwrap())
+        .collect();
+    for _ in 0..100 {
+        if !tick(&mut s) {
+            break;
+        }
+    }
+    for stream in streams {
+        let r = stream.result.try_recv().unwrap().unwrap().request;
+        assert_eq!(r.valid_kv(), 33);
+        assert_eq!(r.output(), [1; 18]);
+        assert_eq!(stream.text.try_iter().collect::<String>(), "b".repeat(18));
+    }
+    let m = s.metrics();
+    assert_eq!(m.committed, 54);
+    assert!(m.preemptions >= 2 && m.replayed_positions >= 32);
+    assert_eq!(m.pages.free, 3);
+}
+
+#[test]
+fn failed_step_closes_replica_and_resolves_every_stream() {
+    let (mut s, c) = replica(
+        EngineConfig {
+            max_active: 1,
+            ..Default::default()
+        },
+        3,
+    );
+    let a = c.submit_ids(vec![1], 2).unwrap();
+    let b = c.submit_ids(vec![0], 2).unwrap();
+    assert!(s.step(|_, _| Err(CudaError::Layout.into())).is_err());
+    for stream in [a, b] {
+        assert!(stream.result.try_recv().unwrap().is_err());
+        assert!(stream.text.try_recv().is_err());
+    }
+    assert!(matches!(
+        c.submit_ids(vec![1], 1),
+        Err(GenerationError::Closed)
+    ));
+    assert!(matches!(
+        s.step(|_, _| panic!()),
+        Err(GenerationError::Unhealthy)
+    ));
+}
+
+#[test]
+fn limits_shutdown_and_waiting_cancellation() {
+    for field in [
+        "context",
+        "positions",
+        "active",
+        "waiting",
+        "tokens",
+        "chunk",
+        "capacity",
+        "pages",
+        "gap",
+    ] {
+        let mut cfg = EngineConfig::default();
+        match field {
+            "context" => cfg.context = 4097,
+            "positions" => cfg.max_positions = 257,
+            "active" => cfg.max_active = 257,
+            "waiting" => cfg.max_waiting = 0,
+            "tokens" => cfg.max_waiting_tokens = 0,
+            "chunk" => cfg.prefill_chunk = 0,
+            "capacity" => cfg.output_capacity = 0,
+            "pages" => cfg.pages = Some(0),
+            _ => cfg.gap_target = Some(Duration::ZERO),
+        }
+        assert!(cfg.check().is_err());
+    }
+    let (mut s, c) = replica(
+        EngineConfig {
+            max_waiting_tokens: 5,
+            max_waiting: 2,
+            ..Default::default()
+        },
+        2,
+    );
+    assert!(matches!(
+        c.submit_ids(vec![0; 31], 2),
+        Err(GenerationError::Budget { capacity: 32, .. })
+    ));
+    assert!(c.submit_ids(vec![99], 1).is_err());
+    let a = c.submit_ids(vec![0; 4], 1).unwrap();
+    assert!(matches!(
+        c.submit_ids(vec![0; 2], 1),
+        Err(GenerationError::Overloaded)
+    ));
+    let b = c.submit_ids(vec![0], 1).unwrap();
+    assert!(matches!(
+        c.submit_ids(vec![0], 1),
+        Err(GenerationError::Overloaded)
+    ));
+    assert_eq!(s.metrics().waiting_tokens, 5);
+    a.cancel();
+    drop(b);
+    assert!(!tick(&mut s));
+    assert_eq!(
+        a.result.try_recv().unwrap().unwrap().finish,
+        Finish::Cancelled
+    );
+    assert_eq!(s.metrics().waiting_tokens, 0);
+    assert_eq!(s.metrics().rejected, 2);
+    let d = c.submit_ids(vec![0; 5], 1).unwrap();
+    c.shutdown();
+    assert!(matches!(
+        c.submit_ids(vec![1], 1),
+        Err(GenerationError::Closed)
+    ));
+    assert!(tick(&mut s));
+    assert_eq!(d.result.try_recv().unwrap().unwrap().request.output(), [1]);
+}
+
+#[test]
+fn row_failure_and_stalled_consumer_are_isolated() {
+    let (mut s, c) = replica(
+        EngineConfig {
+            output_capacity: 1,
+            ..Default::default()
+        },
+        6,
+    );
+    let bad = c.submit_ids(vec![0], 4).unwrap();
+    let stalled = c.submit_ids(vec![1], 4).unwrap();
+    let good = c.submit_ids(vec![1], 4).unwrap();
+    s.step(|_, out| {
+        out.copy_from_slice(&[3, 1, 1]);
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        bad.result.try_recv(),
+        Ok(Err(GenerationError::Cuda(CudaError::InvalidLogits)))
+    ));
+    assert_eq!(good.text.try_recv().unwrap(), "b");
+    tick(&mut s);
+    assert!(matches!(
+        stalled.result.try_recv(),
+        Ok(Err(GenerationError::Backpressure))
+    ));
+    assert_eq!(good.text.try_recv().unwrap(), "b");
+    s.step(|_, out| {
+        out[0] = 2;
+        Ok(())
+    })
+    .unwrap();
+    let done = good.result.try_recv().unwrap().unwrap();
+    assert_eq!(done.finish, Finish::Eos);
+    assert_eq!(done.request.output(), [1, 1, 2]);
+    assert_eq!(s.metrics().pages.free, 6);
+    assert_eq!(s.metrics().failed, 2);
+}
+
+#[test]
+fn tight_deadlines_defer_optional_work() {
+    let (mut s, c) = replica(
+        EngineConfig {
+            gap_target: Some(Duration::from_nanos(1)),
+            ..Default::default()
+        },
+        20,
+    );
+    let first = c.submit_ids(vec![0], 3).unwrap();
+    tick(&mut s);
+    let late = c.submit_ids(vec![0; 200], 1).unwrap();
+    s.step(|b, out| {
+        assert_eq!(b.ids, [1]);
+        out.fill(1);
+        Ok(())
+    })
+    .unwrap();
+    while tick(&mut s) {}
+    assert!(first.result.try_recv().unwrap().is_ok());
+    assert!(late.result.try_recv().unwrap().is_ok());
+    let m = s.metrics();
+    assert_eq!(m.gap_misses, 2);
+    assert!(m.ttft.percentile(95).is_some());
+    assert!(m.itl.percentile(0).is_none());
+    assert!(m.visible_gap.percentile(101).is_none());
+}
+
+#[test]
+fn concurrent_producers_and_repeated_pressure_preserve_progress() {
+    let (mut s, c) = replica(
+        EngineConfig {
+            max_active: 8,
+            max_waiting: 128,
+            max_positions: 16,
+            prefill_chunk: 7,
+            ..Default::default()
+        },
+        5,
+    );
+    let mut responses = Vec::new();
+    for round in 0..10 {
+        std::thread::scope(|scope| {
+            let mut producers = Vec::new();
+            for i in 0..8 {
+                let c = c.clone();
+                producers.push(scope.spawn(move || {
+                    let n = 1 + (17 * i + 13 * round) % 47;
+                    let limit = 1 + (7 * i + round) % 25;
+                    let response = c.submit_scoped(vec![0; n], limit, (i % 2) as u64).unwrap();
+                    (response, n, limit)
+                }));
+            }
+            responses.extend(producers.into_iter().map(|p| p.join().unwrap()));
+        });
+        responses[round * 8 + 3].0.cancel();
+        tick(&mut s);
+    }
+    for _ in 0..4000 {
+        if !tick(&mut s) {
+            break;
+        }
+    }
+    let mut ids = std::collections::HashSet::new();
+    for (stream, n, limit) in responses {
+        let generation = stream.result.try_recv().unwrap().unwrap();
+        let r = generation.request;
+        assert!(ids.insert(r.id()));
+        if generation.finish == Finish::Cancelled {
+            continue;
+        }
+        assert_eq!(r.valid_kv(), n + limit - 1);
+        assert_eq!(r.output(), vec![1; limit]);
+        assert_eq!(
+            stream.text.try_iter().collect::<String>(),
+            "b".repeat(limit)
+        );
+    }
+    let m = s.metrics();
+    assert_eq!((m.completed, m.cancelled, m.failed), (70, 10, 0));
+    assert_eq!(
+        m.pages.live + m.pages.reserved + m.waiting_tokens + m.paused,
+        0
+    );
+    assert!(m.pages.evictions > 0);
+    assert!(m.preemptions > 0);
+    assert_eq!(m.oldest, Duration::ZERO);
+}
+
+#[test]
+fn blocked_head_allows_one_smaller_admission() {
+    let (mut s, c) = replica(EngineConfig::default(), 4);
+    let live = c.submit_ids(vec![0; 33], 4).unwrap();
+    tick(&mut s);
+    let big = c.submit_ids(vec![1; 47], 2).unwrap();
+    let small = c.submit_ids(vec![0], 1).unwrap();
+    let next = c.submit_ids(vec![0], 1).unwrap();
+    tick(&mut s);
+    assert!(small.result.try_recv().unwrap().is_ok());
+    tick(&mut s);
+    assert!(next.result.try_recv().is_err());
+    assert_eq!(s.metrics().waiting, 2);
+    while tick(&mut s) {}
+    for r in [live, big, next] {
+        assert!(r.result.try_recv().unwrap().is_ok());
+    }
+}
+
+#[test]
+fn timing_window_and_short_warmup() {
+    let mut t = Timings::default();
+    for i in 0..1100 {
+        t.record(Duration::from_micros(i));
+    }
+    assert_eq!(t.percentile(100), Some(Duration::from_micros(1099)));
+    assert_eq!(t.percentile(1), Some(Duration::from_micros(86)));
+    let (mut s, c) = replica(
+        EngineConfig {
+            gap_target: Some(Duration::from_secs(10)),
+            ..Default::default()
+        },
+        4,
+    );
+    let a = c.submit_ids(vec![0], 3).unwrap();
+    tick(&mut s);
+    let b = c.submit_ids(vec![0; 33], 1).unwrap();
+    s.step(|batch, out| {
+        assert_eq!(batch.ids.len(), 17);
+        out.fill(1);
+        Ok(())
+    })
+    .unwrap();
+    while tick(&mut s) {}
+    for stream in [a, b] {
+        assert!(stream.result.try_recv().unwrap().is_ok());
+    }
+}

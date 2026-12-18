@@ -1,10 +1,12 @@
 #include <cuda_fp16.h>
 #include <math_constants.h>
 
-// One request, one block. Ignore holes in the tokenizer and padded embedding rows.
-// A nonfinite legal score invalidates the entire step instead of silently winning/losing.
+// One block per score row. Ignore holes in the tokenizer and padded embedding rows.
+// A nonfinite legal score invalidates just this row. Its sentinel is outside the vocabulary.
 extern "C" __global__ void greedy(const half *logits, const unsigned char *legal,
                                   unsigned count, unsigned *result) {
+    logits += size_t(blockIdx.x) * count;
+    result += blockIdx.x;
     __shared__ float scores[256];
     __shared__ unsigned ids[256];
     const unsigned lane = threadIdx.x;

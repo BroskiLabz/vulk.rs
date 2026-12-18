@@ -1,6 +1,9 @@
 //! Checked launches. All buffers belong to one stream and outputs are exclusive views.
 use super::*;
 use driver::CudaModule;
+#[path = "packed.rs"]
+mod packed;
+pub(crate) use packed::DeviceBatch;
 
 pub(super) struct Kernels {
     embedding: CudaFunction,
@@ -9,6 +12,8 @@ pub(super) struct Kernels {
     rotary: CudaFunction,
     swiglu: CudaFunction,
     cast: CudaFunction,
+    gather: CudaFunction,
+    scatter: CudaFunction,
 }
 
 impl Kernels {
@@ -19,6 +24,8 @@ impl Kernels {
             add: module.load_function("add_rows")?,
             rotary: module.load_function("rotary")?,
             swiglu: module.load_function("swiglu")?,
+            gather: module.load_function("gather_rows")?,
+            scatter: module.load_function("scatter_kv")?,
             cast: module.load_function("cast_half")?,
         })
     }
@@ -29,6 +36,8 @@ pub(crate) struct DeviceAttention {
     pages: CudaSlice<u32>,
     rows: CudaSlice<u32>,
     cache: usize,
+    active: usize,
+    split: bool,
     dim: u32,
     heads: u32,
     groups: u32,
@@ -62,6 +71,8 @@ impl Cuda {
             pages: self.stream.clone_htod(&pages)?,
             rows: self.stream.clone_htod(&rows)?,
             cache,
+            active: rows.len() / 2,
+            split: false,
             dim: layout.dim as u32,
             heads: layout.heads as u32,
             groups: layout.kv_heads as u32,
@@ -84,7 +95,7 @@ impl Cuda {
             || n != self.extent(&out)?
             || start
                 .checked_add((n / width) as usize)
-                .is_none_or(|end| end > plan.rows.len() / 2)
+                .is_none_or(|end| end > plan.active)
             || !Arc::ptr_eq(plan.rows.stream(), &self.stream)
             || self.extent(k)? as usize != plan.cache
             || self.extent(v)? as usize != plan.cache
@@ -96,7 +107,11 @@ impl Cuda {
             .rows
             .slice(2 * start..2 * (start + (n / width) as usize));
         // Parallelize a single decode across history. Prefill already has parallel rows.
-        let threads = if n == width && start >= 128 { 256 } else { 32 };
+        let threads = if (n == width && start >= 128) || plan.split {
+            256
+        } else {
+            32
+        };
         // SAFETY: pack validated these rows and cache extents. Each block has one
         // or eight whole warps, and dim is constrained to 64 or 128.
         unsafe {

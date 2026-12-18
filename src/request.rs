@@ -72,10 +72,46 @@ impl Request {
         &self.prompt[self.valid_kv.min(self.prompt.len())..]
     }
     pub fn pending_input(&self) -> Option<(usize, u32)> {
-        if self.status != Status::Running {
+        if self.status != Status::Running
+            || self.valid_kv + 1 != self.prompt.len() + self.output.len()
+        {
             return None;
         }
         self.output.last().map(|&id| (self.valid_kv, id))
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn prompt(&self) -> &[u32] {
+        &self.prompt
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn restart(&mut self, cached: usize) -> Result<(), RequestError> {
+        if self.active.is_some()
+            || cached >= self.prompt.len()
+            || !matches!(self.status, Status::Waiting | Status::Running)
+        {
+            return Err(RequestError::InvalidStep);
+        }
+        self.valid_kv = cached;
+        Ok(())
+    }
+
+    /// Rebuild only previously processed inputs. The last sampled ID stays pending.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn replay(&mut self, ticket: Ticket) -> Result<(), RequestError> {
+        if self.active != Some(ticket)
+            || self.output.is_empty()
+            || self.valid_kv + ticket.inputs >= self.prompt.len() + self.output.len()
+        {
+            return Err(RequestError::InvalidStep);
+        }
+        self.valid_kv += ticket.inputs;
+        self.active = None;
+        Ok(())
     }
 
     pub fn begin(&mut self, step: u64, inputs: usize) -> Result<Ticket, RequestError> {
