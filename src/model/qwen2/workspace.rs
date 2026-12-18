@@ -76,7 +76,7 @@ impl Layout {
         }
         self.sequences = sequences;
         self.pages = 0;
-        let fixed = self.bytes() + config.vocab_size() as u64 + 4 * sequences as u64;
+        let fixed = self.bytes() + crate::cuda::Sampler::bytes(config.vocab_size(), sequences);
         let max = (free.saturating_sub(fixed) / page_bytes) as usize;
         let per_request = self.kv.capacity.div_ceil(BLOCK);
         let pages = limit.map_or(max.min(per_request * sequences), |n| n as usize);
@@ -237,7 +237,10 @@ mod tests {
         assert!(pooled.size_pool(&c, 1 << 30, None, 0).is_err());
         pooled.size_pool(&c, 1 << 30, None, 32).unwrap();
         assert!(pooled.bytes() <= 1 << 30);
-        assert!(pooled.bytes() + (576 << 10) + c.vocab_size() as u64 + 128 > 1 << 30);
+        assert!(
+            pooled.bytes() + (576 << 10) + crate::cuda::Sampler::bytes(c.vocab_size(), 32)
+                > 1 << 30
+        );
         let mut short_pool = Layout::new(&c, Some(17)).unwrap();
         short_pool.size_pool(&c, 1 << 30, None, 32).unwrap();
         assert_eq!((short_pool.capacity, short_pool.pages), (256, 64));

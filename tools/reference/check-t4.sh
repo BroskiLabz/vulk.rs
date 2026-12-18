@@ -6,16 +6,23 @@ export VULK_REFERENCE="${VULK_REFERENCE:-$PWD/target/reference}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 python tools/reference/generate.py "$VULK_MODELS" "$VULK_REFERENCE" "$@"
 python tools/reference/attention.py "$VULK_REFERENCE"
+python tools/reference/sampling.py "$VULK_REFERENCE"
 for size in 0.5B 3B; do
     cmp "tests/fixtures/reference/$size.json" "$VULK_REFERENCE/$size.json"
 done
 
 source tools/reference/cuda12.sh
-tests=(cargo test --locked --release --features cuda)
-"${tests[@]}" --lib --tests -- --include-ignored --skip replay_latency --skip batching_latency --test-threads=1 --nocapture
+tests=(cargo test --locked --release --all-features)
+"${tests[@]}" --lib --tests -- --include-ignored --skip replay_latency --skip batching_latency --skip serving_soak --skip sampling_latency --test-threads=1 --nocapture
+cargo build --locked --release --all-features --bin vulk-server
+python tools/reference/serving.py
+if [[ ${VULK_SOAK:-0} == 1 ]]; then
+    "${tests[@]}" --test serving serving_soak -- --ignored --nocapture
+fi
 if [[ ${VULK_BENCH:-0} == 1 ]]; then
     "${tests[@]}" --lib replay_latency -- --ignored --nocapture
     "${tests[@]}" --test batching batching_latency -- --ignored --nocapture
+    "${tests[@]}" --test serving sampling_latency -- --ignored --nocapture
 fi
 
 if [[ ${VULK_SANITIZE:-0} == 1 ]]; then
@@ -26,7 +33,7 @@ if [[ ${VULK_SANITIZE:-0} == 1 ]]; then
         # Check all project kernels that access shared memory. Avoid instrumenting
         # billions of internal cuBLAS operations in the race detector.
         if [[ $tool == racecheck ]]; then
-            opts+=" --kernel-name kne=paged_gqa --kernel-name kne=rms_norm --kernel-name kne=greedy"
+            opts+=" --kernel-name kne=paged_gqa --kernel-name kne=rms_norm --kernel-name kne=greedy --kernel-name kne=rank_tiles --kernel-name kne=sample_ranked"
             # The focused split-decode probe covers both widths. Avoid tracing
             # every shared access on every prefix of the full replay.
             skip+=(--skip cached_replay)

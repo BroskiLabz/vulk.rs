@@ -3,7 +3,7 @@ use super::*;
 /// Persistent device-side mask and one word per score row. The valid ID range excludes
 /// the sentinel returned for a nonfinite row or an empty candidate set.
 pub(crate) struct Greedy {
-    legal: CudaSlice<u8>,
+    pub(super) legal: CudaSlice<u8>,
     result: CudaSlice<u32>,
 }
 

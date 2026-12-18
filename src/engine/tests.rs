@@ -1,6 +1,6 @@
 use super::*;
 
-fn replica(config: EngineConfig, pages: u32) -> (Scheduler, Client) {
+pub(super) fn replica(config: EngineConfig, pages: u32) -> (Scheduler, Client) {
     config.check().unwrap();
     let tokenizer = Tokenizer::test_bpe();
     let scheduler = Scheduler::new(config, tokenizer, vec![1, 1, 1], vec![2], pages);
@@ -351,4 +351,98 @@ fn timing_window_and_short_warmup() {
     for stream in [a, b] {
         assert!(stream.result.try_recv().unwrap().is_ok());
     }
+}
+
+#[test]
+fn request_randomness_survives_retries_and_abort() {
+    let cfg = GenerationConfig {
+        temperature: 1.,
+        seed: Some(42),
+        ..Default::default()
+    };
+    let mut a = Draws::new(&cfg).unwrap();
+    let mut b = Draws::new(&cfg).unwrap();
+    let first = a.at(0);
+    let second = a.at(1);
+    assert_ne!(first, second);
+    a.at(133);
+    assert_eq!(a.at(0), first);
+    assert_eq!(b.at(1), second);
+    let mut rng = Draws::new(&GenerationConfig {
+        seed: None,
+        ..cfg.clone()
+    })
+    .unwrap();
+    let mut hits = 0;
+    for k in 0..10000 {
+        if rng.at(k) < 0.5 {
+            hits += 1;
+        }
+    }
+    assert!((4600..5400).contains(&hits));
+    let (mut scheduler, client) = replica(
+        EngineConfig {
+            max_active: 2,
+            ..Default::default()
+        },
+        2,
+    );
+    let options = GenerationConfig {
+        max_new_tokens: 14,
+        ..cfg
+    };
+    let a = client
+        .submit_ids_with(vec![1; 16], options.clone(), Some(1))
+        .unwrap();
+    let b = client.submit_ids_with(vec![1; 16], options, None).unwrap();
+    tick(&mut scheduler);
+    tick(&mut scheduler);
+    assert_eq!(scheduler.metrics().paused, 1);
+    let c = client.submit_ids(vec![0], 1).unwrap();
+    client.abort();
+    assert!(!tick(&mut scheduler));
+    for stream in [a, b, c] {
+        assert_eq!(
+            stream.result.try_recv().unwrap().unwrap().finish,
+            Finish::Cancelled
+        );
+    }
+    let m = client.metrics();
+    assert_eq!(m.cancelled, 3);
+    assert_eq!(m.pages.live + m.pages.reserved, 0);
+    assert_eq!(m.committed, m.sampled);
+}
+
+#[test]
+fn stop_and_failed_publication_do_not_leak() {
+    let (mut s, c) = replica(
+        EngineConfig {
+            output_capacity: 1,
+            ..Default::default()
+        },
+        6,
+    );
+    let a = c
+        .submit_ids_with(
+            vec![0],
+            GenerationConfig {
+                stop: vec!["bbb".to_string()],
+                max_new_tokens: 4,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let b = c.submit_ids(vec![0], 3).unwrap();
+    while tick(&mut s) {}
+    assert_eq!(a.result.try_recv().unwrap().unwrap().finish, Finish::Stop);
+    assert!(a.text.try_recv().is_err());
+    assert_eq!(b.text.try_recv().unwrap(), "b");
+    assert!(matches!(
+        b.result.try_recv(),
+        Ok(Err(GenerationError::Backpressure))
+    ));
+    let m = s.metrics();
+    assert_eq!(m.committed, 4);
+    assert_eq!(m.stalled, 1);
 }

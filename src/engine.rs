@@ -3,11 +3,15 @@
 pub use crate::kv::PageStats;
 use crate::{
     batch::Batch,
-    cuda::{Cuda, CudaError, Greedy},
+    cuda::{Cuda, CudaError, Sampler},
     generation::{self, Finish, Generation, GenerationError},
     kv::{Pool, Table},
     model::{Config, KvLayout, Message, ModelError, Qwen2, Tokenizer, cache::BLOCK, render_chat},
     request::{Request, RequestError, Ticket},
+};
+use crate::{
+    completion::StopMatcher,
+    sampling::{Draws, GenerationConfig, TokenLogprob},
 };
 use std::{
     collections::VecDeque,
@@ -20,8 +24,11 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::sync::mpsc as channel;
 mod scheduler;
 use scheduler::Scheduler;
+#[cfg(all(test, feature = "server"))]
+mod http_tests;
 #[cfg(test)]
 mod tests;
 
@@ -79,6 +86,15 @@ pub struct Metrics {
     pub steps: u64,
     pub positions: u64,
     pub committed: u64,
+    pub sampled: u64,
+    pub top_k: u64,
+    pub top_p: u64,
+    pub invalid_rows: u64,
+    pub scored: u64,
+    pub prefilled: u64,
+    pub stalled: u64,
+    pub logprob_rows: u64,
+    pub sampling: Timings,
     pub mixed_steps: u64,
     pub peak_batch: usize,
     pub admitted: u64,
@@ -123,11 +139,45 @@ impl Timings {
 
 type ResultTx = SyncSender<Result<Generation, GenerationError>>;
 
+/// A bounded single-consumer stream with both blocking and async access.
+pub struct Text(Mutex<channel::Receiver<String>>);
+impl Text {
+    pub fn try_recv(&self) -> Result<String, mpsc::TryRecvError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_recv()
+            .map_err(|e| match e {
+                channel::error::TryRecvError::Empty => mpsc::TryRecvError::Empty,
+                channel::error::TryRecvError::Disconnected => mpsc::TryRecvError::Disconnected,
+            })
+    }
+    pub fn recv(&self) -> Result<String, mpsc::RecvError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .blocking_recv()
+            .ok_or(mpsc::RecvError)
+    }
+    pub fn try_iter(&self) -> impl Iterator<Item = String> + '_ {
+        std::iter::from_fn(|| self.try_recv().ok())
+    }
+    pub fn iter(&self) -> impl Iterator<Item = String> + '_ {
+        std::iter::from_fn(|| self.recv().ok())
+    }
+    pub async fn next(&mut self) -> Option<String> {
+        self.0
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .recv()
+            .await
+    }
+}
 /// Drain text concurrently for long requests. A full stream fails independently
 /// and the separate terminal channel always has room for one outcome.
 pub struct Response {
     pub id: u64,
-    pub text: Receiver<String>,
+    pub text: Text,
     pub result: Receiver<Result<Generation, GenerationError>>,
     cancel: Arc<AtomicBool>,
 }
@@ -144,11 +194,13 @@ impl Drop for Response {
 
 struct Submission {
     request: Request,
-    limit: usize,
+    config: GenerationConfig,
+    draws: Draws,
+    logprobs: Vec<TokenLogprob>,
     scope: Option<u64>,
     arrival: Instant,
     cancel: Arc<AtomicBool>,
-    text: SyncSender<String>,
+    text: channel::Sender<String>,
     result: ResultTx,
 }
 
@@ -159,11 +211,13 @@ struct Queue {
     next_id: u64,
     closed: bool,
     rejected: u64,
+    abort: bool,
     bypassed: bool,
 }
 
 struct Shared {
     queue: Mutex<Queue>,
+    snapshot: Mutex<Metrics>,
     ready: Condvar,
     tokenizer: Tokenizer,
     legal: Vec<u8>,
@@ -181,34 +235,82 @@ impl Shared {
 pub struct Client(Arc<Shared>);
 impl Client {
     pub fn submit(&self, messages: &[Message], limit: usize) -> Result<Response, GenerationError> {
+        self.submit_with(
+            messages,
+            GenerationConfig {
+                max_new_tokens: limit,
+                ..Default::default()
+            },
+        )
+    }
+    pub fn submit_with(
+        &self,
+        messages: &[Message],
+        config: GenerationConfig,
+    ) -> Result<Response, GenerationError> {
         let arrival = Instant::now();
-        let ids = self.0.tokenizer.encode(&render_chat(messages)?)?;
-        self.enqueue(ids, limit, None, arrival)
+        config.validate(&self.0.legal)?;
+        self.enqueue(
+            self.0.tokenizer.encode(&render_chat(messages)?)?,
+            config,
+            None,
+            arrival,
+        )
     }
-
+    pub fn submit_text(
+        &self,
+        text: &str,
+        config: GenerationConfig,
+    ) -> Result<Response, GenerationError> {
+        let arrival = Instant::now();
+        config.validate(&self.0.legal)?;
+        self.enqueue(self.0.tokenizer.encode(text)?, config, None, arrival)
+    }
     pub fn submit_ids(&self, ids: Vec<u32>, limit: usize) -> Result<Response, GenerationError> {
-        self.enqueue(ids, limit, None, Instant::now())
+        self.submit_ids_with(
+            ids,
+            GenerationConfig {
+                max_new_tokens: limit,
+                ..Default::default()
+            },
+            None,
+        )
     }
-
-    /// Only requests with the same trusted scope in this replica may share
-    /// full prompt pages. Plain submit and submit_ids opt out of cross-request reuse.
+    /// Only use trusted scopes for cross-request sharing.
     pub fn submit_scoped(
         &self,
         ids: Vec<u32>,
         limit: usize,
         scope: u64,
     ) -> Result<Response, GenerationError> {
-        self.enqueue(ids, limit, Some(scope), Instant::now())
+        self.submit_ids_with(
+            ids,
+            GenerationConfig {
+                max_new_tokens: limit,
+                ..Default::default()
+            },
+            Some(scope),
+        )
     }
-
+    pub fn submit_ids_with(
+        &self,
+        ids: Vec<u32>,
+        config: GenerationConfig,
+        scope: Option<u64>,
+    ) -> Result<Response, GenerationError> {
+        self.enqueue(ids, config, scope, Instant::now())
+    }
     fn enqueue(
         &self,
         ids: Vec<u32>,
-        limit: usize,
+        config: GenerationConfig,
         scope: Option<u64>,
         arrival: Instant,
     ) -> Result<Response, GenerationError> {
+        let limit = config.max_new_tokens;
         generation::validate(&ids, limit, self.0.capacity, &self.0.legal)?;
+        config.validate(&self.0.legal)?;
+        let draws = Draws::new(&config)?;
         let cfg = self.0.config;
         let mut queue = self.0.lock();
         if queue.closed {
@@ -226,13 +328,15 @@ impl Client {
             .ok_or(RequestError::InvalidStep)?;
         let request = Request::new(id, ids, 0)?;
         let cancel = Arc::new(AtomicBool::new(false));
-        let (text, parts) = mpsc::sync_channel(cfg.output_capacity.min(limit));
+        let (text, parts) = channel::channel(cfg.output_capacity.min(limit));
         let (result, done) = mpsc::sync_channel(1);
         queue.next_id = id;
         queue.tokens += request.prompt().len();
         queue.waiting.push_back(Submission {
             request,
-            limit,
+            config,
+            draws,
+            logprobs: Vec::new(),
             scope,
             arrival,
             cancel: cancel.clone(),
@@ -242,12 +346,34 @@ impl Client {
         self.0.ready.notify_one();
         Ok(Response {
             id,
-            text: parts,
+            text: Text(Mutex::new(parts)),
             result: done,
             cancel,
         })
     }
 
+    /// Read the latest owner snapshot without accessing CUDA.
+    pub fn metrics(&self) -> Metrics {
+        self.0
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    pub fn is_closed(&self) -> bool {
+        self.0.lock().closed
+    }
+    /// Cancel all outstanding work at the next safe step boundary.
+    pub fn abort(&self) {
+        let mut queue = self.0.lock();
+        queue.closed = true;
+        queue.abort = true;
+        self.0.ready.notify_all();
+    }
+    #[cfg(feature = "server")]
+    pub(crate) fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        self.0.tokenizer.token_bytes(id)
+    }
     /// Stop admission and wake the owner. Already accepted work drains normally.
     pub fn shutdown(&self) {
         self.0.lock().closed = true;
@@ -258,7 +384,7 @@ impl Client {
 pub struct Engine<'gpu> {
     gpu: &'gpu Cuda,
     model: Qwen2<'gpu>,
-    picker: Greedy,
+    picker: Sampler,
     scheduler: Scheduler,
 }
 
@@ -274,7 +400,7 @@ impl<'gpu> Engine<'gpu> {
             Qwen2::pooled(gpu, dir, config, cfg.context, cfg.max_active, cfg.pages)?;
         let legal = tokenizer.legal_ids(vocab);
         let eos = generation::stop_ids(&settings, primary, &legal)?;
-        let picker = Greedy::with_capacity(gpu, &legal, cfg.max_active)?;
+        let picker = Sampler::new(gpu, &legal, cfg.max_active)?;
         Ok(Self {
             gpu,
             model,
@@ -292,6 +418,21 @@ impl<'gpu> Engine<'gpu> {
     pub fn submit(&self, messages: &[Message], limit: usize) -> Result<Response, GenerationError> {
         self.client().submit(messages, limit)
     }
+    pub fn submit_with(
+        &self,
+        messages: &[Message],
+        config: GenerationConfig,
+    ) -> Result<Response, GenerationError> {
+        self.client().submit_with(messages, config)
+    }
+    pub fn submit_ids_with(
+        &self,
+        ids: Vec<u32>,
+        config: GenerationConfig,
+        scope: Option<u64>,
+    ) -> Result<Response, GenerationError> {
+        self.client().submit_ids_with(ids, config, scope)
+    }
     pub fn metrics(&self) -> Metrics {
         self.scheduler.metrics()
     }
@@ -303,7 +444,10 @@ impl<'gpu> Engine<'gpu> {
     pub fn step(&mut self) -> Result<bool, GenerationError> {
         self.scheduler.step(|batch, out| {
             if let Some(logits) = self.model.packed(batch)? {
-                self.picker.select_rows(self.gpu, logits, out)?;
+                let started = Instant::now();
+                self.picker
+                    .select(self.gpu, logits, &mut batch.sampling, out)?;
+                batch.elapsed = Some(started.elapsed());
             } else {
                 self.gpu.stream().synchronize().map_err(CudaError::from)?;
             }

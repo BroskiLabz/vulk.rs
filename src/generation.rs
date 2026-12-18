@@ -14,6 +14,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum GenerationError {
+    #[error(transparent)]
+    Sampling(#[from] crate::sampling::SamplingError),
     #[error("replica queue full")]
     Overloaded,
     #[error("replica closed")]
@@ -46,6 +48,7 @@ pub enum GenerationError {
 pub enum Finish {
     Eos,
     Length,
+    Stop,
     Cancelled,
 }
 
@@ -54,6 +57,7 @@ pub enum Finish {
 pub struct Generation {
     pub request: Request,
     pub finish: Finish,
+    pub logprobs: Vec<crate::sampling::TokenLogprob>,
 }
 
 #[derive(Deserialize)]
@@ -174,7 +178,11 @@ impl<'gpu> Generator<'gpu> {
             },
             emit,
         )?;
-        Ok(Generation { request, finish })
+        Ok(Generation {
+            request,
+            finish,
+            logprobs: Vec::new(),
+        })
     }
 }
 

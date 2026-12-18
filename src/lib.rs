@@ -17,3 +17,10 @@ mod batch;
 
 #[cfg(feature = "cuda")]
 pub mod engine;
+pub mod sampling;
+
+#[cfg(any(feature = "cuda", test))]
+mod completion;
+
+#[cfg(feature = "server")]
+pub mod server;

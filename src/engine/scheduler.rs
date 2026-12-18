@@ -53,6 +53,7 @@ struct Job {
     sub: Submission,
     table: Table,
     decoder: tokenizers::DecodeStream,
+    stops: StopMatcher,
     last_visible: Option<Instant>,
     last_token: Option<Instant>,
 }
@@ -123,6 +124,7 @@ pub(super) struct Scheduler {
     draining: bool,
     stats: Metrics,
     mixed_service: Service,
+    last_snapshot: Option<Instant>,
 }
 
 impl Submission {
@@ -140,6 +142,7 @@ impl Submission {
         }
         let _ = self.result.try_send(reason.map(|finish| Generation {
             request: self.request,
+            logprobs: self.logprobs,
             finish,
         }));
     }
@@ -160,6 +163,7 @@ impl Scheduler {
         let capacity = config.context.min(pages as usize * BLOCK);
         let shared = Arc::new(Shared {
             queue: Mutex::default(),
+            snapshot: Mutex::default(),
             ready: Condvar::new(),
             tokenizer,
             legal,
@@ -179,6 +183,7 @@ impl Scheduler {
             draining: false,
             stats: Metrics::default(),
             mixed_service: Service::default(),
+            last_snapshot: None,
         }
     }
 
@@ -204,8 +209,9 @@ impl Scheduler {
     }
 
     fn retire_cancelled(&mut self) {
+        let abort = self.shared.lock().abort;
         for i in (0..self.active.len()).rev() {
-            if self.active[i].sub.cancelled() {
+            if abort || self.active[i].sub.cancelled() {
                 let job = self.active.swap_remove(i);
                 self.pool.release(job.table);
                 job.sub.finish(Ok(Finish::Cancelled), &mut self.stats);
@@ -213,7 +219,7 @@ impl Scheduler {
         }
         for _ in 0..self.paused.len() {
             if let Some(job) = self.paused.pop_front() {
-                if job.sub.cancelled() {
+                if abort || job.sub.cancelled() {
                     job.sub.finish(Ok(Finish::Cancelled), &mut self.stats);
                 } else {
                     self.paused.push_back(job);
@@ -223,7 +229,7 @@ impl Scheduler {
         let mut q = self.shared.lock();
         for _ in 0..q.waiting.len() {
             if let Some(s) = q.waiting.pop_front() {
-                if s.cancelled() {
+                if abort || s.cancelled() {
                     q.tokens -= s.request.prompt().len();
                     s.finish(Ok(Finish::Cancelled), &mut self.stats);
                 } else {
@@ -315,6 +321,7 @@ impl Scheduler {
                 sub,
                 table,
                 decoder: self.shared.tokenizer.stream(),
+                stops: StopMatcher::default(),
                 last_visible: None,
                 last_token: None,
             });
@@ -380,6 +387,16 @@ impl Scheduler {
                 budget.min(cfg.prefill_chunk),
             )?;
             budget -= work.n;
+            if work.result.is_some() {
+                let r = &job.sub.request;
+                self.batch.sampling.push(
+                    &job.sub.config,
+                    r.prompt(),
+                    r.output(),
+                    job.sub.draws.at(r.output().len()),
+                    self.shared.legal.len(),
+                );
+            }
             self.work.push(work);
         }
         if decodes != 0 && self.batch.ids.len() > decodes {
@@ -404,34 +421,60 @@ impl Scheduler {
         } else {
             let candidate = work.result.map(|row| self.results[row]);
             if candidate.is_some_and(|id| self.shared.legal.get(id as usize) != Some(&1)) {
+                self.stats.invalid_rows += 1;
                 return Err(CudaError::InvalidLogits.into());
             }
             let (finish, text) = generation::stage(
                 &self.shared.tokenizer,
                 &self.eos,
-                job.sub.limit,
+                job.sub.config.max_new_tokens,
                 r,
                 &mut job.decoder,
                 candidate,
             )?;
+            let prefill = !r.remaining_prompt().is_empty();
+            let cfg = &job.sub.config;
+            let (text, matched) = job.stops.push(&cfg.stop, text, finish.is_some());
+            let finish = if matched { Some(Finish::Stop) } else { finish };
+            let permit = if text.is_empty() {
+                None
+            } else {
+                match job.sub.text.try_reserve() {
+                    Ok(permit) => Some(permit),
+                    Err(channel::error::TrySendError::Full(_)) => {
+                        self.stats.stalled += 1;
+                        return Err(GenerationError::Backpressure);
+                    }
+                    Err(channel::error::TrySendError::Closed(_)) => {
+                        return Ok(Some(Finish::Cancelled));
+                    }
+                }
+            };
             if job.sub.cancel.load(Ordering::Acquire) {
                 return Ok(Some(Finish::Cancelled));
             }
             if !r.commit(work.ticket, candidate.as_slice(), &text, finish.is_some())? {
                 return Err(RequestError::InvalidStep.into());
             }
+            if prefill {
+                self.stats.prefilled += work.n as u64;
+            }
             let now = Instant::now();
-            if candidate.is_some() {
+            if let Some(row) = work.result {
+                if let Some(detail) = self.batch.sampling.details[row].take() {
+                    job.sub.logprobs.push(detail);
+                    self.stats.logprob_rows += 1;
+                }
                 self.stats.committed += 1;
+                self.stats.sampled += u64::from(cfg.temperature > 0.);
+                self.stats.top_k += u64::from(cfg.top_k.is_some());
+                self.stats.top_p += u64::from(cfg.top_p < 1.);
                 if let Some(prev) = job.last_token.replace(now) {
                     self.stats.itl.record(now - prev);
                 }
             }
-            if !text.is_empty() {
-                job.sub
-                    .text
-                    .try_send(text)
-                    .map_err(|_| GenerationError::Backpressure)?;
+            if let Some(permit) = permit {
+                permit.send(text);
                 if let Some(prev) = job.last_visible.replace(now) {
                     let gap = now - prev;
                     self.stats.visible_gap.record(gap);
@@ -450,7 +493,7 @@ impl Scheduler {
 
     fn advance(
         &mut self,
-        execute: impl FnOnce(&Batch, &mut [u32]) -> Result<(), GenerationError>,
+        execute: impl FnOnce(&mut Batch, &mut [u32]) -> Result<(), GenerationError>,
     ) -> Result<bool, GenerationError> {
         self.retire_cancelled();
         self.protect_decodes()?;
@@ -463,9 +506,13 @@ impl Scheduler {
         self.plan()?;
         let results = &mut self.results[..self.batch.scores.len()];
         results.fill(u32::MAX);
+        self.stats.scored += results.len() as u64;
         // The executor synchronizes even when no logits are requested. Until
         // it returns all table pins, including cancelled readers, stay live.
-        execute(&self.batch, results)?;
+        execute(&mut self.batch, results)?;
+        if let Some(t) = self.batch.elapsed {
+            self.stats.sampling.record(t);
+        }
         while let Some(work) = self.work.pop() {
             let i = self.work.len();
             let ticket = work.ticket;
@@ -489,12 +536,21 @@ impl Scheduler {
 
     pub fn step(
         &mut self,
-        execute: impl FnOnce(&Batch, &mut [u32]) -> Result<(), GenerationError>,
+        execute: impl FnOnce(&mut Batch, &mut [u32]) -> Result<(), GenerationError>,
     ) -> Result<bool, GenerationError> {
         if !self.healthy {
             return Err(GenerationError::Unhealthy);
         }
         let result = self.advance(execute);
+        if (self.active.is_empty()
+            || self
+                .last_snapshot
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(100)))
+            && let Ok(mut snapshot) = self.shared.snapshot.try_lock()
+        {
+            *snapshot = self.metrics();
+            self.last_snapshot = Some(Instant::now());
+        }
         if result.is_err() {
             self.stop();
         }

@@ -3,11 +3,22 @@ name = "vulk"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "vulk"
 
 [features]
-cuda = ["dep:cudarc"]
+cuda = ["dep:cudarc", "dep:tokio", "dep:rand_chacha", "dep:rand_core"]
+
+server = ["cuda", "dep:axum", "tokio/rt-multi-thread", "tokio/macros", "tokio/time", "tokio/signal", "tokio/net", "tokio/io-util", "dep:futures-util", "dep:tracing", "dep:tracing-subscriber", "dep:subtle"]
 
 [dependencies]
+rand_chacha = { version = "0.9", optional = true }
+rand_core = { version = "0.9", features = ["os_rng"], optional = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"], optional = true }
+tokio = { version = "1", features = ["sync"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
+tracing = { version = "0.1", optional = true }
+tracing-subscriber = { version = "0.3", optional = true, default-features = false, features = ["fmt"] }
+subtle = { version = "2", optional = true }
 cudarc = { version = "0.19.10", optional = true, default-features = false, features = [
     "std", "driver", "cublas", "nvrtc", "f16", "dynamic-loading", "cuda-12080"
 ] }
@@ -30,3 +41,11 @@ undocumented_unsafe_blocks = "deny"
 name = "vulk"
 path = "src/bin/vulk.rs"
 required-features = ["cuda"]
+
+[[bin]]
+name = "vulk-server"
+path = "src/bin/vulk-server.rs"
+required-features = ["cuda", "server"]
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }

@@ -13,6 +13,8 @@ mod ops;
 mod sampling;
 pub(crate) use ops::{DeviceAttention, DeviceBatch};
 pub(crate) use sampling::Greedy;
+mod distribution;
+pub(crate) use distribution::{Sampler, SamplingRows};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -57,6 +59,7 @@ pub struct Cuda {
     attention: CudaFunction,
     square: CudaFunction,
     greedy: CudaFunction,
+    distribution: distribution::Kernels,
     ops: ops::Kernels,
 }
 
@@ -161,7 +164,9 @@ impl Cuda {
                 "\n",
                 include_str!("../kernels/sampling.cu"),
                 "\n",
-                include_str!("../kernels/cache.cu")
+                include_str!("../kernels/cache.cu"),
+                "\n",
+                include_str!("../kernels/distribution.cu")
             ),
             opts,
         )?;
@@ -172,6 +177,7 @@ impl Cuda {
             attention: module.load_function("paged_gqa")?,
             square: module.load_function("square")?,
             greedy: module.load_function("greedy")?,
+            distribution: distribution::Kernels::load(&module)?,
             ops: ops::Kernels::load(&module)?,
         })
     }

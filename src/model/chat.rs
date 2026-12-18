@@ -4,7 +4,12 @@ use serde::Deserialize;
 use tokenizers::{DecodeOptions, DecodeStream};
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "role", content = "content", rename_all = "lowercase")]
+#[serde(
+    tag = "role",
+    content = "content",
+    rename_all = "lowercase",
+    deny_unknown_fields
+)]
 pub enum Message {
     System(String),
     User(String),
@@ -59,5 +64,24 @@ impl Tokenizer {
             mask[id as usize] = 1;
         }
         mask
+    }
+}
+
+#[cfg(feature = "server")]
+impl Tokenizer {
+    /// Qwen byte-level BPE pieces may end inside a UTF-8 scalar. Preserve the
+    /// original bytes even if the individual piece renders as a replacement.
+    pub(crate) fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        let token = self.0.id_to_token(id)?;
+        let mut bytes = Vec::with_capacity(token.len());
+        for ch in token.chars() {
+            bytes.push(match ch as u32 {
+                256..=288 => (ch as u32 - 256) as u8,
+                289..=322 => (ch as u32 - 289 + 127) as u8,
+                323 => 173,
+                n => u8::try_from(n).ok()?,
+            });
+        }
+        Some(bytes)
     }
 }

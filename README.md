@@ -2,9 +2,111 @@
 
 Rust inference engine for text generation. [Architecture](docs/architecture.md) · [Diagram](Architecture.svg)
 
-Phase 3 serves concurrent greedy completions from Qwen2.5 Instruct 0.5B or 3B on
-one NVIDIA T4. Each replica shares one model, a paged KV pool and reusable
-scratch buffers. Python generates independent test references.
+Phase 4 serves Qwen2.5 Instruct 0.5B or 3B on one NVIDIA T4 per replica.
+Clients can share the Rust engine or connect over HTTP. Requests share model
+weights and a paged KV pool. Each request owns its sampling and output state.
+Python is used for independent validation.
+
+## Run the HTTP server
+
+Build the server with the pinned toolchain. Use one of the checkpoint directories
+from the [T4 setup](#reproduce-the-checks-on-a-t4). When using system CUDA 12.8
+libraries, run the binary directly. In the pinned Kaggle environment use
+
+```sh
+cargo build --locked --release --features server --bin vulk-server
+bash tools/reference/cuda12.sh target/release/vulk-server \
+  --model "$VULK_MODELS/0.5B" --model-name Qwen2.5-0.5B-Instruct \
+  --host 127.0.0.1 --port 8000 --device 0 --max-active 32
+```
+
+The server logs readiness after loading the model. The default model name is
+the checkpoint directory's last component. To stream a chat response, run
+
+```sh
+curl -N http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen2.5-0.5B-Instruct","messages":[{"role":"user","content":"Count to ten."}],"max_tokens":48,"temperature":0.8,"top_k":40,"top_p":0.9,"seed":42,"stream":true,"stream_options":{"include_usage":true}}'
+```
+
+Set `VULK_API_KEY` before starting to require `Authorization: Bearer <key>`
+on every route, including metrics and health. The binary requires a key for
+non-loopback binds. Use a trusted TLS terminator for external clients. The
+listener itself speaks plain HTTP/1. Request bodies and keys are excluded from
+the normal logs. HTTP requests cannot set prefix-sharing scopes.
+
+### Text API
+
+The API implements a text-only subset of OpenAI Chat Completions and Completions.
+One request produces one choice. Unsupported fields are rejected. Tool calls,
+images and structured outputs are outside this subset.
+
+| Route | Behavior |
+| --- | --- |
+| `POST /v1/chat/completions` | Accept a model name and plain-text messages. An optional system message can precede alternating user and assistant messages ending in a user turn. |
+| `POST /v1/completions` | Accept a model name and one nonempty string in `prompt`. Skip the chat template. |
+| `GET /v1/models` | Return the single loaded model. |
+| `GET /health` and `GET /ready` | Check HTTP liveness and worker admission respectively. |
+| `GET /metrics` | Read Prometheus text counters, gauges and rolling p95 estimates without synchronizing the GPU. |
+
+Use `stream: false` (default) for one JSON response. SSE uses a stable ID,
+ordered text updates, a finish event and `[DONE]`. Chat streams start with
+the assistant role. With `stream_options.include_usage`, the final usage
+event has no choices. Midstream failures send an error object and end the
+stream without a success marker. Before streaming, errors use 400 for
+invalid inputs, 401 for authentication, 404 for model mismatch, 413 for body
+size, 429 for overload, 503 for unavailable service and 500 for execution
+errors. Clients must handle transport failures after partial delivery.
+
+### Sampling and stops
+
+The [request options](src/sampling.rs) apply to both endpoints. Generation
+defaults to greedy with 128 new tokens. Set a positive temperature to sample.
+
+| Setting | Semantics |
+| --- | --- |
+| `max_tokens`, `max_completion_tokens` or `max_new_tokens` | Supply one alias. The formatted prompt and positive budget must fit the configured context. |
+| `temperature` | Zero selects the highest legal score with lower ID breaking ties. Sampling accepts 1e-6 through 2. |
+| `top_k`, `top_p` | Optional positive vocabulary count followed by the smallest ranked prefix reaching the probability threshold in (0, 1]. Defaults keep the full distribution. |
+| `repetition_penalty` | 0.01 through 100, default 1. Apply once to every token seen in the prompt or output. Divide positive scores and multiply negative scores. |
+| `frequency_penalty`, `presence_penalty` | Each ranges from -2 to 2, default 0. Subtract frequency times the generated count and presence once for previously generated IDs. |
+| `banned_tokens` | Up to 256 tokenizer IDs. Mask them alongside vocabulary holes before selection. |
+| `seed` | Optional unsigned 64-bit seed. ChaCha8 draws depend on the committed output position. Replay consumes no draws. Different floating-point logits can still change the selected IDs. |
+| `stop` | One string or up to four nonempty strings of at most 256 bytes each. First completed match wins. Longest wins if multiple matches end together. |
+| `logprobs` | Chat accepts a boolean and optional `top_logprobs` from 0 through 20. Raw completions accept an integer from 0 through 20. Limit the requested budget times one plus the alternative count to 8,192 records. |
+
+Scores are log probabilities after filtering and renormalization. Greedy
+scores use unit temperature. The SSE finish event carries requested scores.
+The HTTP response excludes EOS and any token whose full bytes would expose
+a suppressed stop. Usage counts all committed IDs including a terminating ID.
+The [stop matcher](src/completion.rs) buffers possible stop prefixes and releases
+unmatched text in order. Incomplete UTF-8 is reconciled on normal completion.
+
+The original greedy kernel handles ordinary greedy batches. Other batches use
+[ranked sampling](kernels/distribution.cu). Each score row has its own masks,
+history and draw. The GPU builds counts from committed IDs, sorts tiles in
+shared memory, merges only the required ranks, and selects from the exact
+retained mass. Unrestricted top-p considers the full legal vocabulary. Only
+IDs, status and compact score data return to the host. Two rank buffers and
+a count buffer cost 20 bytes per padded vocabulary entry per active slot.
+The worker accounts for this scratch space before sizing its KV pool.
+
+### Resource limits and shutdown
+
+The HTTP adapter bounds connections at 256, bodies at 1 MiB, pending admission
+at 64 and concurrent blocking CPU operations at eight. Body intake has a
+15-second deadline. A stalled socket write times out after 30 seconds. The
+inference thread never waits for socket capacity. Closing a stream drops its
+request handle. SIGINT or SIGTERM closes admission, drains accepted requests
+for up to 30 seconds and cancels remaining work at a safe step boundary.
+Already running GPU operations must finish before their buffers can be reused.
+
+Engine counters use the `vulk_` prefix. Use rates of `vulk_output_tokens_total`
+and `vulk_prompt_tokens_total` for throughput. Queue, first text, token and
+visible-gap percentiles measure local delivery. The sample readback interval
+also includes any outstanding forward work on the same CUDA stream. Measure
+network receipt separately. The worker publishes snapshots at step boundaries
+approximately every 100 ms and when idle.
 
 ## Concurrent Rust API
 
@@ -33,6 +135,14 @@ fn serve(dir: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 ```
+
+For per-request settings use `Engine::submit_with`, `Client::submit_with` or
+`submit_ids_with(ids, config, scope)` with `sampling::GenerationConfig`.
+`Client::submit_text` accepts a raw prompt. Existing methods keep greedy
+defaults. Requested scores are in `Generation::logprobs`. The text field is
+now a bounded `Text` receiver with blocking `recv` and `iter`, nonblocking
+`try_recv` and `try_iter`, and async `next().await`. Use the async method
+inside Tokio. Drain text before reading the terminal result.
 
 The example bounds both answers below the default 64-update channel capacity.
 For longer answers, drain each `Response::text` concurrently. A full channel
@@ -186,12 +296,14 @@ on an image with CUDA 13 installed. It then runs the release correctness suite o
 The device tests require the T4 and pinned libraries. A missing prerequisite fails the run.
 
 For subsequent runs, keep the same environment and paths and omit `--download`.
-Set `VULK_BENCH=1` to include fixed-input latency and concurrent generation
-measurements. To repeat only the concurrent benchmark after setup, run
+The script also tests the real HTTP server over loopback with both checkpoints.
+Set `VULK_BENCH=1` to include fixed-input latency, concurrent generation
+and mixed sampling measurements. Set `VULK_SOAK=1` to add 30 minutes of
+sustained 0.5B inference. `VULK_SOAK_SECONDS` overrides that duration. To repeat only the concurrent benchmark after setup, run
 `bash tools/reference/cuda12.sh cargo test --release --locked --features cuda --test batching batching_latency -- --ignored --nocapture`.
 Set `VULK_SANITIZE=1` to additionally run Compute Sanitizer on the GPU unit tests,
 including both real decoder stacks, the synthetic checkpoint and the Phase 0 probes.
-Racecheck targets `rms_norm`, `paged_gqa` and `greedy`. It exercises the two attention
+Racecheck targets `rms_norm`, `paged_gqa`, `greedy`, `rank_tiles` and `sample_ranked`. It exercises the two attention
 head widths with a focused split-decode test and skips the long replay. Memcheck,
 synccheck and initcheck include that replay and run without kernel filters.
 The script expects `0.5B/` and `3B/` under `VULK_MODELS`, with regular checkpoint files.
@@ -216,6 +328,13 @@ existing snapshots, use `cargo test --locked --release --test models -- --includ
 | [Scheduler](src/engine/tests.rs) | Simulate arrivals, overload, replay, cancellation during execution, stalled streams, row failures, GPU failure and concurrent producers. |
 | [Batching](tests/batching.rs) | Check staggered requests, real model output, prefix isolation, long contexts, constrained pools, shutdown and threaded submission. |
 
+Additional Phase 4 checks compare [Rust and CUDA sampling](src/cuda/distribution.rs)
+with an independent [PyTorch fixture](tools/reference/sampling.py). The
+[loopback tests](tools/reference/serving.py) check JSON, SSE, usage, stops,
+seeded scores, malformed requests, disconnect cleanup and concurrency.
+[Serving tests](tests/serving.rs) exercise preemption, mixed decoding and device
+memory stability.
+
 The reference checks converted weights against the BF16 originals with a maximum absolute
 error of 2⁻²⁵, half one FP16 subnormal step. Rust checks all converted weights for finiteness
 and compares sampled bias values bit for bit. The [JSON fixtures](tests/fixtures/reference)
@@ -229,6 +348,60 @@ The absolute error limit of `2e-5` applies to the seeded FP32 attention probes o
 | --- | ---: | ---: | ---: | ---: |
 | 0.5B | 290 | 14 / 2 | 64 | 4.77e-7 |
 | 3B | 434 | 16 / 2 | 128 | 7.16e-7 |
+
+## Phase 4 T4 measurements
+
+On 2026-12-18, the release suite on Kaggle passed 61 correctness tests in
+15 test binaries, including the Phase 0–3 regressions. All 61 passed again
+under LLVM instrumentation. Together with the server checks, this covered
+3,597 of 3,723 executable Rust source lines (96.62%, excluding tests).
+The three timing benchmarks and the sustained run are separate from the
+correctness count. Compute Sanitizer reported no
+errors, leaked allocations or shared-memory hazards in the probes described
+above. Racecheck covered selected project kernels.
+
+The 30-minute 0.5B [soak](tests/serving.rs) ran 12,758 rounds of eight
+requests, generating 1,224,476 tokens. Every round returned all 32 KV pages
+to the free or idle pool. After warm-up, free GPU memory sampled at the end
+of each round stayed at 14,471,200,768 bytes. These samples do not measure
+peak allocations during a step.
+
+The table compares the [Phase 3 burst](tests/batching.rs) at `e7861f6`
+with the same burst on Phase 4. Both runs used a warm T4, 32 requests, eight
+active slots and 200 greedy output tokens. Each direct run used pretokenized
+input. [HTTP measurements](tools/reference/serving.py) include fresh loopback
+connections, JSON encoding, tokenization and reading all responses. Rates
+are output tokens/s. Each HTTP column gives the median of three runs with
+the release binary. Arrival order and batch composition vary across runs,
+so a higher SSE result does not establish a speedup over direct calls.
+
+| Model | Phase 3 direct | Phase 4 direct | JSON | SSE | SSE first text p95 (ms) | SSE visible gap p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.5B | 670.4 | 660.1 | 648.7 | 679.2 | 226.39 | 12.38 |
+| 3B | 153.1 | 150.9 | 147.6 | 154.2 | 1,040.85 | 65.28 |
+
+Both checkpoints returned matching JSON and streamed continuations, usage
+and requested log probabilities. Disconnecting during generation released
+the request's KV pages. A separate SIGINT check on 0.5B let an accepted
+stream deliver its full response, usage and `[DONE]` before the process exited.
+
+The [sampling benchmark](tests/serving.rs) used the same prompt with a
+12-token budget per request, sweeping 1, 2, 4, 8, 16 and 32 active requests.
+All 96 configurations produced visible text on every request. The table
+shows tokens/s at 32 active requests. Mixed batches rotate through the
+other seven configurations and a row combining penalties, filtering and
+log probabilities.
+
+| Sampling mode | 0.5B | 3B |
+| --- | ---: | ---: |
+| Greedy | 1,858.6 | 400.6 |
+| Temperature 0.8 | 1,232.1 | 356.1 |
+| Top-k 40 | 1,730.9 | 388.3 |
+| Top-p 0.9 | 1,236.7 | 350.1 |
+| Top-k 40 then top-p 0.9 | 1,744.0 | 386.6 |
+| Greedy with penalties | 1,732.9 | 385.1 |
+| Top-k 40 with five log probabilities | 1,718.0 | 383.5 |
+| Mixed | 1,443.8 | 365.6 |
 
 ## Phase 3 T4 measurements
 

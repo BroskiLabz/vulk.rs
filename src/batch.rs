@@ -10,6 +10,8 @@ pub(crate) struct Batch {
     pub rows: Vec<u32>,
     pub slots: Vec<u32>,
     pub scores: Vec<u32>,
+    pub elapsed: Option<std::time::Duration>,
+    pub sampling: crate::cuda::SamplingRows,
     writable: HashSet<u32>,
     read: HashSet<u32>,
     pub sequences: usize,
@@ -22,6 +24,8 @@ impl Batch {
         self.rows.clear();
         self.slots.clear();
         self.scores.clear();
+        self.sampling.clear();
+        self.elapsed = None;
         self.writable.clear();
         self.read.clear();
         self.sequences = 0;
