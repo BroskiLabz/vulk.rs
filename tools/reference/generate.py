@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import torch
+from decode import generate_cached
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from safetensors.torch import save_file
@@ -187,6 +188,7 @@ def generate(path, out):
     (out / f"{size}.json").write_text(
         json.dumps(fixture, indent=2, ensure_ascii=False) + "\n"
     )
+    generate_cached(model, tokenizer, cases[0]["ids"], out, size)
     print(size, greedy, tokenizer.decode(greedy))
 
 

@@ -10,7 +10,9 @@ use cudarc::{
 use driver::{CudaView, CudaViewMut, DeviceSlice};
 use half::f16;
 mod ops;
+mod sampling;
 pub(crate) use ops::DeviceAttention;
+pub(crate) use sampling::Greedy;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -18,6 +20,8 @@ use thiserror::Error;
 pub enum CudaError {
     #[error("missing CUDA driver, NVRTC or cuBLAS shared library")]
     MissingLibrary,
+    #[error("empty candidate set or nonfinite legal logit")]
+    InvalidLogits,
     #[error("unsupported compute capability {0:?}")]
     Unsupported((i32, i32)),
     #[error(transparent)]
@@ -52,6 +56,7 @@ pub struct Cuda {
     blas: CudaBlas,
     attention: CudaFunction,
     square: CudaFunction,
+    greedy: CudaFunction,
     ops: ops::Kernels,
 }
 
@@ -152,7 +157,9 @@ impl Cuda {
             concat!(
                 include_str!("../kernels/phase0.cu"),
                 "\n",
-                include_str!("../kernels/transformer.cu")
+                include_str!("../kernels/transformer.cu"),
+                "\n",
+                include_str!("../kernels/sampling.cu")
             ),
             opts,
         )?;
@@ -162,6 +169,7 @@ impl Cuda {
             blas,
             attention: module.load_function("paged_gqa")?,
             square: module.load_function("square")?,
+            greedy: module.load_function("greedy")?,
             ops: ops::Kernels::load(&module)?,
         })
     }
@@ -271,6 +279,7 @@ impl Cuda {
         let mut output = stream.alloc_zeros::<f32>(q.len() + 32)?;
         self.attention_into(
             &plan,
+            0,
             query.as_view(),
             &keys,
             &values,

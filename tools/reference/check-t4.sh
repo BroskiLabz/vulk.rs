@@ -10,28 +10,28 @@ for size in 0.5B 3B; do
     cmp "tests/fixtures/reference/$size.json" "$VULK_REFERENCE/$size.json"
 done
 
-# cudarc tries unversioned libraries first. Keep Kaggle's CUDA 13 out of this process.
-nvidia=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib") + "/nvidia")')
-links=$(mktemp -d)
-trap 'rm -rf "$links"' EXIT
-ln -s "$nvidia/cuda_nvrtc/lib/libnvrtc.so.12" "$links/libnvrtc.so"
-ln -s "$nvidia/cublas/lib/libcublas.so.12" "$links/libcublas.so"
-export CUDA_INCLUDE_DIR="$nvidia/cuda_runtime/include"
-export LD_LIBRARY_PATH="$links:$nvidia/cuda_nvrtc/lib:$nvidia/cublas/lib:$nvidia/cuda_runtime/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+source tools/reference/cuda12.sh
 tests=(cargo test --locked --release --features cuda)
-"${tests[@]}" --lib --tests -- --include-ignored --test-threads=1 --nocapture
+"${tests[@]}" --lib --tests -- --include-ignored --skip replay_latency --test-threads=1 --nocapture
+if [[ ${VULK_BENCH:-0} == 1 ]]; then
+    "${tests[@]}" --lib replay_latency -- --ignored --nocapture
+fi
 
 if [[ ${VULK_SANITIZE:-0} == 1 ]]; then
     for tool in memcheck racecheck synccheck initcheck; do
         opts="--tool $tool --error-exitcode 97"
+        skip=(--skip replay_latency)
         if [[ $tool == memcheck ]]; then opts+=" --leak-check full"; fi
-        # Only these two project kernels access shared memory. Avoid instrumenting
+        # Check all project kernels that access shared memory. Avoid instrumenting
         # billions of internal cuBLAS operations in the race detector.
         if [[ $tool == racecheck ]]; then
-            opts+=" --kernel-name kne=paged_gqa --kernel-name kne=rms_norm"
+            opts+=" --kernel-name kne=paged_gqa --kernel-name kne=rms_norm --kernel-name kne=greedy"
+            # The focused split-decode probe covers both widths. Avoid tracing
+            # every shared access on every prefix of the full replay.
+            skip+=(--skip cached_replay)
         fi
         echo "Testing $tool"
         CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="compute-sanitizer $opts" \
-            "${tests[@]}" --lib --test cuda --test checkpoint -- --include-ignored --test-threads=1
+            "${tests[@]}" --lib --test cuda --test checkpoint -- --include-ignored "${skip[@]}" --test-threads=1
     done
 fi

@@ -1,12 +1,56 @@
 # vulk.rs
 
-Rust inference engine for concurrent text generation. [Architecture](docs/architecture.md) · [Diagram](Architecture.svg)
+Rust inference engine for text generation. [Architecture](docs/architecture.md) · [Diagram](Architecture.svg)
 
-Phase 1 runs a complete Qwen2.5 Instruct prefill on a single NVIDIA T4.
-The Rust library loads the 0.5B or 3B checkpoint once, processes one formatted
-prompt and scores the next token. Python is only used to produce test references.
+Phase 2 streams greedy completions from Qwen2.5 Instruct 0.5B and 3B on one NVIDIA T4.
+Each worker serves one request at a time and reuses its weights, KV storage and
+scratch buffers. Python generates independent test references.
 
-## Using the forward pass
+## Generate text
+
+Use a local checkpoint directory containing the files in the [manifest](tools/reference/SHA256SUMS).
+The [T4 setup](#reproduce-the-checks-on-a-t4) below downloads both pinned snapshots.
+Make CUDA 12.8 NVRTC, cuBLAS and the CUDA headers available to the process.
+
+```sh
+cargo run --release --locked --features cuda -- --model "$VULK_MODELS/0.5B" \
+    --prompt "What is the capital of France?" --max-new-tokens 32
+```
+
+On Kaggle with the reference virtual environment active, prefix the command
+with `bash tools/reference/cuda12.sh` to select its CUDA 12.8 libraries.
+
+The single-prompt command writes only the generated text to stdout. Diagnostics
+go to stderr. Omit `--prompt` for interactive chat. Enter one turn per line,
+`/reset` to clear the conversation or `/quit` to exit. Each turn renders the full
+history and starts a fresh request. The default budget is 128 new tokens.
+Formatted prompt length plus budget must fit `--context` (default and maximum
+4,096). The worker rejects overlong input without truncating it.
+
+### Rust API and cache lifetime
+
+Create a [Generator](src/generation.rs) with `Generator::load(&gpu, dir, capacity)`.
+Use `generate` with [plain-text messages](src/model/chat.rs) or `generate_ids`
+with a preformatted prompt. Chat accepts an optional system message followed by
+alternating user and assistant messages ending in a user turn. Pass an
+`AtomicBool` for cancellation and a callback returning `io::Result<()>` for text.
+
+* Prefill appends up to 256 tokens per step. Only the final chunk projects logits.
+  Decode consumes exactly the previous sampled ID. After a successful completion,
+  valid KV length is prompt length plus committed output length minus one.
+* Each layer retains post-RoPE keys and biased values in FP16 with 16-token pages.
+  At 4,096 positions the [cache](src/model/cache.rs) uses 48 MiB for 0.5B and
+  144 MiB for 3B. A new request resets the logical prefix to zero. Causal row
+  bounds keep stale or provisional slots invisible.
+* [Device argmax](kernels/sampling.cu) masks padded IDs, rejects nonfinite scores
+  for legal tokens and resolves ties to the lowest ID. Only one ID crosses to the
+  host per scored step. The committed IDs include a sampled EOS from
+  `generation_config.json`. The text stream omits EOS and buffers split UTF-8.
+* The worker checks cancellation before execution and before commit. The callback
+  receives only committed text. A callback error ends the request. A GPU execution
+  failure requires recreating the worker.
+
+## Using the standalone forward pass
 
 Build with `--features cuda`. Create one [Qwen2](src/model/qwen2.rs) per worker.
 `Qwen2::load(&gpu, dir)` validates the snapshot and reserves weights, scratch space
@@ -25,8 +69,7 @@ The [workspace](src/model/qwen2/workspace.rs) holds one layer's temporary K/V,
 sequential 16-token pages, causal row limits and precomputed split-half RoPE values.
 All decoder layers reuse these buffers. No intermediate activations cross the host
 boundary during normal execution. The final RMSNorm and tied vocabulary projection
-run only on the last row. Each call starts at position zero. Persistent KV, chat
-rendering and the autoregressive loop belong to Phase 2.
+run only on the last row. Each standalone call starts at position zero.
 
 ## Local checks
 
@@ -66,14 +109,16 @@ bash tools/reference/check-t4.sh --download
 The script fetches the two [pinned revisions](tools/reference/generate.py), verifies the
 [SHA-256 manifest](tools/reference/SHA256SUMS), generates reference outputs and compares
 them with the checked-in samples. It selects the environment's CUDA 12.8 libraries even
-on an image with CUDA 13 installed. It then runs every Rust test in release mode on one T4.
+on an image with CUDA 13 installed. It then runs the release correctness suite on one T4.
 The device tests require the T4 and pinned libraries. A missing prerequisite fails the run.
 
 For subsequent runs, keep the same environment and paths and omit `--download`.
+Set `VULK_BENCH=1` to include the fixed-input latency measurements.
 Set `VULK_SANITIZE=1` to additionally run Compute Sanitizer on the GPU unit tests,
 including both real decoder stacks, the synthetic checkpoint and the Phase 0 probes.
-Racecheck targets the two kernels that access shared memory, `rms_norm` and
-`paged_gqa`. Memcheck, synccheck and initcheck run without kernel filters.
+Racecheck targets `rms_norm`, `paged_gqa` and `greedy`. It exercises the two attention
+head widths with a focused split-decode test and skips the long replay. Memcheck,
+synccheck and initcheck include that replay and run without kernel filters.
 The script expects `0.5B/` and `3B/` under `VULK_MODELS`, with regular checkpoint files.
 Keep generated artifacts outside the repository. To run only the Rust model tests against
 existing snapshots, use `cargo test --locked --release --test models -- --include-ignored`.
@@ -89,6 +134,9 @@ existing snapshots, use `cargo test --locked --release --test models -- --includ
 | [Attention](kernels/phase0.cu) | Read pre-populated noncontiguous pages, enforce causal positions and keep requests separate. Compare each FP32 result with independent dense PyTorch attention. |
 | [Decoder](src/model/qwen2/tests.rs) | Compare 16 intermediate tensors against eager Transformers, including the context entering the attention output projection. Changing token 16 must leave all earlier hidden states unchanged. |
 | [Prefill](tests/forward.rs) | Compare all 151,936 logits and the greedy token for five prompts and nine lengths per model. Exercise invalid inputs, repeated tokens, alternating lengths and stable memory use. |
+| [Cached replay](src/model/qwen2/tests.rs) | Compare 13 boundaries through position count 513 with cached and uncached Transformers. Check every previous KV element for bitwise stability and compare three layers of stored keys and values with the reference. |
+| [Generation](tests/generation.rs) | Match independent greedy continuations, EOS, byte counts and cache length. Exercise cancellation, callback failure, context boundaries and worker reuse. |
+| [CLI](tests/cli.rs) | Check output and diagnostics in a subprocess, then follow-up chat, reset and exit. |
 
 The reference checks converted weights against the BF16 originals with a maximum absolute
 error of 2⁻²⁵, half one FP16 subnormal step. Rust checks all converted weights for finiteness
@@ -103,6 +151,41 @@ The absolute error limit of `2e-5` applies to the seeded FP32 attention probes o
 | --- | ---: | ---: | ---: | ---: |
 | 0.5B | 290 | 14 / 2 | 64 | 4.77e-7 |
 | 3B | 434 | 16 / 2 | 128 | 7.16e-7 |
+
+## Phase 2 T4 measurements
+
+The 2026-12-18 Kaggle run used one T4 per worker. All 31 correctness tests
+passed across 11 test binaries. A second run with LLVM instrumentation exercised
+1,392 of 1,445 Rust source lines (96.33%, excluding tests). Compute Sanitizer
+reported zero errors, leaks and shared-memory hazards for the scope described
+above. Both models matched the cached and uncached Transformers top token at
+each replay boundary. The test checks
+all 151,936 logits per row. Relative L2 error must stay within 2.5%. The absolute
+limits are 0.55 against cached Transformers and 0.35 against full recomputation.
+The largest observed absolute error was 0.308594 and the largest relative L2
+error was 1.6523% across both comparisons.
+The [generation test](tests/generation.rs) checks the exact continuation on
+arithmetic, counting, code, multilingual text and geography, plus the last two IDs
+after a 4,094-token prompt. All 48 expected IDs per model matched. With the
+worker already loaded, processing a 4,095-token prompt and producing one ID
+took 5.06 s (0.5B) and 10.87 s (3B) in a single run.
+
+| Prompt + output | 0.5B prefill (ms) | 0.5B decode p50 / p95 (ms) | 3B prefill (ms) | 3B decode p50 / p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 16 + 32 | 6.76 | 6.98 / 9.74 | 32.20 | 28.98 / 29.57 |
+| 128 + 64 | 14.74 | 6.66 / 6.78 | 61.75 | 29.38 / 30.10 |
+| 256 + 128 | 32.79 | 7.09 / 7.25 | 136.73 | 33.98 / 38.07 |
+| 512 + 128 | 105.70 | 7.81 / 8.00 | 344.13 | 32.38 / 33.61 |
+| 1,024 + 128 | 369.54 | 9.26 / 9.43 | 959.09 | 33.96 / 34.36 |
+| 2,048 + 128 | 1,388.60 | 12.09 / 12.28 | 3,105.70 | 38.50 / 38.92 |
+| 3,072 + 256 | 3,077.19 | 15.12 / 17.35 | 6,532.40 | 43.35 / 43.97 |
+
+The [benchmark](src/model/qwen2/tests.rs) replays fixed IDs through the model
+three times after warm-up. Prefill is the median time to first logits. Decode
+reports per-step percentiles across the remaining output positions. Timings
+include stream synchronization and exclude sampling, tokenization and output.
+At 128 + 64, recomputing each full prefix took 19.37 ms (0.5B) and 85.01 ms
+(3B) per step at the median. Measurements can vary with host load.
 
 ## Phase 1 T4 baseline
 

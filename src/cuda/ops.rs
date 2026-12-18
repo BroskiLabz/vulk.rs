@@ -24,7 +24,7 @@ impl Kernels {
     }
 }
 
-/// Validated once for a maximum number of rows. Shorter launches use a prefix.
+/// Validated once for a maximum number of rows. Each launch selects a contiguous row range.
 pub(crate) struct DeviceAttention {
     pages: CudaSlice<u32>,
     rows: CudaSlice<u32>,
@@ -72,6 +72,7 @@ impl Cuda {
     pub(crate) fn attention_into(
         &self,
         plan: &DeviceAttention,
+        start: usize,
         q: CudaView<'_, f16>,
         k: &CudaSlice<f16>,
         v: &CudaSlice<f16>,
@@ -81,13 +82,23 @@ impl Cuda {
         let width = plan.heads * plan.dim;
         if !n.is_multiple_of(width)
             || n != self.extent(&out)?
-            || n / width > self.extent(&plan.rows)? / 2
+            || start
+                .checked_add((n / width) as usize)
+                .is_none_or(|end| end > plan.rows.len() / 2)
+            || !Arc::ptr_eq(plan.rows.stream(), &self.stream)
             || self.extent(k)? as usize != plan.cache
             || self.extent(v)? as usize != plan.cache
         {
             return Err(CudaError::Layout);
         }
-        // SAFETY: pack validated every page and row for these cache extents, including this prefix.
+        // Each row is a pair of (table offset, inclusive absolute position).
+        let rows = plan
+            .rows
+            .slice(2 * start..2 * (start + (n / width) as usize));
+        // Parallelize a single decode across history. Prefill already has parallel rows.
+        let threads = if n == width && start >= 128 { 256 } else { 32 };
+        // SAFETY: pack validated these rows and cache extents. Each block has one
+        // or eight whole warps, and dim is constrained to 64 or 128.
         unsafe {
             self.stream
                 .launch_builder(&self.attention)
@@ -95,11 +106,12 @@ impl Cuda {
                 .arg(k)
                 .arg(v)
                 .arg(&plan.pages)
-                .arg(&plan.rows)
+                .arg(&rows)
                 .arg(&plan.block)
                 .arg(&plan.groups)
+                .arg(&plan.dim)
                 .arg(&mut out)
-                .launch(grid(n / width, plan.heads, plan.dim))?
+                .launch(grid(n / width, plan.heads, threads))?
         };
         Ok(())
     }
@@ -303,6 +315,61 @@ mod tests {
             gpu.linear_into(up.as_view(), &up, 257, out.as_view_mut())
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn split_decode_agrees_with_single_warp_and_ignores_future_rows() -> Result<(), CudaError> {
+        let gpu = Cuda::new(0)?;
+        let s = gpu.stream();
+        for dim in [64, 128] {
+            let width = dim * 2;
+            let end = 256;
+            let rows: Vec<_> = (0..=end as u32).map(|i| (0, i)).collect();
+            let pages: Vec<_> = (0..17).rev().collect();
+            let layout = Attention {
+                dim,
+                heads: 2,
+                kv_heads: 1,
+                block: 16,
+                tables: &[&pages],
+                rows: &rows,
+            };
+            let len = 17 * 16 * dim;
+            let plan = gpu.prepare_attention(layout, rows.len() * width, len)?;
+            let make = |n: usize| {
+                (0..n)
+                    .map(|i| f16::from_f32(((i * 37 % 103) as f32 - 51.) / 32.))
+                    .collect::<Vec<_>>()
+            };
+            let q = s.clone_htod(&make(width))?;
+            let mut data = make(len);
+            // The last logical block maps to physical page zero. Only slot zero is live.
+            data[dim..16 * dim].fill(f16::NAN);
+            let kv = s.clone_htod(&data)?;
+            let mut out = s.alloc_zeros::<f32>(width)?;
+            gpu.attention_into(&plan, end, q.as_view(), &kv, &kv, out.as_view_mut())?;
+            let actual = s.clone_dtoh(&out)?;
+            let expected = gpu.attention(
+                Attention {
+                    rows: &rows[end..],
+                    ..layout
+                },
+                &make(width),
+                &data,
+                &data,
+            )?;
+            for (a, b) in actual.iter().zip(expected) {
+                assert!((a - b).abs() < 2e-5);
+            }
+            for start in [end + 1, usize::MAX] {
+                assert!(
+                    gpu.attention_into(&plan, start, q.as_view(), &kv, &kv, out.as_view_mut())
+                        .is_err()
+                );
+            }
+        }
         Ok(())
     }
 }

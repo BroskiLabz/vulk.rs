@@ -25,3 +25,8 @@ unsafe_code = "deny"
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
+
+[[bin]]
+name = "vulk"
+path = "src/bin/vulk.rs"
+required-features = ["cuda"]

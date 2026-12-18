@@ -22,17 +22,8 @@ struct Case {
     ids: Vec<u32>,
 }
 
-fn top(scores: &[f32]) -> usize {
-    (1..scores.len()).fold(0, |best, i| if scores[i] > scores[best] { i } else { best })
-}
-
 fn compare(name: &str, data: &SafeTensors<'_>, logits: &[f16]) -> u32 {
-    assert_eq!(logits.len(), 151936);
-    let reference = common::compare(data, name, logits, 1, 0.35, 0.03);
-    let actual: Vec<_> = logits.iter().map(|v| v.to_f32()).collect();
-    let best = top(&actual);
-    assert_eq!(best, top(&reference), "{name} top token");
-    best as u32
+    common::compare_logits(data, name, logits, 0.35, 0.03)
 }
 
 #[test]

@@ -93,6 +93,13 @@ impl Config {
         Ok(Self(p))
     }
 
+    pub fn vocab_size(&self) -> usize {
+        self.0.vocab_size
+    }
+    pub fn eos_token_id(&self) -> u32 {
+        self.0.eos_token_id
+    }
+
     pub fn head_dim(&self) -> usize {
         self.0.hidden_size / self.0.num_attention_heads
     }
@@ -135,6 +142,10 @@ impl Tokenizer {
     }
 }
 
+mod chat;
+pub use chat::{Message, render_chat};
+mod cache;
+pub use cache::KvLayout;
 mod weights;
 pub use weights::Checkpoint;
 

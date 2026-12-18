@@ -38,3 +38,20 @@ pub fn compare(
     );
     expected
 }
+
+pub fn compare_logits(
+    data: &SafeTensors<'_>,
+    name: &str,
+    logits: &[f16],
+    max_abs: f32,
+    max_relative_l2: f64,
+) -> u32 {
+    fn top<T: PartialOrd>(scores: &[T]) -> usize {
+        (1..scores.len()).fold(0, |best, i| if scores[i] > scores[best] { i } else { best })
+    }
+    assert_eq!(logits.len(), 151936);
+    let reference = compare(data, name, logits, 1, max_abs, max_relative_l2);
+    let best = top(logits);
+    assert_eq!(best, top(&reference), "{name} top token");
+    best as u32
+}

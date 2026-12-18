@@ -5,3 +5,6 @@ pub mod request;
 #[cfg(feature = "cuda")]
 #[allow(unsafe_code)]
 pub mod cuda;
+
+#[cfg(feature = "cuda")]
+pub mod generation;
