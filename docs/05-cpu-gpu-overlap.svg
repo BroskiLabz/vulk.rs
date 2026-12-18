@@ -1,0 +1,176 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1105" viewBox="0 0 1400 1105" font-family="EngineInter, Inter, Arial, sans-serif" role="img" aria-labelledby="title desc">
+<title id="title">vulk.rs · 05 · Overlapping CPU and GPU work</title>
+<desc id="desc">The CPU plans while the GPU evaluates four inputs. Verification retains two. The CPU corrects the next position to 102 and launches X after the required device events. A separate example fits service within a 50 ms gap.</desc>
+<metadata><font-license xmlns="urn:font-license">Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+This license is copied below, and is also available with a FAQ at:
+https://scripts.sil.org/OFL
+
+
+-----------------------------------------------------------
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded, 
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and derivatives,
+however, cannot be released under any other type of license. The
+requirement for fonts to remain under this license does not apply
+to any document created using the fonts or their derivatives.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the collection of Font Software components as
+distributed by the Copyright Holder(s).
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to a
+new environment.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION &amp; CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Font Software, to use, study, copy, merge, embed, modify,
+redistribute, and sell modified and unmodified copies of the Font
+Software, subject to the following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.
+</font-license></metadata>
+<defs><style type="text/css">@font-face{font-family:EngineInter;font-style:normal;font-weight:400;src:url('data:font/woff;base64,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') format('woff')}@font-face{font-family:EngineInter;font-style:normal;font-weight:700;src:url('data:font/woff;base64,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') format('woff')}</style></defs>
+<rect x="0" y="0" width="1400" height="1105" rx="0" fill="#FFFFFF" stroke="none" stroke-width="2"/>
+<g id="heading" aria-label="Overlapping CPU and GPU work">
+<rect x="48" y="36" width="68" height="56" rx="12" fill="#133B6A" stroke="none" stroke-width="2"/>
+<text x="82" y="73" font-size="28" font-weight="700" text-anchor="middle" fill="#FFFFFF" letter-spacing="-0.68">05</text>
+<text x="137" y="78" font-size="44" font-weight="700" text-anchor="start" fill="#102C4D" letter-spacing="-0.68">Overlapping CPU and GPU work</text>
+<text x="1352" y="73" font-size="19" font-weight="700" text-anchor="end" fill="#4B627C" letter-spacing="1.3">VULK.RS   /   STEP TIMELINE</text>
+<text x="49" y="136" font-size="25" font-weight="400" text-anchor="start" fill="#2C4968" letter-spacing="-0.2">The CPU can prepare the next batch during verification. Launch waits for committed state and safe buffers.</text>
+</g>
+<g id="overlap" aria-label="Two consecutive steps with a provisional plan">
+<rect x="48" y="180" width="1304" height="418" rx="23" fill="#F3F7FC" stroke="#D5E1EF" stroke-width="2"/>
+<text x="80" y="227" font-size="19" font-weight="700" text-anchor="start" fill="#4B627C" letter-spacing="1.3">CONCURRENT WORK</text>
+<text x="1317" y="227" font-size="18" font-weight="700" text-anchor="end" fill="#4B627C" letter-spacing="1.3">TIME RUNS LEFT TO RIGHT</text>
+<text x="85" y="324" font-size="27" font-weight="700" text-anchor="middle" fill="#102C4D" letter-spacing="-0.68">CPU</text>
+<text x="85" y="512" font-size="27" font-weight="700" text-anchor="middle" fill="#102C4D" letter-spacing="-0.68">GPU</text>
+<g aria-label="Plan next step">
+<rect x="164.0" y="262" width="410" height="106" rx="15" fill="#E6EFFB" stroke="#9DB9D9" stroke-width="2.3" data-type="node"/>
+<text x="369" y="305" font-size="27" font-weight="700" text-anchor="middle" fill="#102C4D" letter-spacing="-0.68">Plan next step</text>
+<text x="369" y="340" font-size="21" font-weight="400" text-anchor="middle" fill="#2C4968" letter-spacing="-0.2">Allow for up to 104 KV positions.</text>
+</g>
+<g aria-label="Run current step">
+<rect x="164.0" y="450" width="410" height="106" rx="15" fill="#133B6A" stroke="#133B6A" stroke-width="2.3" data-type="node"/>
+<text x="369" y="493" font-size="27" font-weight="700" text-anchor="middle" fill="#FFFFFF" letter-spacing="-0.68">Run current step</text>
+<text x="369" y="528" font-size="21" font-weight="400" text-anchor="middle" fill="#EFF6FF" letter-spacing="-0.2">Score a, p, q and r from position 100.</text>
+</g>
+<g aria-label="Validate the result">
+<rect x="651.0" y="262" width="382" height="106" rx="15" fill="#DFF5EE" stroke="#62B3A2" stroke-width="2.3" data-type="node"/>
+<text x="842" y="305" font-size="27" font-weight="700" text-anchor="middle" fill="#075C52" letter-spacing="-0.68">Validate the result</text>
+<text x="842" y="340" font-size="21" font-weight="400" text-anchor="middle" fill="#13594E" letter-spacing="-0.2">Set KV length to 102. Keep X.</text>
+</g>
+<g aria-label="Run next step">
+<rect x="1008.0" y="450" width="310" height="106" rx="15" fill="#133B6A" stroke="#133B6A" stroke-width="2.3" data-type="node"/>
+<text x="1163" y="493" font-size="25" font-weight="700" text-anchor="middle" fill="#FFFFFF" letter-spacing="-0.68">Run next step</text>
+<text x="1163" y="528" font-size="21" font-weight="400" text-anchor="middle" fill="#EFF6FF" letter-spacing="-0.2">Feed X at position 102.</text>
+</g>
+<g aria-label="IDs and status"><title>IDs and status</title>
+<path d="M576 500 L617 500 L617 410 L763 410 L763 386" fill="none" stroke="#087668" stroke-width="3.8" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M763 371 L755 386 L771 386 Z" fill="#087668"/>
+<text x="600" y="395" font-size="20" font-weight="700" text-anchor="middle" fill="#087668" letter-spacing="-0.24">IDs and status</text>
+</g>
+<g aria-label="Ready inputs"><title>Ready inputs</title>
+<path d="M982 370 L982 409 L1163 409 L1163 432" fill="none" stroke="#2455C8" stroke-width="3.8" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M1163 447 L1171 432 L1155 432 Z" fill="#2455C8"/>
+<text x="1070" y="395" font-size="20" font-weight="700" text-anchor="middle" fill="#2455C8" letter-spacing="-0.24">Ready inputs</text>
+</g>
+<text x="1090" y="303" font-size="21" font-weight="400" text-anchor="start" fill="#2C4968" letter-spacing="-0.2">Recheck owner,</text>
+<text x="1090" y="335" font-size="21" font-weight="400" text-anchor="start" fill="#2C4968" letter-spacing="-0.2">step ID and stops.</text>
+<text x="689" y="492" font-size="21" font-weight="400" text-anchor="start" fill="#4B627C" letter-spacing="-0.2">Wait for last use of</text>
+<text x="689" y="524" font-size="21" font-weight="400" text-anchor="start" fill="#4B627C" letter-spacing="-0.2">each required buffer.</text>
+</g>
+<g id="deadline" aria-label="Illustrative service budget for a visible update">
+<text x="49" y="674" font-size="31" font-weight="700" text-anchor="start" fill="#102C4D" letter-spacing="-0.68">Can another prompt chunk fit?</text>
+<text x="1349" y="672" font-size="22" font-weight="700" text-anchor="end" fill="#4B627C" letter-spacing="-0.42">Example maximum gap of 50 ms</text>
+<rect x="48" y="715" width="313" height="70" rx="8" fill="#133B6A" stroke="none" stroke-width="2"/>
+<text x="204.5" y="760" font-size="26" font-weight="700" text-anchor="middle" fill="#FFFFFF" letter-spacing="-0.68">12 ms elapsed</text>
+<rect x="361" y="715" width="861" height="70" rx="8" fill="#087668" stroke="none" stroke-width="2"/>
+<text x="791.5" y="760" font-size="26" font-weight="700" text-anchor="middle" fill="#FFFFFF" letter-spacing="-0.68">33 ms for remaining work</text>
+<rect x="1222" y="715" width="130" height="70" rx="8" fill="#93601A" stroke="none" stroke-width="2"/>
+<text x="1287.0" y="760" font-size="26" font-weight="700" text-anchor="middle" fill="#FFFFFF" letter-spacing="-0.68">5 ms</text>
+<text x="48" y="827" font-size="21" font-weight="400" text-anchor="start" fill="#4B627C" letter-spacing="-0.2">Since the last visible update</text>
+<text x="770" y="827" font-size="21" font-weight="700" text-anchor="middle" fill="#075C52" letter-spacing="-0.42">Include device backlog and the next step</text>
+<text x="1351" y="827" font-size="21" font-weight="400" text-anchor="end" fill="#90450A" letter-spacing="-0.2">Delivery</text>
+<g aria-label="Full batch">
+<rect x="48.0" y="885" width="630" height="162" rx="15" fill="#FFF4E4" stroke="#CD823E" stroke-width="2.3" data-type="node" stroke-dasharray="10 7"/>
+<text x="363" y="928" font-size="27" font-weight="700" text-anchor="middle" fill="#90450A" letter-spacing="-0.68">Full batch</text>
+<text x="363" y="962" font-size="21" font-weight="400" text-anchor="middle" fill="#90450A" letter-spacing="-0.2">38 ms of work gives a 55 ms gap.</text>
+<text x="363" y="991" font-size="21" font-weight="400" text-anchor="middle" fill="#90450A" letter-spacing="-0.2">Shrink the prompt chunk or reduce draft width.</text>
+<text x="363" y="1020" font-size="21" font-weight="400" text-anchor="middle" fill="#90450A" letter-spacing="-0.2">If decode alone misses, serve it and log the miss.</text>
+</g>
+<g aria-label="Smaller batch">
+<rect x="722.0" y="885" width="630" height="162" rx="15" fill="#DFF5EE" stroke="#62B3A2" stroke-width="2.3" data-type="node"/>
+<text x="1037" y="928" font-size="27" font-weight="700" text-anchor="middle" fill="#075C52" letter-spacing="-0.68">Smaller batch</text>
+<text x="1037" y="962" font-size="21" font-weight="400" text-anchor="middle" fill="#13594E" letter-spacing="-0.2">30 ms of work gives a 47 ms gap.</text>
+<text x="1037" y="991" font-size="21" font-weight="400" text-anchor="middle" fill="#13594E" letter-spacing="-0.2">Launch if every stream and stage still fits.</text>
+<text x="1037" y="1020" font-size="21" font-weight="400" text-anchor="middle" fill="#13594E" letter-spacing="-0.2">Measure visible pauses as well as tokens per second.</text>
+</g>
+</g>
+</svg>
