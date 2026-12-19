@@ -120,7 +120,7 @@ impl<'gpu> Qwen2<'gpu> {
         dir: &Path,
         config: Config,
         context: usize,
-        sequences: usize,
+        capacities: (usize, usize),
         pages: Option<u32>,
         options: ExecutionOptions,
     ) -> Result<(Self, u32), ForwardError> {
@@ -129,7 +129,7 @@ impl<'gpu> Qwen2<'gpu> {
             dir,
             config,
             Some(context),
-            Some((sequences, pages)),
+            Some((capacities, pages)),
             options,
         )?;
         let count = model.workspace.cache[0].k.len()
@@ -139,22 +139,51 @@ impl<'gpu> Qwen2<'gpu> {
         Ok((model, count as u32))
     }
 
+    fn layout(
+        config: &Config,
+        context: Option<usize>,
+        pooled: bool,
+        options: ExecutionOptions,
+    ) -> Result<Layout, ForwardError> {
+        let mut layout = Layout::new(config, context)?;
+        layout.tiled = options.attention && pooled && crate::model::cache::BLOCK == 16;
+        layout.fused = options.fused
+            && pooled
+            && config.0.intermediate_size
+                >= config.0.hidden_size + 2 * config.0.num_key_value_heads * config.head_dim()
+            && config.0.intermediate_size <= u32::MAX as usize / (2 * workspace::STEP)
+            && config.0.num_attention_heads + 2 * config.0.num_key_value_heads <= 65535;
+        Ok(layout)
+    }
+
+    pub(crate) fn required(
+        dir: &Path,
+        config: &Config,
+        context: usize,
+        capacities: (usize, usize),
+        pages: u32,
+        options: ExecutionOptions,
+    ) -> Result<u64, ForwardError> {
+        let mut layout = Self::layout(config, Some(context), true, options)?;
+        layout.scores = capacities.1;
+        layout.size_pool(config, u64::MAX, Some(pages), capacities.0)?;
+        Checkpoint::open(dir, config)?
+            .weight_bytes()
+            .checked_add(
+                layout.bytes() + crate::cuda::Sampler::bytes(config.vocab_size(), capacities.1),
+            )
+            .ok_or(CudaError::Layout.into())
+    }
+
     fn load_inner(
         gpu: &'gpu Cuda,
         dir: &Path,
         config: Config,
         context: Option<usize>,
-        pool: Option<(usize, Option<u32>)>,
+        pool: Option<((usize, usize), Option<u32>)>,
         options: ExecutionOptions,
     ) -> Result<Self, ForwardError> {
-        let mut layout = Layout::new(&config, context)?;
-        layout.tiled = options.attention && pool.is_some() && crate::model::cache::BLOCK == 16;
-        layout.fused = options.fused
-            && pool.is_some()
-            && config.0.intermediate_size
-                >= config.0.hidden_size + 2 * config.0.num_key_value_heads * config.head_dim()
-            && config.0.intermediate_size <= u32::MAX as usize / (2 * workspace::STEP)
-            && config.0.num_attention_heads + 2 * config.0.num_key_value_heads <= 65535;
+        let mut layout = Self::layout(&config, context, pool.is_some(), options)?;
         let mut checkpoint = Checkpoint::open(dir, &config)?;
         let stream = gpu.stream();
         // Leave room for library workspaces, allocator rounding and lazy module loads.
@@ -200,7 +229,8 @@ impl<'gpu> Qwen2<'gpu> {
             })
             .collect::<Result<_, _>>()?;
         let norm = upload("", &["model.norm.weight"])?;
-        if let Some((sequences, pages)) = pool {
+        if let Some(((sequences, scores), pages)) = pool {
+            layout.scores = scores;
             stream.synchronize().map_err(CudaError::from)?;
             let (free, _) = stream.context().mem_get_info().map_err(CudaError::from)?;
             layout.size_pool(

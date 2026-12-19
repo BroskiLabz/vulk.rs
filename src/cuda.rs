@@ -18,7 +18,7 @@ mod sampling;
 pub(crate) use ops::{DeviceAttention, DeviceBatch};
 pub(crate) use sampling::Greedy;
 mod distribution;
-pub(crate) use distribution::{Sampler, SamplingRows};
+pub(crate) use distribution::{Distributions, Sampler, SamplingRows};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -175,6 +175,8 @@ impl Cuda {
                 include_str!("../kernels/cache.cu"),
                 "\n",
                 include_str!("../kernels/distribution.cu"),
+                "\n",
+                include_str!("../kernels/verification.cu"),
                 "\n",
                 include_str!("../kernels/fused.cu")
             ),

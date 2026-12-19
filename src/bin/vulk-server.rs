@@ -9,7 +9,7 @@ use std::{
 use tokio::{net::TcpListener, sync::oneshot};
 use vulk::{
     cuda::Cuda,
-    engine::{Engine, EngineConfig, ExecutionOptions, Profiling},
+    engine::{Engine, EngineConfig, ExecutionOptions, Profiling, SpeculationConfig},
     server,
 };
 
@@ -18,6 +18,7 @@ const USAGE: &str =
     [--context N] [--max-active N] [--max-batch-tokens N] [--max-waiting N]
     [--execution auto|direct] [--cuda-graphs on|off] [--overlap on|off]
     [--profile off|summary|detailed]
+    [--speculation off|history|model|auto] [--max-draft-tokens 1|2|4|8] [--draft-model DIR]
 Defaults to 127.0.0.1 port 8000. Set VULK_API_KEY for bearer authentication.
 A non-loopback listener requires an API key and a trusted TLS terminator.";
 
@@ -28,6 +29,7 @@ struct Options {
     device: usize,
     config: EngineConfig,
     execution: ExecutionOptions,
+    speculation: SpeculationConfig,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Box<dyn Error>> {
@@ -40,6 +42,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Box<
     let mut execution = ExecutionOptions::optimized();
     let mut graphs = None;
     let mut overlap = None;
+    let mut strategy = None;
+    let mut width = None;
+    let mut model = None;
     let mut profile = Profiling::Off;
     let toggle = |s: &str| match s {
         "on" => Ok(true),
@@ -52,6 +57,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Box<
         }
         let val = args.next().ok_or(USAGE)?;
         match flag.as_str() {
+            "--speculation" => strategy = Some(val),
+            "--draft-model" if !val.is_empty() => model = Some(PathBuf::from(val)),
+            "--max-draft-tokens" => width = Some(val.parse::<usize>()?),
             "--execution" => {
                 execution = match val.as_str() {
                     "auto" => ExecutionOptions::optimized(),
@@ -89,7 +97,24 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Box<
     execution.graphs = graphs.unwrap_or(execution.graphs);
     execution.overlap = overlap.unwrap_or(execution.overlap);
     execution.profile = profile;
+    let speculation = match (strategy.as_deref().unwrap_or("off"), model, width) {
+        ("off", None, None) => SpeculationConfig::Off,
+        ("history", None, w) => SpeculationConfig::History {
+            width: w.unwrap_or(4),
+        },
+        ("model", Some(model), w) => SpeculationConfig::Model {
+            model,
+            width: w.unwrap_or(4),
+        },
+        ("auto", model, w) => SpeculationConfig::Auto {
+            model,
+            width: w.unwrap_or(4),
+        },
+        _ => return Err(USAGE.into()),
+    };
+    speculation.check()?;
     Ok(Some(Options {
+        speculation,
         execution,
         dir,
         name,
@@ -131,8 +156,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .name("vulk-inference".into())
         .spawn(move || -> Result<(), String> {
             let gpu = Cuda::new(opts.device).map_err(|e| e.to_string())?;
-            let mut engine = Engine::load_with(&gpu, &opts.dir, opts.config, opts.execution)
-                .map_err(|e| e.to_string())?;
+            let mut engine = Engine::load_speculative(
+                &gpu,
+                &opts.dir,
+                opts.config,
+                opts.execution,
+                opts.speculation,
+            )
+            .map_err(|e| e.to_string())?;
             ready
                 .send(engine.client())
                 .map_err(|_| "startup cancelled")?;
@@ -180,10 +211,31 @@ fn options_are_strict() {
         "--model x --cuda-graphs true",
         "--model x --overlap auto",
         "--model x --profile none",
+        "--model x --speculation model",
+        "--model x --speculation unknown",
+        "--model x --speculation history --draft-model y",
+        "--model x --speculation history --max-draft-tokens 3",
+        "--model x --max-draft-tokens 1",
+        "--model x --draft-model y",
     ] {
         assert!(parse(args.split_whitespace().map(String::from)).is_err());
     }
     assert!(parse(["--help".into()].into_iter()).unwrap().is_none());
+    for extra in [
+        "",
+        "--speculation history",
+        "--speculation model --draft-model d",
+        "--speculation auto --draft-model d --max-draft-tokens 8",
+    ] {
+        assert!(
+            parse(
+                format!("--model m {extra}")
+                    .split_whitespace()
+                    .map(String::from)
+            )
+            .is_ok()
+        );
+    }
     let e = parse(
         "--model m --overlap off --execution auto --cuda-graphs off --profile summary"
             .split_whitespace()

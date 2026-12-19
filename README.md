@@ -2,7 +2,7 @@
 
 Rust inference engine for text generation. [Architecture](docs/architecture.md) · [Diagram](Architecture.svg)
 
-Phase 5 serves Qwen2.5 Instruct 0.5B or 3B on one NVIDIA T4 per replica.
+Phase 6 serves Qwen2.5 Instruct 0.5B or 3B on one NVIDIA T4 per replica.
 Clients can share the Rust engine or connect over HTTP. Requests share model
 weights and a paged KV pool. Each request owns its sampling and output state.
 Python is used for independent validation.
@@ -71,7 +71,7 @@ defaults to greedy with 128 new tokens. Set a positive temperature to sample.
 | `repetition_penalty` | 0.01 through 100, default 1. Apply once to every token seen in the prompt or output. Divide positive scores and multiply negative scores. |
 | `frequency_penalty`, `presence_penalty` | Each ranges from -2 to 2, default 0. Subtract frequency times the generated count and presence once for previously generated IDs. |
 | `banned_tokens` | Up to 256 tokenizer IDs. Mask them alongside vocabulary holes before selection. |
-| `seed` | Optional unsigned 64-bit seed. ChaCha8 draws depend on the committed output position. Replay consumes no draws. Different floating-point logits can still change the selected IDs. |
+| `seed` | Optional unsigned 64-bit seed. ChaCha8 draws depend on committed output positions. Model drafting also keys draws by proposal start, offset and purpose. Replay consumes no draws. Different floating-point logits can still change the selected IDs. |
 | `stop` | One string or up to four nonempty strings of at most 256 bytes each. First completed match wins. Longest wins if multiple matches end together. |
 | `logprobs` | Chat accepts a boolean and optional `top_logprobs` from 0 through 20. Raw completions accept an integer from 0 through 20. Limit the requested budget times one plus the alternative count to 8,192 records. |
 
@@ -107,6 +107,89 @@ visible-gap percentiles measure local delivery. The sample readback interval
 also includes any outstanding forward work on the same CUDA stream. Measure
 network receipt separately. The worker publishes snapshots at step boundaries
 approximately every 100 ms and when idle.
+
+## Phase 6 speculative decoding
+
+Existing constructors and the server default to ordinary decoding. Select a
+strategy at startup. For example, to verify a 0.5B draft with a 3B target
+
+```sh
+target/release/vulk-server --model "$VULK_MODELS/3B" \
+    --speculation model --draft-model "$VULK_MODELS/0.5B" --max-draft-tokens 4
+```
+
+| Strategy | Behavior |
+| --- | --- |
+| `off` | Use the original allocation and scoring limits. |
+| `history` | Search the request's committed prompt and output for the longest repeated suffix of three to eight IDs. Prefer the most recent match. |
+| `model` | Load the supplied draft checkpoint on the same device. Generate proposals in batches of up to eight requests. |
+| `auto` | Prefer a history match. Optionally use a draft model for unmatched, unseeded requests. Skip model allocation if the combined estimate exceeds free VRAM. |
+
+Set `--max-draft-tokens` to 1, 2, 4 (default) or 8. The server rejects
+draft settings in off mode and a model path in history mode. In Rust use
+[Engine::load_speculative](src/engine.rs) with the existing engine config,
+execution options and [SpeculationConfig](src/engine/speculation.rs).
+The HTTP request schema stays the same.
+
+**Resource limits.** The target reserves ordinary decode progress first.
+Verification uses at most 64 extra score rows, bounded by the batch token
+budget and remaining output length. A proposal can shrink to zero under
+page pressure. Each [draft lane](src/engine/draft.rs) owns a private range
+of pages for one context. Reassigning a lane resets its valid length.
+The loader requires byte-identical tokenizer files, matching vocabulary
+sizes, matching EOS settings and sufficient context. The combined memory
+check includes both checkpoints, page pools, sampler workspaces, the saved
+proposal distributions and 640 MiB of headroom. With automatic target pool
+sizing it budgets at least one full target context and sizes the pool from
+remaining memory after loading the draft. A forced model fails on a
+preflight shortfall. Invalid checkpoints and CUDA failures propagate.
+
+**Verification.** The target scores the pending input and every proposed
+input with absolute causal positions. Each row includes only the preceding
+candidate prefix in its penalties. Greedy verification keeps the matching
+prefix, then the target correction or one bonus token. A history proposal
+is deterministic, so comparing it with a target sample gives its exact
+acceptance probability and the conditional correction on mismatch.
+For sampled model drafts, the [CUDA verifier](kernels/verification.cu)
+retains the filtered draft distribution Q by ID, accepts x with probability
+`min(1, P(x)/Q(x))` and draws corrections from normalized `max(P-Q, 0)`.
+The reported score always uses target P. Dense FP64 Q storage costs
+`8 × lanes × width × vocab_size` bytes (up to 74.2 MiB for these models).
+Only selected IDs and requested score data cross back to the host.
+
+A single ticket commits the surviving IDs, visible text and target scores.
+EOS, stop strings, cancellation and a full output channel are checked before
+publication. A stream update can contain multiple tokens. The last committed
+token stays pending, including a correction. Private excess pages return to
+the pool after synchronization. Tail slots in a retained page become
+inaccessible until overwritten. The draft catches up from committed history.
+For model sampling use the same ownership, schedule, width, configuration and
+seed when testing repeatability. Different proposal streams can yield different
+IDs with the same target distribution.
+
+**Scheduling and measurement.** Automatic selection tries ordinary decoding
+and each allowed width twice per decoder-count, context and sampling-cost
+bucket. It compares smoothed wall time per committed token, requires a 3%
+improvement to switch to a wider option and periodically samples alternatives.
+At eight or more decoders and for up to eight steps as that batch drains,
+the scheduler uses ordinary decoding. Automatic draft catch-up across all
+lanes must fit one batch token budget. A longer uncached suffix falls back
+to target decoding. The scheduler also skips drafting during mixed
+prefill and when requests are queued or paused. Automatic mode also keeps the ordinary
+batch shape if any request uses a seed, token bans, log probabilities or
+penalized greedy decoding. Changing the number of FP16 rows according to
+timing can change a close decision. Fixed history and model modes still
+support these features. With a visible-gap target, the
+scheduler also checks service p95 against remaining slack before drafting.
+This is an estimate. Monitor actual first-text and visible-gap p95.
+
+The `vulk_draft_*` metrics include proposal and acceptance counts, corrections,
+bonuses, terminal accepts, abandoned proposals, rollback rows, fallback
+counts, widths, live and allocated draft pages, and drafting time.
+`vulk_verification_seconds_total` covers whole target steps with proposals.
+An accepted terminal ID can discard its own KV input, so rollback rows and
+rejected proposals differ. Compare committed tokens per second, time to first
+text and visible gaps against off mode for the intended workload.
 
 ## Phase 5 execution
 
@@ -144,8 +227,9 @@ or additional runtime dependency is required.
   on the GPU during serving.
 * [Graphs](src/cuda/graph.rs) cover embedding through the vocabulary projection.
   The worker warms and verifies finite, bit-identical replay logits at startup.
-  Up to 12 graphs cover exact batches of 1, 2, 4, 8, 16 and 32 one-token
-  scored requests, each with a short and a split-attention variant. There
+  Up to 12 graphs cover exact batches of 1, 2, 4, 8, 16 and 32 scored
+  decode rows, including verification spans. Each size has short and
+  split-attention variants. There
   are no padding rows. Capture stops at a 128 MiB free-memory delta or
   512 MiB free-memory floor, sampled between captures. These are retention
   limits and transient allocations can be larger.
@@ -365,6 +449,16 @@ and mixed sampling measurements. This also measures both execution presets
 over loopback and runs the [paired engine benchmark](tests/execution.rs)
 with one warmup and five timed trials for each configuration.
 
+The [speculation integration suite](tests/speculation.rs) checks both
+history targets, a 3B target with a 0.5B drafter, incompatible tokenizers,
+all allowed widths, log probabilities, mixed sampling and cache reclamation.
+The standard T4 suite also exercises loopback HTTP in all four modes.
+`VULK_BENCH=1` adds paired repeated-text, chat and long-context runs.
+`VULK_SPEC_SOAK=1` adds two 30-minute history runs, 60 minutes of model
+drafting, 30 minutes of six-page pressure, 15 minutes of automatic selection
+and 15 minutes of HTTP streaming and cancellation. These run serially on one
+device in [check-t4.sh](tools/reference/check-t4.sh).
+
 Set `VULK_SOAK=1` to add 30 minutes of sustained 0.5B inference.
 `VULK_SOAK_SECONDS`, `VULK_SOAK_MODEL` and `VULK_SOAK_PAGES` override
 duration, model directory name and the default 32-page pool.
@@ -387,9 +481,11 @@ To repeat only the concurrent benchmark after setup, run
 Set `VULK_SANITIZE=1` to additionally run Compute Sanitizer on the GPU unit tests,
 including both real decoder stacks, the synthetic checkpoint and the Phase 0 probes.
 Racecheck targets both RMSNorm and attention kernels, both greedy paths,
-`rank_tiles` and `sample_ranked`. It exercises the two attention
+`rank_tiles`, `sample_ranked` and `sample_speculative`. It exercises the two attention
 head widths with a focused split-decode test and skips the long replay. Memcheck,
 synccheck and initcheck include that replay and run without kernel filters.
+The 100,032-draw distribution check runs in the correctness suite. Sanitizers
+use the smaller deterministic residual and target-score check.
 The script expects `0.5B/` and `3B/` under `VULK_MODELS`, with regular checkpoint files.
 Keep generated artifacts outside the repository. To run only the Rust model tests against
 existing snapshots, use `cargo test --locked --release --test models -- --include-ignored`.
@@ -432,6 +528,92 @@ The absolute error limit of `2e-5` applies to the seeded FP32 attention probes o
 | --- | ---: | ---: | ---: | ---: |
 | 0.5B | 290 | 14 / 2 | 64 | 4.77e-7 |
 | 3B | 434 | 16 / 2 | 128 | 7.16e-7 |
+
+## Phase 6 T4 validation
+
+The release correctness run on 2026-12-19 passed 88 tests in 17 binaries.
+Loopback JSON and SSE checks passed in all four modes on both checkpoints.
+The same 88 tests and eight HTTP combinations passed with LLVM instrumentation.
+Combined coverage was 5,090 of 5,263 executable Rust source lines (96.71%,
+excluding tests). This figure excludes CUDA kernel code.
+Greedy output IDs and streamed text matched ordinary decoding for the
+parity prompts at widths 1, 2, 4 and 8. Model sampling repeated the seeded
+outputs for the same schedules. In the four-token top-k experiment the
+CUDA verifier drew counts of 66,560, 0, 24,417 and 9,055 against target
+weights `[exp(1), 0, 1, exp(-1)]`. The test requires zero draws from the
+excluded ID and checks each count within five binomial standard deviations.
+Compute Sanitizer reported zero errors, leaks and shared-memory hazards
+in the selected checks described above.
+
+### Sustained runs
+
+These are separate Kaggle T4 workloads. The 3B history, model, pressure
+and HTTP runs preceded the final automatic-mode and metrics changes.
+The 0.5B history run used the updated idle snapshot. The automatic run
+also included the draft catch-up limit. Counts are committed output IDs. The pressure run forced 600 preemptions.
+
+| Strategy | Target | Minutes | Rounds | IDs | Cancellations |
+| --- | --- | ---: | ---: | ---: | ---: |
+| History | 0.5B | 30 | 6,005 | 954,396 | 1,501 |
+| History | 3B | 30 | 4,962 | 385,706 | 1,240 |
+| Model | 3B | 60 | 8,182 | 651,688 | 2,045 |
+| Model with six target pages | 3B | 30 | 2,659 | 54,907 | 2,659 |
+| Auto | 3B | 15 | 1,375 | 106,827 | 343 |
+
+The 15-minute 0.5B history HTTP soak completed 4,444 rounds including
+disconnects. Peak process RSS rose by 192 KiB from the warm baseline.
+A subsequent HTTP stress check exposed a race between reading metrics
+and the idle snapshot. The owner now publishes the idle snapshot even
+under reader contention. The final HTTP test waits for both terminal
+responses to appear in metrics before checking page reclamation.
+
+### Throughput and latency
+
+Measured on Kaggle using the [paired benchmark](tests/speculation.rs).
+Each cell is median committed IDs/s across five timed trials after one
+warmup, including prefill and decoding. The benchmark validates each
+greedy sequence against the ordinary run. Repeated text uses 40 copies
+of a three-word phrase with up to 128 new tokens. Chat asks for repeated
+text with up to 32 new tokens. Long uses a 1,024-ID prompt with up to
+256 new tokens. These deliberately repetitive prompts test reuse.
+Results depend on prompt, device, concurrency and sampling settings.
+
+| Target | Workload | Requests | Off | History | 0.5B draft | Auto |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 0.5B | Repeated | 1 | 167.76 | 770.06 | — | 780.07 |
+| 0.5B | Repeated | 32 | 2654.87 | 3959.57 | — | 2697.88 |
+| 0.5B | Chat | 1 | 153.16 | 181.77 | — | 179.32 |
+| 0.5B | Long | 1 | 119.97 | 269.85 | — | 236.70 |
+| 3B | Repeated | 1 | 19.80 | 135.93 | 74.40 | 124.11 |
+| 3B | Repeated | 8 | 224.94 | 535.45 | 364.94 | 217.22 |
+| 3B | Repeated | 32 | 541.20 | 873.41 | 233.69 | 534.57 |
+| 3B | Chat | 1 | 23.27 | 73.97 | 67.41 | 85.06 |
+| 3B | Long | 1 | 8.06 | 9.38 | 7.55 | 9.32 |
+
+Auto used history alone on the 0.5B target. The 3B target also had the
+0.5B draft available. Forced drafting at 32 simultaneous 3B requests
+reduced throughput and increased the repeated-text p95 visible gap from
+112 to 265 ms. Auto issued zero proposals at 8, 16 and 32 simultaneous
+requests. With one long prompt, bounding cold draft work reduced the
+3B auto gap from 280 ms in the initial run to 37.6 ms, versus 40.0 ms
+with speculation off. The short 3B chat example still had a 63.6 ms
+p95 gap in auto versus 45.6 ms with speculation off. Multiple tokens
+can arrive together. Evaluate visible updates as well as aggregate throughput.
+
+The original eight-request 3B run showed 10.5% higher p95 time to first
+text and 6.0% higher p95 gap in auto mode despite zero proposals. An
+additional check used the same repeated-text case, loading the two modes
+in the order off, auto, auto, off, auto, off, off, auto. Across four runs
+per mode the median of the individual p95 first-text times was 459.2 ms
+off and 466.6 ms auto. Median p95 gaps were 35.5 and 36.0 ms, respectively.
+The corresponding medians of each run's throughput were 214.02 and 212.78
+IDs/s. The larger latency difference did not repeat consistently.
+
+With speculation off, the optimized [Phase 5 benchmark](tests/execution.rs)
+compared against a separate build of `82de3e9` on the same T4. At 8 and
+32 active requests the 0.5B medians were 775.54 and 2129.12 IDs/s versus
+776.15 and 2124.77. The 3B medians were 132.25 and 364.36 versus 135.93
+and 363.72. Changes ranged from −2.7% to +0.2%.
 
 ## Phase 5 T4 measurements
 

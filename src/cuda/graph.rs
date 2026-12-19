@@ -20,7 +20,8 @@ impl Shape {
     fn decode(b: &Batch) -> Option<Self> {
         let rows = b.ids.len();
         (rows == b.scores.len()
-            && rows == b.sequences
+            // Captured kernels use packed positions and score count. Page tables,
+            // row offsets and causal endpoints are refreshed before each replay.
             && rows.is_power_of_two()
             && rows <= 32
             && b.rows.as_chunks::<2>().0.iter().all(|p| p[1] > 0))
@@ -174,6 +175,15 @@ fn capture_keys_require_exact_decode_shapes() {
     b.clear();
     b.push(&[1], 17, 0..2, false).unwrap();
     assert!(Shape::decode(&b).is_none());
+    b.clear();
+    b.verify(&[1, 2], 15, [0, 1]).unwrap();
+    assert_eq!(
+        Shape::decode(&b),
+        Some(Shape {
+            rows: 2,
+            split: false
+        })
+    );
     b.clear();
     b.push(&[1, 2], 0, [0], true).unwrap();
     assert!(Shape::decode(&b).is_none());

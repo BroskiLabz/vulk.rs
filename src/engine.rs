@@ -27,6 +27,8 @@ use std::{
 use tokio::sync::mpsc as channel;
 mod execution;
 pub use execution::{ExecutionMetrics, ExecutionOptions, Profiling};
+mod speculation;
+pub use speculation::{SpeculationConfig, SpeculationMetrics};
 mod scheduler;
 use scheduler::Scheduler;
 #[cfg(all(test, feature = "server"))]
@@ -86,6 +88,7 @@ impl EngineConfig {
 #[derive(Debug, Default, Clone)]
 pub struct Metrics {
     pub execution: ExecutionMetrics,
+    pub speculation: SpeculationMetrics,
     pub steps: u64,
     pub positions: u64,
     pub committed: u64,
@@ -387,6 +390,7 @@ impl Client {
 pub struct Engine<'gpu> {
     gpu: &'gpu Cuda,
     graphs: crate::cuda::Graphs,
+    draft: Option<scheduler::Draft<'gpu>>,
     model: Qwen2<'gpu>,
     picker: Sampler,
     readback: crate::cuda::Readback,
@@ -406,34 +410,51 @@ impl<'gpu> Engine<'gpu> {
         cfg: EngineConfig,
         options: ExecutionOptions,
     ) -> Result<Self, GenerationError> {
+        Self::load_speculative(gpu, dir, cfg, options, SpeculationConfig::Off)
+    }
+    pub fn load_speculative(
+        gpu: &'gpu Cuda,
+        dir: &Path,
+        cfg: EngineConfig,
+        options: ExecutionOptions,
+        spec: SpeculationConfig,
+    ) -> Result<Self, GenerationError> {
         cfg.check()?;
+        spec.check()?;
+        let scores = spec.scores(cfg);
         let (gpu, owner) = gpu.acquire(options.graphs)?;
         let config = Config::load(dir)?;
         let tokenizer = Tokenizer::load(dir, &config)?;
         let primary = config.eos_token_id();
         let vocab = config.vocab_size();
         let settings = fs::read(dir.join("generation_config.json")).map_err(ModelError::Io)?;
+        let legal = tokenizer.legal_ids(vocab);
+        let eos = generation::stop_ids(&settings, primary, &legal)?;
+        let draft = scheduler::Draft::load(gpu, dir, &config, cfg, options, &spec, &eos)?;
         let (mut model, pages) = Qwen2::pooled(
             gpu,
             dir,
             config,
             cfg.context,
-            cfg.max_active,
+            (cfg.max_active, scores),
             cfg.pages,
             options,
         )?;
-        let legal = tokenizer.legal_ids(vocab);
-        let eos = generation::stop_ids(&settings, primary, &legal)?;
-        let mut picker = Sampler::new(gpu, &legal, cfg.max_active)?;
+        let mut picker = Sampler::new(gpu, &legal, scores)?;
         picker.compact(options.compact_sampling);
         let timeline = crate::cuda::Timeline::new(gpu, options.profile, model.layers())?;
-        let words = Sampler::words(cfg.max_active);
+        let words = Sampler::words(scores);
         let readback = crate::cuda::Readback::new(gpu, words)?;
         let mut scheduler = Scheduler::new(cfg, tokenizer, legal, eos, pages);
+        scheduler.stats.speculation.draft_disabled = spec.model().is_some() && draft.is_none();
+        scheduler.configure(spec);
         scheduler.stats.execution.workspace_bytes =
-            model.workspace_bytes + Sampler::bytes(vocab, cfg.max_active);
+            model.workspace_bytes + Sampler::bytes(vocab, scores);
         scheduler.stats.execution.pinned_bytes =
             words * 4 + model.pinned_bytes() + picker.pinned_bytes();
+        if let Some(d) = &draft {
+            d.account(&mut scheduler.stats, vocab);
+        }
         let mut graphs = crate::cuda::Graphs::default();
         if owner.is_some() {
             graphs.capture(
@@ -450,6 +471,7 @@ impl<'gpu> Engine<'gpu> {
             model,
             picker,
             graphs,
+            draft,
             scheduler,
             _capture_owner: owner,
             readback,
@@ -491,39 +513,48 @@ impl<'gpu> Engine<'gpu> {
 
     /// Execute at most one packed step. False means the replica is idle.
     pub fn step(&mut self) -> Result<bool, GenerationError> {
-        self.scheduler.drive(|batch, out, mut flight| {
-            let gpu = self.gpu;
-            self.timeline.mark(gpu, "start")?;
-            let graph = self.graphs.find(batch);
-            let logits = self.model.dispatch(batch, &self.timeline, graph)?;
-            self.timeline.mark(gpu, "scoring")?;
-            if graph.is_some() {
-                flight.metrics.graph_replays += 1
-            } else {
-                flight.metrics.direct += 1;
-                flight.metrics.graph_fallbacks += u64::from(self.options.graphs);
-            }
-            let started = Instant::now();
-            let result = logits
-                .map(|view| self.picker.enqueue(gpu, view, &batch.sampling, out.len()))
-                .transpose()?;
-            self.timeline.mark(gpu, "sampling")?;
-            self.readback.submit(gpu, result.as_ref().map(|(v, _)| v))?;
-            self.timeline.mark(gpu, "download")?;
-            if self.options.overlap && self.readback.pending()? {
-                flight.preview();
-                flight.metrics.overlapped += u64::from(self.readback.pending()?);
-            }
-            let waiting = Instant::now();
-            let host = self.readback.wait()?;
-            flight.metrics.wait += waiting.elapsed();
-            if let Some((_, stride)) = result {
-                batch.sampling.unpack(host, stride, out)?;
-                batch.elapsed = Some(started.elapsed());
-            }
-            self.timeline.collect(flight.metrics)?;
-            Ok(())
-        })
+        self.scheduler
+            .drive_with(self.draft.as_mut(), |batch, out, mut flight| {
+                let gpu = self.gpu;
+                self.timeline.mark(gpu, "start")?;
+                let graph = self.graphs.find(batch);
+                let logits = self.model.dispatch(batch, &self.timeline, graph)?;
+                self.timeline.mark(gpu, "scoring")?;
+                if graph.is_some() {
+                    flight.metrics.graph_replays += 1
+                } else {
+                    flight.metrics.direct += 1;
+                    flight.metrics.graph_fallbacks += u64::from(self.options.graphs);
+                }
+                let started = Instant::now();
+                let result = logits
+                    .map(|view| {
+                        self.picker.enqueue(
+                            gpu,
+                            view,
+                            &batch.sampling,
+                            out.len(),
+                            flight.distributions.take(),
+                        )
+                    })
+                    .transpose()?;
+                self.timeline.mark(gpu, "sampling")?;
+                self.readback.submit(gpu, result.as_ref().map(|(v, _)| v))?;
+                self.timeline.mark(gpu, "download")?;
+                if self.options.overlap && self.readback.pending()? {
+                    flight.preview();
+                    flight.metrics.overlapped += u64::from(self.readback.pending()?);
+                }
+                let waiting = Instant::now();
+                let host = self.readback.wait()?;
+                flight.metrics.wait += waiting.elapsed();
+                if let Some((_, stride)) = result {
+                    batch.sampling.unpack(host, stride, out)?;
+                    batch.elapsed = Some(started.elapsed());
+                }
+                self.timeline.collect(flight.metrics)?;
+                Ok(())
+            })
     }
 
     /// Drive the owning thread until shutdown and all accepted work is resolved.

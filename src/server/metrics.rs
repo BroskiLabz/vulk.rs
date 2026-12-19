@@ -18,6 +18,7 @@ pub(super) async fn report(State(a): State<Shared>) -> String {
     let m = a.client.metrics();
     let p = m.pages;
     let e = &m.execution;
+    let d = &m.speculation;
     let c = &a.counters;
     let mut output = String::with_capacity(1500);
     macro_rules! emit {
@@ -66,6 +67,22 @@ pub(super) async fn report(State(a): State<Shared>) -> String {
         backpressure_total = m.stalled,
         gap_misses_total = m.gap_misses,
         steps_total = m.steps,
+        draft_proposed_total = d.proposed,
+        draft_accepted_total = d.accepted,
+        draft_corrections_total = d.corrections,
+        draft_bonuses_total = d.bonuses,
+        draft_terminal_accepts_total = d.terminal_accepts,
+        draft_abandoned_total = d.abandoned,
+        draft_rolled_back_total = d.rolled_back,
+        draft_fallbacks_total = d.fallbacks,
+        draft_history_total = d.history,
+        draft_model_total = d.model,
+        draft_positions_total = d.draft_positions,
+        draft_pages = d.draft_pages,
+        draft_pages_live = d.draft_used,
+        draft_disabled = u8::from(d.draft_disabled),
+        draft_seconds_total = d.draft_time.as_secs_f64(),
+        verification_seconds_total = d.verification_time.as_secs_f64(),
         direct_steps_total = e.direct,
         graph_replays_total = e.graph_replays,
         graph_fallbacks_total = e.graph_fallbacks,
@@ -84,6 +101,9 @@ pub(super) async fn report(State(a): State<Shared>) -> String {
         gpu_wait_seconds_total = e.wait.as_secs_f64(),
         commit_seconds_total = e.commit.as_secs_f64(),
     );
+    for (width, count) in d.widths.iter().enumerate() {
+        let _ = writeln!(output, "vulk_draft_width_{width}_total {count}");
+    }
     for (name, ms) in &e.device_ms {
         let _ = writeln!(output, "vulk_device_{name}_seconds_total {}", ms / 1000.);
     }

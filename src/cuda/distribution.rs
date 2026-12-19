@@ -11,6 +11,7 @@ pub(super) struct Kernels {
     rank: CudaFunction,
     merge: CudaFunction,
     sample: CudaFunction,
+    speculative: CudaFunction,
 }
 impl Kernels {
     pub fn load(m: &Arc<driver::CudaModule>) -> Result<Self, CudaError> {
@@ -21,6 +22,7 @@ impl Kernels {
             rank: m.load_function("rank_tiles")?,
             merge: m.load_function("merge_ranks")?,
             sample: m.load_function("sample_ranked")?,
+            speculative: m.load_function("sample_speculative")?,
         })
     }
 }
@@ -28,6 +30,7 @@ impl Kernels {
 #[derive(Default)]
 pub(crate) struct SamplingRows {
     params: Vec<u32>,
+    verification: Vec<[u32; 4]>,
     history: Vec<u32>,
     general: bool,
     max_k: usize,
@@ -35,18 +38,41 @@ pub(crate) struct SamplingRows {
 }
 
 impl SamplingRows {
+    // Zero denotes ordinary sampling. Draft rows write their actual Q, and
+    // target rows carry the candidate ID and independent acceptance/correction draws.
+    pub fn record(&mut self, slot: usize) {
+        self.verify(slot, u32::MAX, 0., 0.);
+    }
+    pub fn verify(&mut self, slot: usize, id: u32, accept: f32, correct: f32) {
+        self.verification.resize(self.details.len() - 1, [0; 4]);
+        self.verification
+            .push([slot as u32 + 1, id, accept.to_bits(), correct.to_bits()]);
+    }
     pub fn clear(&mut self) {
         self.params.clear();
+        self.verification.clear();
         self.history.clear();
         self.details.clear();
         self.general = false;
         self.max_k = 0;
     }
+    #[cfg(test)]
     pub fn push(
         &mut self,
         c: &GenerationConfig,
         prompt: &[u32],
         output: &[u32],
+        draw: f32,
+        vocab: usize,
+    ) {
+        self.push_prefix(c, prompt, output, &[], draw, vocab)
+    }
+    pub fn push_prefix(
+        &mut self,
+        c: &GenerationConfig,
+        prompt: &[u32],
+        output: &[u32],
+        prefix: &[u32],
         draw: f32,
         vocab: usize,
     ) {
@@ -59,6 +85,7 @@ impl SamplingRows {
             &[]
         };
         let output = if c.penalized() { output } else { &[] };
+        let prefix = if c.penalized() { prefix } else { &[] };
         let t = if c.temperature == 0. {
             1.
         } else {
@@ -75,17 +102,80 @@ impl SamplingRows {
             c.top_logprobs as u32,
             self.history.len() as u32,
             prompt.len() as u32,
-            output.len() as u32,
+            (output.len() + prefix.len()) as u32,
             c.banned_tokens.len() as u32,
         ]);
         self.history.extend_from_slice(prompt);
         self.history.extend_from_slice(output);
+        self.history.extend_from_slice(prefix);
         self.history.extend_from_slice(&c.banned_tokens);
         self.details.push(c.logprobs.then(|| TokenLogprob {
             id: 0,
             logprob: 0.,
             top: Vec::with_capacity(c.top_logprobs),
         }));
+    }
+}
+
+pub(crate) struct Distributions {
+    vocab: usize,
+    data: CudaSlice<f64>,
+    metadata: CudaSlice<u32>,
+    upload: timing::Upload,
+}
+impl Distributions {
+    pub fn new(gpu: &Cuda, vocab: usize, slots: usize) -> Result<Self, CudaError> {
+        if !(1..=64).contains(&slots) || vocab == 0 || vocab > i32::MAX as usize {
+            return Err(CudaError::Layout);
+        }
+        Ok(Self {
+            vocab,
+            data: gpu.stream.alloc_zeros(vocab * slots)?,
+            metadata: gpu.stream.alloc_zeros(4 * 256)?,
+            upload: timing::Upload::new(gpu, 4 * 256)?,
+        })
+    }
+    pub fn bytes(&self) -> (u64, usize) {
+        (
+            (self.data.len() * 8 + self.metadata.len() * 4) as u64,
+            self.upload.bytes(),
+        )
+    }
+    fn prepare(
+        &mut self,
+        gpu: &Cuda,
+        rows: &SamplingRows,
+        n: usize,
+        vocab: usize,
+    ) -> Result<(), CudaError> {
+        if self.vocab != vocab
+            || !Arc::ptr_eq(&gpu.stream, self.data.stream())
+            || rows.verification.len() > n
+            || n > 256
+        {
+            return Err(CudaError::Layout);
+        }
+        let mut used = 0u64;
+        let mut packed = [[0; 4]; 256];
+        for (dst, &row) in packed.iter_mut().zip(&rows.verification) {
+            let [slot, id, accept, correct] = row;
+            if slot == 0 {
+                continue;
+            }
+            if slot as usize > self.data.len() / vocab
+                || (id != u32::MAX && id as usize >= vocab)
+                || used & (1 << (slot - 1)) != 0
+                || [accept, correct]
+                    .iter()
+                    .any(|&x| !(0.0..1.).contains(&f32::from_bits(x)))
+            {
+                return Err(CudaError::Layout);
+            }
+            used |= 1 << (slot - 1);
+            *dst = row;
+        }
+        self.upload
+            .copy(gpu, [(packed[..n].as_flattened(), &mut self.metadata)])
     }
 }
 
@@ -143,7 +233,7 @@ impl Sampler {
         rows: &mut SamplingRows,
         out: &mut [u32],
     ) -> Result<(), CudaError> {
-        let (src, stride) = self.enqueue(gpu, logits, rows, out.len())?;
+        let (src, stride) = self.enqueue(gpu, logits, rows, out.len(), None)?;
         let host = gpu.stream.clone_dtoh(&src)?;
         gpu.stream.synchronize()?;
         rows.unpack(&host, stride, out)
@@ -155,6 +245,7 @@ impl Sampler {
         logits: CudaView<'_, f16>,
         rows: &SamplingRows,
         n: usize,
+        distributions: Option<&mut Distributions>,
     ) -> Result<(CudaView<'_, u32>, usize), CudaError> {
         if !rows.general && !self.compact {
             return Ok((self.greedy.enqueue(gpu, logits, n)?, 1));
@@ -254,14 +345,23 @@ impl Sampler {
                 std::mem::swap(&mut self.a, &mut self.b);
                 width *= 2;
             }
-            s.launch_builder(&k.sample)
+            let spec = !rows.verification.is_empty();
+            let mut launch = s.launch_builder(if spec { &k.speculative } else { &k.sample });
+            let words = stride as u32;
+            let vocab = v as u32;
+            launch
                 .arg(&self.a)
                 .arg(&self.params)
                 .arg(&self.bad)
                 .arg(&pitch)
                 .arg(&mut self.results)
-                .arg(&(stride as u32))
-                .launch(grid(n as u32, 1))?;
+                .arg(&words);
+            if spec {
+                let q = distributions.ok_or(CudaError::Layout)?;
+                q.prepare(gpu, rows, n, v)?;
+                launch.arg(&q.metadata).arg(&mut q.data).arg(&vocab);
+            }
+            launch.launch(grid(n as u32, 1))?;
         }
         Ok((self.results.slice(..n * stride), stride))
     }
@@ -473,7 +573,7 @@ fn compact_selection_handles_tails_masks_ties_and_invalid_rows() -> Result<(), C
                 }
                 rows.push(&c, &[], &[], 0., v);
             }
-            let (pending, stride) = sampler.enqueue(&gpu, device.as_view(), &rows, 4)?;
+            let (pending, stride) = sampler.enqueue(&gpu, device.as_view(), &rows, 4, None)?;
             assert_eq!((pending.len(), stride), (4, 1));
             let mut host = Readback::new(&gpu, Sampler::words(4))?;
             assert!(
@@ -518,4 +618,130 @@ fn malformed_scoring_metadata_is_rejected() {
     }
     rows.params.clear();
     assert!(rows.unpack(&[0; 6], 6, &mut [0]).is_err());
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn sampled_correction_uses_the_target_score_and_residual_support() -> Result<(), CudaError> {
+    let gpu = Cuda::new(0)?;
+    let mut sampler = Sampler::new(&gpu, &[1, 1, 1], 3)?;
+    sampler.compact(true);
+    let mut q = Distributions::new(&gpu, 3, 3)?;
+    let cfg = GenerationConfig {
+        temperature: 1.,
+        logprobs: true,
+        top_logprobs: 3,
+        ..Default::default()
+    };
+    let mut rows = SamplingRows::default();
+    for i in 0..3 {
+        rows.push(&cfg, &[], &[], 0., 3);
+        rows.record(i);
+    }
+    let device = gpu.stream.clone_htod(&[f16::ZERO; 9])?;
+    let _ = sampler.enqueue(&gpu, device.as_view(), &rows, 3, Some(&mut q))?;
+    rows.clear();
+    for (i, (accept, residual)) in [(0., 0.), (0.99, 0.), (0.99, 0.99)].into_iter().enumerate() {
+        rows.push(&cfg, &[], &[], 0., 3);
+        rows.verify(i, 0, accept, residual);
+    }
+    let x = [f16::NEG_ONE, f16::ZERO, f16::ZERO].repeat(3);
+    let target = gpu.stream.clone_htod(&x)?;
+    let (out, stride) = sampler.enqueue(&gpu, target.as_view(), &rows, 3, Some(&mut q))?;
+    let data = gpu.stream.clone_dtoh(&out)?;
+    gpu.stream.synchronize()?;
+    let mut ids = [0; 3];
+    rows.unpack(&data, stride, &mut ids)?;
+    assert_eq!(ids, [0, 1, 2]);
+    for (i, d) in rows.details.iter().enumerate() {
+        let expected = -(2. + (-1f32).exp()).ln() - f32::from(i == 0);
+        assert!((d.as_ref().unwrap().logprob - expected).abs() < 1e-5);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "T4 statistical verification, 100032 trials"]
+fn sampled_frequency_matches_filtered_target() -> Result<(), CudaError> {
+    const N: usize = 64;
+    let gpu = Cuda::new(0)?;
+    let mut picker = Sampler::new(&gpu, &[1; 4], N)?;
+    picker.compact(true);
+    let mut q = Distributions::new(&gpu, 4, N)?;
+    let config = GenerationConfig {
+        temperature: 1.,
+        top_k: Some(3),
+        seed: Some(42),
+        ..Default::default()
+    };
+    let mut draws = crate::sampling::Draws::new(&config).unwrap();
+    let upload = |row: [f32; 4]| gpu.stream.clone_htod(&row.map(f16::from_f32).repeat(N));
+    let draft = upload([0., 1., -1., -4.])?;
+    let target = upload([1., -3., 0., -1.])?;
+    let mut rows = SamplingRows::default();
+    let mut counts = [0u32; 4];
+    for round in 0..1563 {
+        rows.clear();
+        for lane in 0..N {
+            rows.push(&config, &[], &[], draws.speculative(round, lane, 0), 4);
+            rows.record(lane);
+        }
+        let (out, stride) = picker.enqueue(&gpu, draft.as_view(), &rows, N, Some(&mut q))?;
+        assert_eq!(stride, 1);
+        let candidates = gpu.stream.clone_dtoh(&out)?;
+        gpu.stream.synchronize()?;
+        rows.clear();
+        for (lane, &id) in candidates.iter().enumerate() {
+            assert_ne!(id, 3);
+            rows.push(&config, &[], &[], draws.at(round * N + lane), 4);
+            rows.verify(
+                lane,
+                id,
+                draws.speculative(round, lane, 1),
+                draws.speculative(round, lane, 2),
+            );
+        }
+        let (out, _) = picker.enqueue(&gpu, target.as_view(), &rows, N, Some(&mut q))?;
+        let output = gpu.stream.clone_dtoh(&out)?;
+        gpu.stream.synchronize()?;
+        for id in output {
+            counts[id as usize] += 1;
+        }
+    }
+    let z = 1f64.exp() + 1. + (-1f64).exp();
+    let n = f64::from(counts.iter().sum::<u32>());
+    println!("speculative top-k counts {counts:?}");
+    for (count, p) in counts
+        .into_iter()
+        .zip([1f64.exp() / z, 0., 1. / z, (-1f64).exp() / z])
+    {
+        assert!((f64::from(count) - p * n).abs() <= 5. * (n * p * (1. - p)).sqrt());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn distribution_slots_reject_aliases_invalid_draws_and_wrong_vocab() -> Result<(), CudaError> {
+    let gpu = Cuda::new(0)?;
+    let mut q = Distributions::new(&gpu, 4, 2)?;
+    assert!(Distributions::new(&gpu, 4, 65).is_err());
+    let mut rows = SamplingRows::default();
+    for (slot, id, draw) in [
+        (0, 1, 0.5),
+        (1, 4, 0.),
+        (2, 0, 0.),
+        (1, 0, 1.),
+        (1, 0, f32::NAN),
+    ] {
+        rows.clear();
+        rows.push(&GenerationConfig::default(), &[], &[], 0., 4);
+        rows.record(0);
+        rows.push(&GenerationConfig::default(), &[], &[], 0., 4);
+        rows.verify(slot, id, draw, 0.);
+        assert!(q.prepare(&gpu, &rows, 2, 4).is_err());
+    }
+    assert!(q.prepare(&gpu, &rows, 1, 4).is_err());
+    assert!(q.prepare(&gpu, &rows, 2, 3).is_err());
+    Ok(())
 }

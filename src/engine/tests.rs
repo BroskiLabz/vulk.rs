@@ -560,3 +560,289 @@ fn graph_lease_is_exclusive_and_reusable() -> Result<(), Box<dyn std::error::Err
     assert!(gpu.acquire(true)?.1.is_some());
     Ok(())
 }
+
+#[test]
+fn rejection_releases_a_crossed_page_and_does_not_repeat_the_correction() {
+    let (mut s, c) = replica(EngineConfig::default(), 2);
+    s.configure(SpeculationConfig::History { width: 4 });
+    let a = c.submit_ids(vec![0; 15], 9).unwrap();
+    s.step(|_, out| {
+        out.fill(0);
+        Ok(())
+    })
+    .unwrap();
+    s.step(|b, out| {
+        assert_eq!(b.ids, [0; 5]);
+        assert_eq!(b.scores, [0, 1, 2, 3, 4]);
+        out.copy_from_slice(&[1, u32::MAX, 2, 0, 0]);
+        Ok(())
+    })
+    .unwrap();
+    let m = s.metrics();
+    assert_eq!((m.pages.live, m.pages.free, m.pages.reserved), (1, 1, 0));
+    assert_eq!(m.speculation.rolled_back, 4);
+    s.step(|b, out| {
+        assert_eq!(b.ids, [1]);
+        assert_eq!(b.rows[1], 16);
+        out.fill(2);
+        Ok(())
+    })
+    .unwrap();
+    let done = a.result.try_recv().unwrap().unwrap();
+    assert_eq!(done.request.output(), [0, 1, 2]);
+    assert_eq!(done.request.valid_kv(), 17);
+    assert_eq!(s.metrics().pages.free, 2);
+}
+
+#[test]
+fn stops_inside_a_verified_span_suppress_the_bonus_and_unused_scores() {
+    let (mut s, c) = replica(EngineConfig::default(), 3);
+    s.configure(SpeculationConfig::History { width: 4 });
+    let a = c
+        .submit_ids_with(
+            vec![1; 16],
+            GenerationConfig {
+                max_new_tokens: 8,
+                stop: vec!["bbb".into()],
+                logprobs: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert!(tick(&mut s));
+    assert!(tick(&mut s));
+    let g = a.result.try_recv().unwrap().unwrap();
+    assert_eq!(g.finish, Finish::Stop);
+    assert_eq!(g.request.output(), [1, 1, 1]);
+    assert_eq!(g.logprobs.len(), 3);
+    assert_eq!(a.text.try_iter().count(), 0);
+    assert_eq!(s.metrics().speculation.accepted, 2);
+    assert_eq!(s.metrics().speculation.terminal_accepts, 1);
+    assert_eq!(s.metrics().speculation.bonuses, 0);
+    assert_eq!(s.metrics().pages.free, 3);
+}
+
+#[test]
+fn a_matched_run_commits_one_bonus_for_each_supported_width() {
+    for width in [1, 2, 4, 8] {
+        let (mut s, c) = replica(EngineConfig::default(), 3);
+        s.configure(SpeculationConfig::History { width });
+        let a = c.submit_ids(vec![1; 16], 2 + width).unwrap();
+        assert!(tick(&mut s));
+        assert!(tick(&mut s));
+        let g = a.result.try_recv().unwrap().unwrap();
+        assert_eq!(g.request.output(), vec![1; width + 2]);
+        assert_eq!(g.request.valid_kv(), 17 + width);
+        assert_eq!(a.text.try_iter().collect::<String>(), "b".repeat(width + 2));
+        assert_eq!(s.metrics().speculation.bonuses, 1);
+        assert_eq!(s.metrics().speculation.accepted, width as u64);
+        assert_eq!(s.metrics().speculation.rolled_back, 0);
+    }
+}
+
+#[test]
+fn rejected_or_cancelled_spans_never_publish_their_suffix() {
+    for cancel in [false, true] {
+        let (mut s, c) = replica(
+            EngineConfig {
+                max_active: 2,
+                max_positions: 10,
+                ..Default::default()
+            },
+            5,
+        );
+        s.configure(SpeculationConfig::History { width: 8 });
+        let a = c.submit_ids(vec![1; 9], 12).unwrap();
+        assert!(tick(&mut s));
+        let b = c.submit_ids(vec![0; 2], 1).unwrap();
+        s.step(|batch, out| {
+            assert_eq!(batch.ids.len(), 10);
+            assert_eq!(batch.scores.len(), 9);
+            if cancel {
+                a.cancel();
+            }
+            out[0] = 2;
+            // Invalid IDs after the first mismatch must never be consumed.
+            Ok(())
+        })
+        .unwrap();
+        let g = a.result.try_recv().unwrap().unwrap();
+        if cancel {
+            assert_eq!(s.metrics().speculation.abandoned, 8);
+            assert_eq!(g.request.output(), [1]);
+        } else {
+            assert_eq!(g.request.output(), [1, 2]);
+            assert_eq!(g.finish, Finish::Eos);
+            assert_eq!(s.metrics().speculation.corrections, 1);
+        }
+        assert_eq!(a.text.try_iter().collect::<String>(), "b");
+        while tick(&mut s) {}
+        assert_eq!(b.result.try_recv().unwrap().unwrap().request.output(), [1]);
+        assert_eq!(s.metrics().invalid_rows, 0);
+        assert_eq!(s.metrics().pages.free, 5);
+    }
+}
+
+#[test]
+fn automatic_width_obeys_backlog_and_deadlines() {
+    for active in [1, 8] {
+        let (mut s, c) = replica(
+            EngineConfig {
+                gap_target: (active == 1).then_some(Duration::from_nanos(1)),
+                ..Default::default()
+            },
+            32,
+        );
+        s.configure(SpeculationConfig::Auto {
+            width: 8,
+            model: None,
+        });
+        let jobs: Vec<_> = (0..active)
+            .map(|_| c.submit_ids(vec![1; 16], 20).unwrap())
+            .collect();
+        while tick(&mut s) {}
+        assert_eq!(s.metrics().speculation.proposed, 0);
+        assert_eq!(s.metrics().committed, jobs.len() as u64 * 20);
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn history_matches_ordinary_across_page_pressure(
+        prompts in proptest::collection::vec((1usize..=31,1usize..=16),1..=5),
+        pages in 3u32..=12,
+        index in 0usize..4,
+        period in 1u32..=6,
+    ) {
+        let run=|spec| {
+            let (mut s,c)=replica(EngineConfig{max_active:5,max_positions:16,prefill_chunk:7,..Default::default()},pages);
+            s.configure(spec);
+            let jobs:Vec<_>=prompts.iter().map(|&(n,k)|c.submit_ids(vec![1;n],k).unwrap()).collect();
+            for _ in 0..512 {
+                if !s.drive(|batch,out,mut flight|{
+                    flight.preview();
+                    assert!(batch.ids.len()<=16);
+                    for (&i,id) in batch.scores.iter().zip(out) {
+                        let pos=batch.rows[2*i as usize+1];
+                        *id=u32::from(!pos.is_multiple_of(period));
+                    }
+                    Ok(())
+                }).unwrap() {break;}
+            }
+            let m=s.metrics();
+            assert_eq!(m.pages.free,pages as usize);
+            assert_eq!(m.speculation.proposed,m.speculation.accepted+m.speculation.rolled_back);
+            assert_eq!(m.committed+m.speculation.rolled_back,m.scored);
+            jobs.iter().map(|job|{
+                let g=job.result.try_recv().unwrap().unwrap();
+                (g.finish,g.request.output().to_vec(),g.request.valid_kv(),job.text.try_iter().collect::<String>())
+            }).collect::<Vec<_>>()
+        };
+        proptest::prop_assert_eq!(run(SpeculationConfig::Off),run(SpeculationConfig::History{width:1<<index}));
+    }
+}
+
+#[test]
+fn automatic_width_keeps_sensitive_batches_on_the_ordinary_shape() {
+    for config in [
+        GenerationConfig {
+            banned_tokens: vec![0],
+            ..Default::default()
+        },
+        GenerationConfig {
+            temperature: 0.8,
+            seed: Some(7),
+            ..Default::default()
+        },
+        GenerationConfig {
+            logprobs: true,
+            ..Default::default()
+        },
+        GenerationConfig {
+            frequency_penalty: 0.2,
+            ..Default::default()
+        },
+    ] {
+        let (mut s, c) = replica(EngineConfig::default(), 6);
+        s.configure(SpeculationConfig::Auto {
+            width: 4,
+            model: None,
+        });
+        let a = c.submit_ids(vec![1; 16], 16).unwrap();
+        let b = c
+            .submit_ids_with(
+                vec![1; 16],
+                GenerationConfig {
+                    max_new_tokens: 16,
+                    ..config
+                },
+                None,
+            )
+            .unwrap();
+        while tick(&mut s) {}
+        assert_eq!(s.metrics().speculation.proposed, 0);
+        for job in [a, b] {
+            assert_eq!(
+                job.result.try_recv().unwrap().unwrap().request.output(),
+                [1; 16]
+            );
+        }
+    }
+}
+
+#[test]
+fn automatic_width_does_not_start_trials_while_a_busy_batch_drains() {
+    let (mut s, c) = replica(EngineConfig::default(), 20);
+    s.configure(SpeculationConfig::Auto {
+        width: 4,
+        model: None,
+    });
+    let jobs: Vec<_> = (0..8)
+        .map(|i| {
+            c.submit_ids(vec![1; 16], if i == 0 { 10 } else { 2 })
+                .unwrap()
+        })
+        .collect();
+    while tick(&mut s) {}
+    let m = s.metrics();
+    assert_eq!(m.speculation.proposed, 0);
+    assert_eq!(m.speculation.fallbacks, 16);
+    for job in jobs {
+        assert!(job.result.try_recv().unwrap().is_ok());
+    }
+    let next = c.submit_ids(vec![1; 16], 16).unwrap();
+    while tick(&mut s) {}
+    assert!(s.metrics().speculation.proposed > 0);
+    assert_eq!(
+        next.result.try_recv().unwrap().unwrap().request.output(),
+        [1; 16]
+    );
+}
+
+#[test]
+fn idle_metrics_are_published_even_when_the_last_result_races_a_reader() {
+    let (mut s, c) = replica(EngineConfig::default(), 2);
+    let job = c.submit_ids(vec![1; 8], 2).unwrap();
+    assert!(tick(&mut s));
+    let (locked, ready) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let reader = &c;
+        scope.spawn(move || {
+            let snapshot = reader.0.snapshot.lock().unwrap();
+            locked.send(()).unwrap();
+            let result = job
+                .result
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.request.output(), [1, 1]);
+            assert_eq!(snapshot.active, 1);
+            std::thread::sleep(Duration::from_millis(10));
+        });
+        ready.recv().unwrap();
+        assert!(tick(&mut s));
+    });
+    let m = c.metrics();
+    assert_eq!((m.completed, m.active, m.pages.live), (1, 0, 0));
+}

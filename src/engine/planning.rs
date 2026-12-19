@@ -12,6 +12,7 @@ pub(in crate::engine) struct InFlight<'a> {
     pub(super) jobs: &'a [Job],
     pub(super) work: &'a [Work],
     pub(super) next: &'a mut Preview,
+    pub(in crate::engine) distributions: Option<&'a mut crate::cuda::Distributions>,
     pub(in crate::engine) metrics: &'a mut ExecutionMetrics,
 }
 
@@ -28,7 +29,7 @@ impl InFlight<'_> {
                 let r = &job.sub.request;
                 let pos = r.valid_kv() + work.n;
                 if job.sub.cancelled()
-                    || work.result.is_none()
+                    || work.scores.len() != 1
                     || r.output().len() + 1 >= job.sub.config.max_new_tokens
                     || pos.is_multiple_of(BLOCK)
                     || next

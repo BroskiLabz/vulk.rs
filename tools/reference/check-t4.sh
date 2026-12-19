@@ -13,12 +13,23 @@ done
 
 source tools/reference/cuda12.sh
 tests=(cargo test --locked --release --all-features)
-"${tests[@]}" --lib --tests -- --include-ignored --skip replay_latency --skip execution_latency --skip batching_latency --skip serving_soak --skip sampling_latency --test-threads=1 --nocapture
+"${tests[@]}" --lib --tests -- --include-ignored --skip replay_latency --skip execution_latency --skip batching_latency --skip serving_soak --skip sampling_latency --skip speculation_latency --skip speculation_soak --test-threads=1 --nocapture
 cargo build --locked --release --all-features --bin vulk-server
 if [[ ${VULK_BENCH:-0} == 1 ]]; then
     VULK_EXECUTION=direct VULK_HTTP_SOAK_SECONDS=0 python tools/reference/serving.py
 fi
-VULK_EXECUTION=auto python tools/reference/serving.py
+VULK_EXECUTION=auto VULK_SPECULATION=off python tools/reference/serving.py
+for strategy in history model auto; do
+    VULK_EXECUTION=auto VULK_SPECULATION="$strategy" VULK_HTTP_SOAK_SECONDS=0 python tools/reference/serving.py
+done
+if [[ ${VULK_SPEC_SOAK:-0} == 1 ]]; then
+    for profile in 'history 0.5B 1800' 'history 3B 1800' 'model 3B 3600' 'pressure 3B 1800' 'auto 3B 900'; do
+        read -r kind size seconds <<<"$profile"
+        VULK_SPEC_MODE="$kind" VULK_SPEC_TARGET="$size" VULK_SPEC_SECONDS="$seconds" \
+            "${tests[@]}" --test speculation speculation_soak -- --ignored --nocapture
+    done
+    VULK_SPECULATION=history VULK_HTTP_SOAK_SECONDS=900 python tools/reference/serving.py
+fi
 if [[ ${VULK_SOAK:-0} == 1 ]]; then
     "${tests[@]}" --test serving serving_soak -- --ignored --nocapture
 fi
@@ -26,18 +37,19 @@ if [[ ${VULK_BENCH:-0} == 1 ]]; then
     "${tests[@]}" --lib replay_latency -- --ignored --nocapture
     "${tests[@]}" --test batching batching_latency -- --ignored --nocapture
     "${tests[@]}" --test execution execution_latency -- --ignored --nocapture
+    "${tests[@]}" --test speculation speculation_latency -- --ignored --nocapture
     "${tests[@]}" --test serving sampling_latency -- --ignored --nocapture
 fi
 
 if [[ ${VULK_SANITIZE:-0} == 1 ]]; then
     for tool in memcheck racecheck synccheck initcheck; do
         opts="--tool $tool --error-exitcode 97"
-        skip=(--skip replay_latency)
+        skip=(--skip replay_latency --skip sampled_frequency)
         if [[ $tool == memcheck ]]; then opts+=" --leak-check full"; fi
         # Check all project kernels that access shared memory. Avoid instrumenting
         # billions of internal cuBLAS operations in the race detector.
         if [[ $tool == racecheck ]]; then
-            for kernel in paged_gqa paged_gqa_half rms_norm residual_norm greedy greedy_tiles greedy_finish rank_tiles sample_ranked; do
+            for kernel in paged_gqa paged_gqa_half rms_norm residual_norm greedy greedy_tiles greedy_finish rank_tiles sample_ranked sample_speculative; do
                 opts+=" --kernel-name kne=$kernel"
             done
             # The focused split-decode probe covers both widths. Avoid tracing

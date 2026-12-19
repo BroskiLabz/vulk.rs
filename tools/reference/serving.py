@@ -142,15 +142,29 @@ class Server:
             for mode in ("json", "sse"):
                 self.burst(mode)
         self.cancel_and_drain()
+        before = self.metrics()["vulk_completed_total"]
         self.compare(CHAT, self.base, TEXT)
-        m = self.metrics()
+        # Both terminal responses can arrive before their owner snapshot.
+        for _ in range(100):
+            m = self.metrics()
+            if m["vulk_completed_total"] >= before + 2 and not m["vulk_active"]:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError(m)
         assert (
             m["vulk_direct_steps_total"] + m["vulk_graph_replays_total"]
             == m["vulk_steps_total"]
         )
+        assert not m["vulk_pages_live"] and not m["vulk_pages_reserved"]
+        assert not m["vulk_draft_pages_live"]
+        if os.getenv("VULK_SPECULATION") == "model":
+            assert m["vulk_draft_model_total"] and m["vulk_draft_proposed_total"]
         assert m["vulk_pinned_host_bytes"] > 0 and m["vulk_workspace_bytes"] > 0
         if os.getenv("VULK_EXECUTION", "auto") == "auto":
-            assert m["vulk_graph_replays_total"] and m["vulk_previews_reused_total"]
+            assert m["vulk_graph_replays_total"]
+            if os.getenv("VULK_SPECULATION", "off") == "off":
+                assert m["vulk_previews_reused_total"]
         else:
             assert not m["vulk_graphs"] and not m["vulk_overlapping_steps_total"]
         print(
@@ -172,6 +186,7 @@ class Server:
         else:
             raise AssertionError(m)
         assert not m["vulk_pages_reserved"] and not m["vulk_failed_total"]
+        assert not m["vulk_draft_pages_live"]
 
     def soak(self, pid, seconds):
         def rss_kib():
@@ -258,7 +273,8 @@ class Server:
 
     def run(self):
         mode = os.getenv("VULK_EXECUTION", "auto")
-        print(self.model, "execution", mode, flush=True)
+        strategy = os.getenv("VULK_SPECULATION", "off")
+        print(self.model, "execution", mode, "speculation", strategy, flush=True)
         args = [
             "target/release/vulk-server",
             "--model",
@@ -272,6 +288,9 @@ class Server:
             "--device",
             "0",
         ]
+        args += ["--speculation", strategy]
+        if strategy in ("model", "auto"):
+            args += ["--draft-model", str(Path(os.environ["VULK_MODELS"]) / "0.5B")]
         with subprocess.Popen(args, env=os.environ | {"VULK_API_KEY": KEY}) as p:
             try:
                 for _ in range(900):

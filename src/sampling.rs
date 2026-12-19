@@ -231,8 +231,19 @@ impl Draws {
     }
     // Index by committed length. Retrying a provisional step consumes no entropy.
     pub fn at(&mut self, pos: usize) -> f32 {
+        self.draw(0, pos)
+    }
+    // Key unused speculative draws by the committed prefix and lane. A
+    // discarded suffix cannot donate a draw to the next verification.
+    pub fn speculative(&mut self, start: usize, offset: usize, kind: u64) -> f32 {
+        self.draw(1 + start as u64 * 3 + kind, offset)
+    }
+    fn draw(&mut self, stream: u64, pos: usize) -> f32 {
         use rand_core::RngCore;
         let Some(g) = &mut self.0 else { return 0. };
+        if g.get_stream() != stream {
+            g.set_stream(stream);
+        }
         g.set_word_pos(pos as u128);
         (g.next_u32() >> 8) as f32 / 16777216.
     }

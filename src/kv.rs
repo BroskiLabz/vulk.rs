@@ -179,6 +179,23 @@ impl Pool {
         Some(())
     }
 
+    /// Decode-only tail. Prompt reservations and published pages are immutable.
+    #[cfg(feature = "cuda")]
+    pub fn trim_decode(&mut self, t: &mut Table, end: usize) {
+        let keep = end.div_ceil(BLOCK);
+        assert!(keep >= t.indexed && keep <= t.pages.len() + t.promised);
+        let promised = keep.saturating_sub(t.pages.len());
+        self.promised -= t.promised - promised;
+        t.promised = promised;
+        while t.pages.len() > keep {
+            let p = t.pages.pop().expect("length checked");
+            let m = &mut self.meta[p.index as usize];
+            assert!(m.generation == p.generation && m.users == 1 && m.key.is_none());
+            m.users = 0;
+            self.free.push(p.index);
+        }
+    }
+
     pub fn publish(&mut self, t: &mut Table, ids: &[u32], valid: usize) {
         let Some(scope) = t.scope else { return };
         let blocks = ids[..valid.min(ids.len())].as_chunks::<BLOCK>().0;

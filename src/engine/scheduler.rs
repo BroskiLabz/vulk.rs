@@ -1,6 +1,10 @@
 use super::*;
+#[path = "draft.rs"]
+mod draft;
+pub(super) use draft::Draft;
 #[path = "planning.rs"]
 mod planning;
+use super::speculation::Proposal;
 pub(super) use planning::InFlight;
 use planning::Preview;
 use std::collections::HashMap;
@@ -23,6 +27,84 @@ impl SamplingCost {
         }
     }
 }
+type DecodeKey = (usize, usize, SamplingCost);
+const WIDTHS: [usize; 5] = [0, 1, 2, 4, 8];
+
+#[derive(Default)]
+struct Trial {
+    samples: u64,
+    cost: f64,
+    time: Timings,
+}
+
+#[derive(Default)]
+struct Tuning {
+    drain_steps: usize,
+    trials: HashMap<DecodeKey, [Trial; 5]>,
+    pending: Option<(DecodeKey, usize)>,
+}
+
+impl Tuning {
+    // Keep the ordinary shape while the last few requests of a saturated
+    // batch drain. Starting a fresh draft prefill here delays the whole tail.
+    fn busy(&mut self, decodes: usize) -> bool {
+        if decodes == 0 {
+            self.drain_steps = 0;
+        }
+        if decodes >= speculation::LANES {
+            self.drain_steps = speculation::MAX_WIDTH;
+            return true;
+        }
+        let busy = self.drain_steps != 0;
+        self.drain_steps = self.drain_steps.saturating_sub(1);
+        busy
+    }
+
+    // Compare wall time per committed token, including catch-up and failed proposals.
+    fn choose(&mut self, key: DecodeKey, max: usize, slack: Option<Duration>) -> usize {
+        let trials = self.trials.entry(key).or_default();
+        let n = WIDTHS.partition_point(|&w| w <= max);
+        let mut selected = 0;
+        let count: u64 = trials[..n].iter().map(|t| t.samples).sum();
+        for (i, t) in trials[..n].iter().enumerate() {
+            if i > 0
+                && let Some(left) = slack
+            {
+                let estimate = t
+                    .time
+                    .percentile(95)
+                    .or_else(|| trials[0].time.percentile(95).map(|d| d.saturating_mul(2)));
+                if estimate.is_none_or(|d| d >= left) {
+                    continue;
+                }
+            }
+            if t.samples < 2
+                || (count > 0 && count.is_multiple_of(64) && (count / 64) as usize % n == i)
+            {
+                selected = i;
+                break;
+            }
+            if t.cost < trials[selected].cost * 0.97 {
+                selected = i;
+            }
+        }
+        self.pending = Some((key, selected));
+        WIDTHS[selected]
+    }
+
+    fn record(&mut self, elapsed: Duration, tokens: u64) {
+        if let Some((key, i)) = self.pending.take()
+            && tokens > 0
+        {
+            let trial = &mut self.trials.get_mut(&key).expect("selected bucket")[i];
+            let cost = elapsed.as_secs_f64() / tokens as f64;
+            trial.cost += (cost - trial.cost) / ((trial.samples + 1).min(8) as f64);
+            trial.time.record(elapsed);
+            trial.samples += 1;
+        }
+    }
+}
+
 type ServiceKey = (usize, usize, usize, SamplingCost);
 
 // Bucket similar decoder counts and history lengths. Learn the p95 for
@@ -78,12 +160,23 @@ struct Job {
     sub: Submission,
     table: Table,
     decoder: tokenizers::DecodeStream,
+    proposal: Proposal,
     stops: StopMatcher,
     last_visible: Option<Instant>,
     last_token: Option<Instant>,
 }
 
 impl Job {
+    // Timing-dependent row counts can move close FP16 logits across a
+    // decision boundary. One sensitive row fixes the entire batch shape.
+    fn needs_stable_shape(&self) -> bool {
+        let c = &self.sub.config;
+        c.seed.is_some()
+            || c.logprobs
+            || !c.banned_tokens.is_empty()
+            || (c.temperature == 0. && c.penalized())
+    }
+
     fn decode(&self) -> bool {
         self.sub.request.pending_input().is_some()
     }
@@ -107,22 +200,31 @@ impl Job {
         let r = &mut self.sub.request;
         let start = r.valid_kv();
         let input = if decode {
-            &r.output()[r.output().len() - 1..]
+            self.proposal.input[0] = *r.output().last().ok_or(CudaError::Layout)?;
+            &self.proposal.input[..1 + self.proposal.len]
         } else if !r.remaining_prompt().is_empty() {
             r.remaining_prompt()
         } else {
             &r.output()[start - r.prompt().len()..r.output().len() - 1]
         };
-        let n = input.len().min(budget);
+        let n = if decode {
+            input.len()
+        } else {
+            input.len().min(budget)
+        };
         let score = !replay && n == input.len();
         pool.grow(&mut self.table, start + n)
             .ok_or(CudaError::Layout)?;
-        let result = score.then_some(batch.scores.len());
-        batch.push(&input[..n], start, self.table.indices(), score)?;
+        let first = batch.scores.len();
+        if decode && n > 1 {
+            batch.verify(input, start, self.table.indices())?;
+        } else {
+            batch.push(&input[..n], start, self.table.indices(), score)?;
+        }
         let ticket = r.begin(step, n)?;
         Ok(Work {
             ticket,
-            result,
+            scores: first..batch.scores.len(),
             replay,
             n,
         })
@@ -131,7 +233,7 @@ impl Job {
 
 struct Work {
     ticket: Ticket,
-    result: Option<usize>,
+    scores: std::ops::Range<usize>,
     replay: bool,
     n: usize,
 }
@@ -149,7 +251,9 @@ pub(super) struct Scheduler {
     healthy: bool,
     draining: bool,
     pub(super) stats: Metrics,
+    speculation: SpeculationConfig,
     mixed_service: Service,
+    tuning: Tuning,
     last_snapshot: Option<Instant>,
 }
 
@@ -209,9 +313,16 @@ impl Scheduler {
             healthy: true,
             draining: false,
             stats: Metrics::default(),
+            speculation: SpeculationConfig::Off,
             mixed_service: Service::default(),
+            tuning: Tuning::default(),
             last_snapshot: None,
         }
+    }
+
+    pub fn configure(&mut self, spec: SpeculationConfig) {
+        self.results.resize(spec.scores(self.shared.config), 0);
+        self.speculation = spec;
     }
 
     pub fn metrics(&self) -> Metrics {
@@ -348,6 +459,7 @@ impl Scheduler {
                 sub,
                 table,
                 decoder: self.shared.tokenizer.stream(),
+                proposal: Proposal::default(),
                 stops: StopMatcher::default(),
                 last_visible: None,
                 last_token: None,
@@ -356,7 +468,120 @@ impl Scheduler {
         Ok(())
     }
 
-    fn plan(&mut self) -> Result<(), GenerationError> {
+    fn propose(
+        &mut self,
+        decodes: usize,
+        budget: usize,
+        draft: Option<&mut Draft<'_>>,
+    ) -> Result<usize, GenerationError> {
+        if self.speculation.width() == 0 {
+            return Ok(0);
+        }
+        let started = Instant::now();
+        let auto = matches!(self.speculation, SpeculationConfig::Auto { .. });
+        let mut selected = self.speculation.width();
+        let cfg = self.shared.config;
+        let blocked = auto
+            && (self.tuning.busy(decodes)
+                || !self.paused.is_empty()
+                || decodes != self.active.len()
+                || !self.shared.lock().waiting.is_empty()
+                || self.active.iter().any(Job::needs_stable_shape));
+        if decodes == 0 || blocked || (cfg.gap_target.is_some() && self.active.len() != decodes) {
+            selected = 0;
+        } else if auto || cfg.gap_target.is_some() {
+            let jobs = &self.active[..decodes];
+            let longest = jobs
+                .iter()
+                .map(|j| j.sub.request.valid_kv())
+                .max()
+                .unwrap_or(0);
+            let cost = jobs
+                .iter()
+                .map(|j| SamplingCost::for_request(&j.sub.config, self.shared.legal.len()))
+                .max()
+                .unwrap_or(SamplingCost::Greedy);
+            let slack = cfg.gap_target.map(|t| {
+                t.saturating_sub(
+                    jobs[0]
+                        .last_visible
+                        .unwrap_or(jobs[0].sub.arrival)
+                        .elapsed(),
+                )
+            });
+            selected = self.tuning.choose(
+                (decodes.next_power_of_two(), longest / 512, cost),
+                selected,
+                slack,
+            );
+        }
+        for job in &mut self.active {
+            job.proposal = Proposal::default();
+        }
+        if selected == 0 {
+            let stats = &mut self.stats.speculation;
+            stats.fallbacks += decodes as u64;
+            stats.widths[0] += decodes as u64;
+            return Ok(0);
+        }
+        let mut left = budget
+            .saturating_sub(decodes)
+            .min(self.results.len() - self.shared.config.max_active);
+        let mut lanes = if draft.is_some() {
+            speculation::LANES
+        } else {
+            0
+        };
+        let jobs = &mut self.active[..decodes];
+        for job in &mut *jobs {
+            let r = &job.sub.request;
+            let p = &mut job.proposal;
+            let width = selected
+                .min(left)
+                .min(job.sub.config.max_new_tokens - r.output().len() - 1);
+            if width == 0 {
+                continue;
+            }
+            if !matches!(self.speculation, SpeculationConfig::Model { .. }) {
+                p.history(r.prompt(), r.output(), width, &self.eos);
+            }
+            let model = p.len == 0 && lanes > 0;
+            let mut n = if model { width } else { p.len };
+            while n > 0 && !self.pool.reserve(&mut job.table, r.valid_kv() + 1 + n) {
+                n -= 1;
+            }
+            if model && n > 0 {
+                p.limit = n;
+                lanes -= 1;
+            } else {
+                p.len = n;
+            }
+            left -= n;
+        }
+        let stats = &mut self.stats.speculation;
+        if let Some(d) = draft {
+            let catch_up = if auto { cfg.max_positions } else { usize::MAX };
+            d.propose(jobs, &self.eos, self.shared.legal.len(), stats, catch_up)?;
+        }
+        let mut extra = 0;
+        for job in jobs {
+            let n = job.proposal.len;
+            if job.proposal.lane.is_some() || job.proposal.limit > 0 {
+                self.pool
+                    .trim_decode(&mut job.table, job.sub.request.valid_kv() + 1 + n);
+            }
+            extra += n;
+            stats.proposed += n as u64;
+            stats.widths[n] += 1;
+            stats.fallbacks += u64::from(n == 0);
+            stats.history += u64::from(n > 0 && job.proposal.lane.is_none());
+            stats.model += u64::from(n > 0 && job.proposal.lane.is_some());
+        }
+        stats.draft_time += started.elapsed();
+        Ok(extra)
+    }
+
+    fn plan(&mut self, draft: Option<&mut Draft<'_>>) -> Result<(), GenerationError> {
         self.batch.clear();
         self.work.clear();
         let cfg = self.shared.config;
@@ -409,12 +634,25 @@ impl Scheduler {
                     optional.min(budget - decodes),
                 );
         }
+        let extra = self.propose(
+            decodes,
+            if cfg.gap_target.is_some() && decodes == self.active.len() {
+                cfg.max_positions
+            } else {
+                budget
+            },
+            draft,
+        )?;
+        if cfg.gap_target.is_some() && decodes == self.active.len() {
+            budget = decodes + extra;
+        }
         let step = self
             .stats
             .steps
             .checked_add(1)
             .ok_or(RequestError::InvalidStep)?;
-        let reuse = !self.preview.owners.is_empty() && self.preview.matches(&self.active);
+        let reuse =
+            extra == 0 && !self.preview.owners.is_empty() && self.preview.matches(&self.active);
         if reuse {
             std::mem::swap(&mut self.batch, &mut self.preview.batch);
             self.stats.execution.reused += 1;
@@ -431,7 +669,7 @@ impl Scheduler {
                 self.batch.ids[i] = r.pending_input().ok_or(RequestError::InvalidStep)?.1;
                 Work {
                     ticket: r.begin(step, 1)?,
-                    result: Some(i),
+                    scores: i..i + 1,
                     replay: false,
                     n: 1,
                 }
@@ -444,19 +682,32 @@ impl Scheduler {
                 )?
             };
             budget -= work.n;
-            if work.result.is_some() {
-                let r = &job.sub.request;
-                self.batch.sampling.push(
+            let r = &job.sub.request;
+            let sub = &mut job.sub.draws;
+            for offset in 0..work.scores.len() {
+                self.batch.sampling.push_prefix(
                     &job.sub.config,
                     r.prompt(),
                     r.output(),
-                    job.sub.draws.at(r.output().len()),
+                    &job.proposal.input[1..1 + offset],
+                    sub.at(r.output().len() + offset),
                     self.shared.legal.len(),
                 );
+                if let Some(lane) = job.proposal.lane
+                    && offset < job.proposal.len
+                    && job.sub.config.temperature > 0.
+                {
+                    self.batch.sampling.verify(
+                        lane * self.speculation.width() + offset,
+                        job.proposal.input[1 + offset],
+                        sub.speculative(r.output().len(), offset, 1),
+                        sub.speculative(r.output().len(), offset, 2),
+                    );
+                }
             }
             self.work.push(work);
         }
-        if decodes != 0 && self.batch.ids.len() > decodes {
+        if decodes != 0 && self.batch.ids.len() > decodes + extra {
             self.stats.mixed_steps += 1;
         }
         self.stats.peak_batch = self.stats.peak_batch.max(self.work.len());
@@ -476,23 +727,43 @@ impl Scheduler {
             self.stats.replayed_positions += work.n as u64;
             None
         } else {
-            let candidate = work.result.map(|row| self.results[row]);
-            if candidate.is_some_and(|id| self.shared.legal.get(id as usize) != Some(&1)) {
-                self.stats.invalid_rows += 1;
-                return Err(CudaError::InvalidLogits.into());
-            }
-            let (finish, text) = generation::stage(
-                &self.shared.tokenizer,
-                &self.eos,
-                job.sub.config.max_new_tokens,
-                r,
-                &mut job.decoder,
-                candidate,
-            )?;
-            let prefill = !r.remaining_prompt().is_empty();
             let cfg = &job.sub.config;
-            let (text, matched) = job.stops.push(&cfg.stop, text, finish.is_some());
-            let finish = if matched { Some(Finish::Stop) } else { finish };
+            let prefill = !r.remaining_prompt().is_empty();
+            let candidates = &self.results[work.scores.clone()];
+            let mut text = String::new();
+            let mut finish = None;
+            let mut accepted = 0;
+            let mut correction = false;
+            let mut count = 0;
+            for (j, &id) in candidates.iter().enumerate() {
+                if self.shared.legal.get(id as usize) != Some(&1) {
+                    self.stats.invalid_rows += 1;
+                    return Err(CudaError::InvalidLogits.into());
+                }
+                let (end, part) = generation::stage(
+                    &self.shared.tokenizer,
+                    &self.eos,
+                    cfg.max_new_tokens,
+                    r,
+                    &mut job.decoder,
+                    Some(id),
+                    (&candidates[..j], text.len()),
+                )?;
+                let (part, matched) = job.stops.push(&cfg.stop, part, end.is_some());
+                text.push_str(&part);
+                finish = if matched { Some(Finish::Stop) } else { end };
+                count += 1;
+                if j < job.proposal.len {
+                    if id == job.proposal.input[j + 1] {
+                        accepted += 1;
+                    } else {
+                        correction = true;
+                    }
+                }
+                if correction || finish.is_some() {
+                    break;
+                }
+            }
             let permit = if text.is_empty() {
                 None
             } else {
@@ -510,14 +781,23 @@ impl Scheduler {
             if job.sub.cancel.load(Ordering::Acquire) {
                 return Ok(Some(Finish::Cancelled));
             }
-            if !r.commit(work.ticket, candidate.as_slice(), &text, finish.is_some())? {
+            if !r.commit(work.ticket, &candidates[..count], &text, finish.is_some())? {
                 return Err(RequestError::InvalidStep.into());
             }
             if prefill {
                 self.stats.prefilled += work.n as u64;
             }
             let now = Instant::now();
-            if let Some(row) = work.result {
+            if job.proposal.len > 0 {
+                self.pool.trim_decode(&mut job.table, r.valid_kv());
+                let stats = &mut self.stats.speculation;
+                stats.accepted += accepted;
+                stats.corrections += u64::from(correction);
+                stats.bonuses += u64::from(count == work.n);
+                stats.terminal_accepts += u64::from(!correction && count < work.n);
+                stats.rolled_back += (work.n - count) as u64;
+            }
+            for row in work.scores.take(count) {
                 if let Some(detail) = self.batch.sampling.details[row].take() {
                     job.sub.logprobs.push(detail);
                     self.stats.logprob_rows += 1;
@@ -550,6 +830,7 @@ impl Scheduler {
 
     fn advance(
         &mut self,
+        mut draft: Option<&mut Draft<'_>>,
         execute: impl FnOnce(&mut Batch, &mut [u32], InFlight<'_>) -> Result<(), GenerationError>,
     ) -> Result<bool, GenerationError> {
         let planning = Instant::now();
@@ -557,27 +838,36 @@ impl Scheduler {
         self.protect_decodes()?;
         self.admit()?;
         if self.active.is_empty() {
+            if let Some(d) = draft {
+                d.reconcile(&[], &mut self.stats.speculation);
+            }
             return Ok(false);
         }
         let start = Instant::now();
+        let committed = self.stats.committed;
         let mixed = self.stats.mixed_steps;
-        self.plan()?;
+        self.plan(draft.as_deref_mut())?;
         let results = &mut self.results[..self.batch.scores.len()];
         results.fill(u32::MAX);
         self.stats.scored += results.len() as u64;
         // The executor synchronizes even when no logits are requested. Until
         // it returns all table pins, including cancelled readers, stay live.
         self.stats.execution.planning += planning.elapsed();
+        let verifying = Instant::now();
         execute(
             &mut self.batch,
             results,
             InFlight {
+                distributions: draft.as_deref_mut().map(|d| &mut d.q),
                 jobs: &self.active,
                 work: &self.work,
                 next: &mut self.preview,
                 metrics: &mut self.stats.execution,
             },
         )?;
+        if self.work.iter().any(|work| work.scores.len() > 1) {
+            self.stats.speculation.verification_time += verifying.elapsed();
+        }
         let commit = Instant::now();
         if let Some(t) = self.batch.elapsed {
             self.stats.sampling.record(t);
@@ -594,10 +884,20 @@ impl Scheduler {
                 }
             };
             let job = self.active.swap_remove(i);
+            if matches!(outcome, Ok(Finish::Cancelled) | Err(_)) {
+                self.stats.speculation.abandoned += job.proposal.len as u64;
+            }
             self.pool.release(job.table);
             job.sub.finish(outcome, &mut self.stats);
         }
+        if let Some(d) = draft {
+            d.reconcile(&self.active, &mut self.stats.speculation);
+        }
         self.stats.execution.commit += commit.elapsed();
+        if self.tuning.pending.is_some() {
+            self.tuning
+                .record(start.elapsed(), self.stats.committed - committed);
+        }
         if mixed != self.stats.mixed_steps {
             self.mixed_service.record(start.elapsed());
         }
@@ -612,27 +912,51 @@ impl Scheduler {
         self.drive(|batch, out, _| execute(batch, out))
     }
 
+    #[cfg(test)]
     pub fn drive(
         &mut self,
+        execute: impl FnOnce(&mut Batch, &mut [u32], InFlight<'_>) -> Result<(), GenerationError>,
+    ) -> Result<bool, GenerationError> {
+        self.drive_with(None, execute)
+    }
+
+    pub fn drive_with(
+        &mut self,
+        draft: Option<&mut Draft<'_>>,
         execute: impl FnOnce(&mut Batch, &mut [u32], InFlight<'_>) -> Result<(), GenerationError>,
     ) -> Result<bool, GenerationError> {
         if !self.healthy {
             return Err(GenerationError::Unhealthy);
         }
-        let result = self.advance(execute);
-        if (self.active.is_empty()
-            || self
-                .last_snapshot
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(100)))
-            && let Ok(mut snapshot) = self.shared.snapshot.try_lock()
-        {
-            *snapshot = self.metrics();
-            self.last_snapshot = Some(Instant::now());
-        }
+        let result = self.advance(draft, execute);
+        self.snapshot();
         if result.is_err() {
             self.stop();
         }
         result
+    }
+
+    fn snapshot(&mut self) {
+        // A busy owner can retry later. The idle snapshot may be the final one.
+        let mut snapshot = if self.active.is_empty() {
+            self.shared
+                .snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+        } else {
+            if self
+                .last_snapshot
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(100))
+            {
+                return;
+            }
+            let Ok(guard) = self.shared.snapshot.try_lock() else {
+                return;
+            };
+            guard
+        };
+        *snapshot = self.metrics();
+        self.last_snapshot = Some(Instant::now());
     }
 
     fn stop(&mut self) {
@@ -689,4 +1013,24 @@ fn deadline_calibration_separates_history_and_shape() {
     );
     assert_eq!(service.budget(16, 128, SamplingCost::Greedy, ms(50), 4), 4);
     assert_eq!(service.budget(16, 128, SamplingCost::Greedy, ms(0), 4), 0);
+}
+
+#[test]
+fn automatic_width_learns_committed_cost_and_returns_to_ordinary_decode() {
+    let key = (1, 0, SamplingCost::Greedy);
+    let mut tuning = Tuning::default();
+    for width in [0, 1, 2, 4, 8] {
+        for _ in 0..2 {
+            assert_eq!(tuning.choose(key, 8, None), width);
+            tuning.record(
+                Duration::from_millis(if width > 2 { 40 } else { 10 }),
+                if width == 2 { 3 } else { 1 },
+            );
+        }
+    }
+    assert_eq!(tuning.choose(key, 8, None), 2);
+    tuning.record(Duration::from_millis(120), 1);
+    assert_eq!(tuning.choose(key, 8, None), 0);
+    tuning.record(Duration::from_millis(10), 1);
+    assert_eq!(tuning.choose(key, 8, Some(Duration::from_millis(1))), 0);
 }

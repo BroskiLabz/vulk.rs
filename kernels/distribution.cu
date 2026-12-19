@@ -128,11 +128,15 @@ static __device__ double mass(Rank key, double peak, double temp) {
     return key ? exp(((double)rank_value(key) - peak) / temp) : 0.;
 }
 
+static __device__ unsigned verify_sample(const Rank *, const unsigned *, double *, unsigned,
+                                         double *, unsigned, double, double, double, unsigned);
+
 // Each thread owns a consecutive part of the distribution. Only the two
 // threshold-crossing segments require a second pass.
-extern "C" __global__ void sample_ranked(const Rank *keys, const unsigned *params,
+template <bool Speculative>
+static __device__ void sample_row(const Rank *keys, const unsigned *params,
                                          const unsigned *bad, unsigned pitch, unsigned *results,
-                                         unsigned words) {
+                                         unsigned words, const unsigned *meta, double *q, unsigned vocab) {
     const unsigned t = threadIdx.x, r = blockIdx.x;
     keys += r * pitch;
     const unsigned *p = params + 12 * r;
@@ -177,12 +181,28 @@ extern "C" __global__ void sample_ranked(const Rank *keys, const unsigned *param
         }
     }
     __syncthreads();
+    unsigned selected = chosen;
+    if (Speculative) {
+        selected = verify_sample(keys, meta + 4 * r, q, vocab, sums, retained, peak, temp, denom, chosen);
+    }
     if (t <= p[7]) {
-        unsigned i = t ? t - 1 : chosen;
+        unsigned i = t ? t - 1 : selected;
         Rank key = i < retained ? keys[i] : 0;
         out[2 * t] = ~(unsigned)key;
         if (words > 1)
             out[2 * t + 1] = __float_as_uint(
                 key ? (float)(((double)rank_value(key) - peak) / temp - log(denom)) : 0.f);
     }
+}
+
+extern "C" __global__ void sample_ranked(const Rank *keys, const unsigned *params,
+                                         const unsigned *bad, unsigned pitch, unsigned *results,
+                                         unsigned words) {
+    sample_row<false>(keys, params, bad, pitch, results, words, nullptr, nullptr, 0);
+}
+
+extern "C" __global__ void sample_speculative(const Rank *keys, const unsigned *params,
+                                              const unsigned *bad, unsigned pitch, unsigned *results,
+                                              unsigned words, const unsigned *meta, double *q, unsigned vocab) {
+    sample_row<true>(keys, params, bad, pitch, results, words, meta, q, vocab);
 }

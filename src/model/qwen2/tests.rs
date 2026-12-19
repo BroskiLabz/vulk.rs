@@ -250,7 +250,7 @@ fn packed_isolation() -> Result<(), Box<dyn Error>> {
                 &dir,
                 Config::load(&dir)?,
                 4096,
-                4,
+                (4, 4),
                 Some(required),
                 options,
             )?;

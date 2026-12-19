@@ -213,11 +213,12 @@ pub(crate) fn stage(
     r: &Request,
     decoder: &mut tokenizers::DecodeStream,
     candidate: Option<u32>,
+    staged: (&[u32], usize),
 ) -> Result<(Option<Finish>, String), ModelError> {
     let finish = candidate.and_then(|id| {
         if eos.contains(&id) {
             Some(Finish::Eos)
-        } else if r.output().len() + 1 == limit {
+        } else if r.output().len() + staged.0.len() + 1 == limit {
             Some(Finish::Length)
         } else {
             None
@@ -229,11 +230,12 @@ pub(crate) fn stage(
             // Decode once at termination to reconcile an incomplete byte
             // sequence or a literal replacement character held by DecodeStream.
             let mut ids = r.output().to_vec();
+            ids.extend_from_slice(staged.0);
             if finish != Some(Finish::Eos) {
                 ids.push(id);
             }
             tokenizer.decode(&ids).and_then(|all| {
-                all.get(r.visible_bytes()..)
+                all.get(r.visible_bytes() + staged.1..)
                     .map(str::to_owned)
                     .ok_or(ModelError::Config("invalid decoder prefix"))
             })
@@ -293,6 +295,7 @@ impl Run<'_> {
                 r,
                 &mut decoder,
                 candidate,
+                (&[], 0),
             )
             .inspect_err(|_| {
                 r.fail(ticket);

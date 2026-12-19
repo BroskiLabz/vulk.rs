@@ -34,6 +34,18 @@ impl Batch {
         self.sequences = 0;
     }
 
+    pub fn verify(
+        &mut self,
+        ids: &[u32],
+        start: usize,
+        pages: impl IntoIterator<Item = u32>,
+    ) -> Result<(), CudaError> {
+        let base = self.ids.len();
+        self.push(ids, start, pages, false)?;
+        self.scores.extend(base as u32..self.ids.len() as u32);
+        Ok(())
+    }
+
     /// Page IDs come from pinned scheduler tables. Reject aliasing even when
     /// another sequence only reads an earlier part of the page being written.
     pub fn push(

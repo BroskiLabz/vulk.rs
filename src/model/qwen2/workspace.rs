@@ -17,6 +17,7 @@ pub(super) struct Layout {
     vocab: usize,
     pub pages: usize,
     pub sequences: usize,
+    pub scores: usize,
 }
 
 impl Layout {
@@ -49,6 +50,7 @@ impl Layout {
             angles: elements(limit, config.head_dim())?,
             pages: limit.div_ceil(BLOCK),
             sequences: 0,
+            scores: 0,
             vocab: elements(1, p.vocab_size)?,
         })
     }
@@ -63,7 +65,8 @@ impl Layout {
         let page_bytes = (config.kv_bytes() as u64)
             .checked_mul(BLOCK as u64)
             .ok_or(CudaError::Layout)?;
-        if !(1..=STEP).contains(&sequences) || self.vocab > u32::MAX as usize / sequences {
+        self.scores = self.scores.max(sequences);
+        if sequences == 0 || self.scores > STEP || self.vocab > u32::MAX as usize / self.scores {
             return Err(CudaError::Layout.into());
         }
         // Packed rows can exceed an individual short context.
@@ -80,7 +83,7 @@ impl Layout {
         }
         self.sequences = sequences;
         self.pages = 0;
-        let fixed = self.bytes() + crate::cuda::Sampler::bytes(config.vocab_size(), sequences);
+        let fixed = self.bytes() + crate::cuda::Sampler::bytes(config.vocab_size(), self.scores);
         let max = (free.saturating_sub(fixed) / page_bytes) as usize;
         let per_request = self.kv.capacity.div_ceil(BLOCK);
         let pages = limit.map_or(max.min(per_request * sequences), |n| n as usize);
@@ -105,13 +108,13 @@ impl Layout {
             + 2 * self.elements() as u64 * self.layers as u64
             + (2 + u64::from(self.fused)) * self.mlp as u64
             + self.angles as u64
-            + self.vocab as u64 * self.sequences.max(1) as u64;
+            + self.vocab as u64 * self.scores.max(1) as u64;
         let packed = if self.sequences == 0 {
             0
         } else {
             4 * (self.sequences * self.kv.capacity.div_ceil(BLOCK)
                 + 3 * self.capacity
-                + self.sequences)
+                + self.scores)
                 + 2 * self.capacity
                     * (self.angles / self.kv.capacity
                         + 2 * self.kv.elements() / self.kv.capacity.next_multiple_of(BLOCK))
@@ -192,7 +195,7 @@ impl Workspace {
                     pages.len() * layout.sequences,
                     layout.capacity,
                     layout.elements(),
-                    layout.sequences,
+                    layout.scores,
                 )?),
             )
         };
@@ -221,7 +224,7 @@ impl Workspace {
             },
             gate: s.alloc_zeros(layout.mlp)?,
             up: s.alloc_zeros(layout.mlp * (1 + usize::from(layout.fused)))?,
-            logits: s.alloc_zeros(layout.vocab * layout.sequences.max(1))?,
+            logits: s.alloc_zeros(layout.vocab * layout.scores.max(1))?,
         })
     }
 }
