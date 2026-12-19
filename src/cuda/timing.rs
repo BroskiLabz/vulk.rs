@@ -52,6 +52,20 @@ impl Timeline {
         Ok(())
     }
 
+    pub fn collect_stage(
+        &self,
+        stats: &mut ExecutionMetrics,
+        label: &'static str,
+    ) -> Result<(), CudaError> {
+        if self.used.get() > 1 {
+            let ms = self.events[0]
+                .1
+                .elapsed_ms(&self.events[self.used.get() - 1].1)?;
+            *stats.device_ms.entry(label).or_default() += f64::from(ms);
+        }
+        self.collect(stats)
+    }
+
     pub fn collect(&self, stats: &mut ExecutionMetrics) -> Result<(), CudaError> {
         for pair in self.events[..self.used.replace(0)].windows(2) {
             *stats.device_ms.entry(pair[1].0.get()).or_default() +=
@@ -61,8 +75,15 @@ impl Timeline {
     }
 }
 
-fn pinned(gpu: &Cuda, words: usize) -> Result<PinnedHostSlice<u32>, CudaError> {
-    if words == 0 || words > isize::MAX as usize / 4 {
+pub(super) fn pinned<T: driver::DeviceRepr + driver::ValidAsZeroBits>(
+    gpu: &Cuda,
+    words: usize,
+    flags: u32,
+) -> Result<PinnedHostSlice<T>, CudaError> {
+    if words
+        .checked_mul(size_of::<T>())
+        .is_none_or(|bytes| bytes == 0 || bytes >= isize::MAX as usize)
+    {
         return Err(CudaError::Layout);
     }
     // SAFETY: length is checked in bytes. Initialize even the unused tail.
@@ -70,7 +91,7 @@ fn pinned(gpu: &Cuda, words: usize) -> Result<PinnedHostSlice<u32>, CudaError> {
         let mut host = gpu
             .stream
             .context()
-            .alloc_pinned_with_flags::<u32>(words, 0)?;
+            .alloc_pinned_with_flags::<T>(words, flags)?;
         host.as_mut_ptr()?.write_bytes(0, words);
         Ok(host)
     }
@@ -79,7 +100,7 @@ fn pinned(gpu: &Cuda, words: usize) -> Result<PinnedHostSlice<u32>, CudaError> {
 pub(super) struct Upload(PinnedHostSlice<u32>);
 impl Upload {
     pub fn new(gpu: &Cuda, words: usize) -> Result<Self, CudaError> {
-        Ok(Self(pinned(gpu, words)?))
+        Ok(Self(pinned(gpu, words, 0)?))
     }
     pub fn bytes(&self) -> usize {
         self.0.len() * 4
@@ -101,8 +122,8 @@ impl Upload {
             next.copy_from_slice(src);
             tail = rest;
         }
-        // SAFETY: all copies use this stream. The guard records the last read
-        // even on early return. Both as_mut_slice and Drop wait for that event.
+        // SAFETY: all copies use this stream. With tracking disabled the
+        // owner fences the stream (readback or link) before reuse or teardown.
         let (mut pending, _guard) = unsafe { self.0.stream_synced_slice(stream) };
         for (src, dst) in parts {
             if !src.is_empty() {
@@ -125,7 +146,7 @@ impl Readback {
     pub fn new(gpu: &Cuda, words: usize) -> Result<Self, CudaError> {
         let ctx = gpu.stream.context();
         Ok(Self {
-            host: pinned(gpu, words)?,
+            host: pinned(gpu, words, 0)?,
             done: ctx.new_event(None)?,
         })
     }

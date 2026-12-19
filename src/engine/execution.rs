@@ -34,6 +34,14 @@ impl ExecutionOptions {
 
 #[derive(Clone, Debug, Default)]
 pub struct ExecutionMetrics {
+    pub pipeline_batches: u64,
+    pub pipeline_overlaps: u64,
+    pub transfer_bytes: u64,
+    /// Host time in link calls, including waits for preceding GPU work.
+    pub transfer_time: Duration,
+    pub pipeline_errors: u64,
+    pub stage_replays: u64,
+    pub stage_direct: u64,
     pub direct: u64,
     pub graph_replays: u64,
     pub graph_fallbacks: u64,

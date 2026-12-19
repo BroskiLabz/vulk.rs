@@ -77,6 +77,10 @@ async fn loopback_serving() {
     let full = client.submit_ids(vec![0], 1).unwrap();
     assert_eq!(request(addr, raw, "test", &data).await.0, 429);
     drop(full);
+    // Dropping the handle signals cancellation. The owner must retire it
+    // before the next HTTP call can occupy the single waiting slot.
+    assert!(!scheduler.step(|_, _| unreachable!()).unwrap());
+    assert_eq!(client.metrics().cancelled, 1);
     let worker = std::thread::spawn(move || {
         loop {
             let busy = scheduler
@@ -170,16 +174,102 @@ async fn loopback_serving() {
         serde_json::from_str::<Value>(&stopped).unwrap()["choices"][0]["text"],
         ""
     );
+    client.shutdown();
+    worker.join().unwrap();
     assert!(
         request(addr, "/metrics", "test", "")
             .await
             .1
             .contains("vulk_output_tokens_total 14\n")
     );
-    client.shutdown();
     assert_eq!(request(addr, "/ready", "test", "").await.0, 503);
     assert_eq!(request(addr, raw, "test", &data).await.0, 503);
     close.send(()).unwrap();
     server.await.unwrap().unwrap();
-    worker.join().unwrap();
+}
+
+#[tokio::test]
+async fn multi_replica_http_keeps_serving_after_one_owner_fails() {
+    let (mut a, x) = replica(EngineConfig::default(), 8);
+    let (mut b, y) = replica(EngineConfig::default(), 8);
+    let router = Router::group(vec![x, y], Routing::RoundRobin).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (close, done) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(crate::server::serve(
+        listener,
+        router.clone(),
+        "demo".into(),
+        None,
+        async move {
+            let _ = done.await;
+        },
+    ));
+    let send = || {
+        tokio::spawn(request(
+            addr,
+            "/v1/completions",
+            "",
+            r#"{"model":"demo","prompt":"a","max_tokens":1}"#,
+        ))
+    };
+    let wait = |i: usize| {
+        let client = router.clone();
+        async move {
+            timeout(Duration::from_secs(5), async {
+                while client.replica_metrics()[i].waiting == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let failed = send();
+    wait(0).await;
+    let live = send();
+    wait(1).await;
+    assert!(a.step(|_, _| Err(GenerationError::Unhealthy)).is_err());
+    assert_eq!(failed.await.unwrap().0, 503);
+    assert_eq!(request(addr, "/ready", "", "").await.0, 200);
+    let next = send();
+    timeout(Duration::from_secs(5), async {
+        while router.replica_metrics()[1].waiting < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        b.step(|_, out| {
+            out.fill(1);
+            Ok(())
+        })
+        .unwrap()
+    );
+    let mut ids = std::collections::HashSet::new();
+    for reply in [live, next] {
+        let (status, body) = reply.await.unwrap();
+        assert_eq!(status, 200);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["choices"][0]["text"], "b");
+        assert!(ids.insert(body["id"].as_str().unwrap().to_owned()));
+    }
+    let metrics = request(addr, "/metrics", "", "").await.1;
+    for expected in [
+        "vulk_replicas_ready 1",
+        r#"vulk_replica_assigned_total{replica="0"} 1"#,
+        r#"vulk_replica_assigned_total{replica="1"} 2"#,
+        "vulk_completed_total 2",
+        "vulk_failed_total 1",
+    ] {
+        assert!(
+            metrics.contains(expected),
+            "missing {expected} in {metrics}"
+        )
+    }
+    drop(b);
+    assert_eq!(request(addr, "/ready", "", "").await.0, 503);
+    close.send(()).unwrap();
+    server.await.unwrap().unwrap();
 }

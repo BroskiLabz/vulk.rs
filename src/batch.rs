@@ -18,6 +18,51 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
+    // A decode-only split reads both stages' weights twice per token step.
+    // Overlap independent sequences when there is prefill work to amortize it.
+    pub fn can_pipeline(&self) -> bool {
+        self.sequences > 1 && self.ids.len() > self.scores.len()
+    }
+
+    // Keep every sequence (including its speculative verification chain)
+    // intact. Sampler state and result offsets stay in the original batch.
+    pub fn split(&self, parts: &mut [Self; 2]) -> Result<(), CudaError> {
+        let rows = self.rows.as_chunks::<2>().0;
+        let cut = (1..rows.len())
+            .filter(|&i| rows[i - 1][0] != rows[i][0])
+            .min_by_key(|&i| i.abs_diff(rows.len() - i))
+            .ok_or(CudaError::Layout)?;
+        let page = rows[cut][0] as usize;
+        let score = self.scores.partition_point(|&x| x < cut as u32);
+        let [a, b] = parts;
+        for (part, positions, pages, scores) in [
+            (a, 0..cut, 0..page, 0..score),
+            (
+                b,
+                cut..rows.len(),
+                page..self.pages.len(),
+                score..self.scores.len(),
+            ),
+        ] {
+            part.clear();
+            part.ids.extend_from_slice(&self.ids[positions.clone()]);
+            part.slots.extend_from_slice(&self.slots[positions.clone()]);
+            part.scores.extend(
+                self.scores[scores]
+                    .iter()
+                    .map(|i| i - positions.start as u32),
+            );
+            part.pages.extend_from_slice(&self.pages[pages.clone()]);
+            let mut last = None;
+            for &[base, pos] in &rows[positions] {
+                part.sequences += usize::from(last != Some(base));
+                last = Some(base);
+                part.rows.extend([base - pages.start as u32, pos]);
+            }
+        }
+        Ok(())
+    }
+
     pub fn split_attention(&self) -> bool {
         self.ids.len() <= 32 && self.rows.as_chunks::<2>().0.iter().all(|row| row[1] >= 128)
     }
@@ -94,6 +139,33 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn microbatches_rebase_only_local_offsets() {
+        let mut batch = Batch::default();
+        let mut parts = Default::default();
+        batch.push(&[1, 2, 3], 16, [2, 4], false).unwrap();
+        assert!(batch.split(&mut parts).is_err());
+        batch.verify(&[4, 5, 6], 31, [2, 5, 6]).unwrap();
+        batch.push(&[7], 0, [7], true).unwrap();
+        assert!(batch.can_pipeline());
+        batch.split(&mut parts).unwrap();
+        let [a, b] = &parts;
+        assert_eq!(a.ids, [1, 2, 3]);
+        assert!(a.scores.is_empty());
+        assert_eq!(b.scores, [0, 1, 2, 3]);
+        assert_eq!(b.pages, [2, 5, 6, 7]);
+        assert_eq!(b.rows, [0, 31, 0, 32, 0, 33, 3, 0]);
+        assert_eq!(b.slots, batch.slots[3..]);
+        assert_eq!((a.sequences, b.sequences), (1, 2));
+        assert!(!a.can_pipeline());
+        assert!(!b.can_pipeline());
+        batch.clear();
+        for i in 0..8 {
+            batch.push(&[1], 5, [i], true).unwrap();
+        }
+        assert!(!batch.can_pipeline());
+    }
+
     #[test]
     fn packed_offsets_are_independent_of_absolute_positions() {
         let mut b = Batch::default();

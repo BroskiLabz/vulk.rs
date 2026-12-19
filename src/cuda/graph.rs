@@ -33,11 +33,27 @@ impl Shape {
 }
 
 #[derive(Default)]
-pub(crate) struct Graphs(Vec<(Shape, CudaGraph)>);
+pub(crate) struct Graphs {
+    captured: Vec<(Shape, CudaGraph)>,
+    context: Option<Arc<CudaContext>>,
+}
+
+impl Drop for Graphs {
+    fn drop(&mut self) {
+        // A worker may have just run another GPU. cudarc binds on launch,
+        // but CudaGraph::drop destroys the handles in the current context.
+        if let Some(ctx) = &self.context {
+            ctx.record_err(ctx.bind_to_thread());
+        }
+    }
+}
 impl Graphs {
     pub fn find(&self, b: &Batch) -> Option<&CudaGraph> {
         let shape = Shape::decode(b)?;
-        self.0.iter().find(|(key, _)| *key == shape).map(|(_, g)| g)
+        self.captured
+            .iter()
+            .find(|(key, _)| *key == shape)
+            .map(|(_, g)| g)
     }
 
     /// Use the final physical storage only during startup, before any pages
@@ -53,6 +69,10 @@ impl Graphs {
     ) -> Result<(), ForwardError> {
         let start = Instant::now();
         let s = gpu.stream();
+        if self.context.is_some() {
+            return Err(CudaError::Layout.into());
+        }
+        self.context = Some(s.context().clone());
         let free = || {
             s.context()
                 .mem_get_info()
@@ -84,7 +104,7 @@ impl Graphs {
                 let Some(shape) = Shape::decode(&b) else {
                     continue;
                 };
-                let warm = model.dispatch(&b, &off, None)?.ok_or(CudaError::Layout)?;
+                let warm = model.graph_probe(&b, None)?;
                 let expected = s.clone_dtoh(&warm).map_err(CudaError::from)?;
                 s.synchronize().map_err(CudaError::from)?;
                 if let Err(error) =
@@ -117,15 +137,13 @@ impl Graphs {
                         // No live requests exist. Confirm ordinary launches still
                         // work after an invalidated capture before accepting traffic.
                         stats.capture_failures += 1;
-                        model.dispatch(&b, &off, None)?;
+                        model.graph_probe(&b, None)?;
                         s.synchronize().map_err(CudaError::from)?;
                         continue;
                     }
                     Err(error) => return Err(CudaError::from(error).into()),
                 };
-                let replay = model
-                    .dispatch(&b, &off, Some(&graph))?
-                    .ok_or(CudaError::Layout)?;
+                let replay = model.graph_probe(&b, Some(&graph))?;
                 let actual = s.clone_dtoh(&replay).map_err(CudaError::from)?;
                 s.synchronize().map_err(CudaError::from)?;
                 if actual.len() != expected.len()
@@ -141,16 +159,16 @@ impl Graphs {
                     stats.capture_failures += 1;
                     continue;
                 }
-                self.0.push((shape, graph));
+                self.captured.push((shape, graph));
             }
         }
-        while !self.0.is_empty() && free()? < floor {
-            self.0.pop();
+        while !self.captured.is_empty() && free()? < floor {
+            self.captured.pop();
             stats.capture_failures += 1;
         }
-        stats.capture_time = start.elapsed();
-        stats.graph_bytes = available.saturating_sub(free()?);
-        stats.captures = self.0.len();
+        stats.capture_time += start.elapsed();
+        stats.graph_bytes += available.saturating_sub(free()?);
+        stats.captures += self.captured.len();
         Ok(())
     }
 }

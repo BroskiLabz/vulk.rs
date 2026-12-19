@@ -14,6 +14,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum GenerationError {
+    #[error("deployment: {0}")]
+    Deployment(String),
     #[error(transparent)]
     Sampling(#[from] crate::sampling::SamplingError),
     #[error("replica queue full")]

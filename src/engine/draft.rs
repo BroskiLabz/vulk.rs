@@ -58,7 +58,7 @@ impl<'gpu> Draft<'gpu> {
     pub(in crate::engine) fn load(
         gpu: &'gpu Cuda,
         dir: &Path,
-        target: &Config,
+        target: (&Config, u64),
         cfg: EngineConfig,
         options: ExecutionOptions,
         spec: &SpeculationConfig,
@@ -67,6 +67,7 @@ impl<'gpu> Draft<'gpu> {
         let Some(path) = spec.model() else {
             return Ok(None);
         };
+        let (target, target_bytes) = target;
         let config = Config::load(path)?;
         let vocab = config.vocab_size();
         let legal = Tokenizer::load(path, &config)?.legal_ids(vocab);
@@ -86,24 +87,10 @@ impl<'gpu> Draft<'gpu> {
         let per = cfg.context.div_ceil(BLOCK);
         let n = cfg.max_active.min(LANES);
         let pages = (n * per) as u32;
-        let required = Qwen2::required(
-            dir,
-            target,
-            cfg.context,
-            (cfg.max_active, spec.scores(cfg)),
-            cfg.pages.unwrap_or(per as u32),
-            options,
-        )?
-        .checked_add(Qwen2::required(
-            path,
-            &config,
-            cfg.context,
-            (n, n),
-            pages,
-            options,
-        )?)
-        .and_then(|b| b.checked_add((8 * vocab * n * width + 4096) as u64 + (640 << 20)))
-        .ok_or(CudaError::Layout)?;
+        let required = target_bytes
+            .checked_add(spec.draft_required(cfg, options, &config)?)
+            .and_then(|b| b.checked_add(512 << 20))
+            .ok_or(CudaError::Layout)?;
         let (free, _) = gpu
             .stream()
             .context()

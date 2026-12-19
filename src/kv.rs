@@ -1,7 +1,10 @@
 //! Replica-local page ownership. A table is moved, never cloned. Only the
 //! scheduler mutates tables, and only between synchronized model steps.
 use crate::model::cache::BLOCK;
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, RwLock},
+};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 struct Page {
@@ -12,6 +15,41 @@ struct Page {
 // One pool belongs to one loaded model/tokenizer revision. A parent handle
 // identifies the entire preceding path, including its allocation generation.
 type Key = (u64, Option<Page>, [u32; BLOCK]);
+
+type PrefixIndex = RwLock<HashMap<Key, Page>>;
+
+fn walk(index: &HashMap<Key, Page>, ids: &[u32], scope: u64, mut hit: impl FnMut(Page)) {
+    let mut parent = None;
+    // At least the final prompt token must be executed to obtain logits.
+    for &tokens in ids[..ids.len().saturating_sub(1)].as_chunks::<BLOCK>().0 {
+        let Some(&page) = index.get(&(scope, parent, tokens)) else {
+            break;
+        };
+        hit(page);
+        parent = Some(page);
+    }
+}
+
+/// Routers can only query a length. The handle retains neither tokens nor
+/// pins after the owner exits. Contention counts as an advisory cache miss.
+#[cfg(feature = "cuda")]
+pub(crate) struct PrefixHints(std::sync::Weak<PrefixIndex>);
+
+#[cfg(feature = "cuda")]
+impl PrefixHints {
+    pub(crate) fn estimate(&self, ids: &[u32], scope: Option<u64>) -> usize {
+        let Some(scope) = scope else { return 0 };
+        let Some(index) = self.0.upgrade() else {
+            return 0;
+        };
+        let Ok(index) = index.try_read() else {
+            return 0;
+        };
+        let mut tokens = 0;
+        walk(&index, ids, scope, |_| tokens += BLOCK);
+        tokens
+    }
+}
 
 #[derive(Default)]
 struct Meta {
@@ -51,7 +89,7 @@ pub struct PageStats {
 pub(crate) struct Pool {
     meta: Vec<Meta>,
     free: Vec<u32>,
-    index: HashMap<Key, Page>,
+    index: Arc<PrefixIndex>,
     leaves: BTreeSet<u32>,
     idle: usize,
     promised: usize,
@@ -63,12 +101,17 @@ impl Pool {
         Self {
             meta: (0..count).map(|_| Meta::default()).collect(),
             free: (0..count).rev().collect(),
-            index: HashMap::new(),
+            index: Arc::default(),
             leaves: BTreeSet::new(),
             idle: 0,
             promised: 0,
             evictions: 0,
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn hints(&self) -> PrefixHints {
+        PrefixHints(Arc::downgrade(&self.index))
     }
 
     pub fn stats(&self) -> PageStats {
@@ -92,13 +135,8 @@ impl Pool {
             ..Table::default()
         };
         if let Some(scope) = scope {
-            for &tokens in ids[..ids.len().saturating_sub(1)].as_chunks::<BLOCK>().0 {
-                let key = (scope, table.pages.last().copied(), tokens);
-                let Some(&p) = self.index.get(&key) else {
-                    break;
-                };
-                table.pages.push(p);
-            }
+            let index = self.index.read().unwrap_or_else(|e| e.into_inner());
+            walk(&index, ids, scope, |page| table.pages.push(page));
         }
         table.indexed = table.pages.len();
         let idle_hits = table
@@ -145,7 +183,10 @@ impl Pool {
     fn evict(&mut self) -> Option<u32> {
         let p = self.leaves.pop_first()?;
         let key = self.meta[p as usize].key.take()?;
-        self.index.remove(&key);
+        self.index
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
         if let Some(parent) = key.1 {
             let meta = &mut self.meta[parent.index as usize];
             meta.children -= 1;
@@ -199,20 +240,24 @@ impl Pool {
     pub fn publish(&mut self, t: &mut Table, ids: &[u32], valid: usize) {
         let Some(scope) = t.scope else { return };
         let blocks = ids[..valid.min(ids.len())].as_chunks::<BLOCK>().0;
+        if blocks.len() == t.indexed {
+            return;
+        }
+        let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
         for &block in &blocks[t.indexed..] {
             let parent = t.pages[..t.indexed].last().copied();
             let key = (scope, parent, block);
             let p = t.pages[t.indexed];
             // Two simultaneous misses may compute the same block. Keep the
             // first canonical path and the other request's private suffix.
-            if self.index.contains_key(&key) {
+            if index.contains_key(&key) {
                 break;
             }
             if let Some(parent) = parent {
                 self.meta[parent.index as usize].children += 1;
             }
             self.meta[p.index as usize].key = Some(key);
-            self.index.insert(key, p);
+            index.insert(key, p);
             t.indexed += 1;
         }
     }

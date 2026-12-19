@@ -26,10 +26,10 @@ Check feasible layouts against each device’s actual free memory after setup. A
 For the [36-layer example](03-gpu-execution.md), an illustrative split places layers 0–17 on GPU 0 and 18–35 on GPU 1. Balance measured stage time and peak memory. Equal layer counts are only a starting point. Each stage holds 288 KiB per 16-position KV block. A logical request position can map to different physical page IDs on the two cards.
 
 1. The scheduler reserves capacity on both stages before launch. GPU 0 processes the packed inputs and sends intermediate hidden states, called **activations**, to GPU 1.
-2. GPU 1 runs its layers and scores the required rows. It returns compact results and status to the owner. A later independent microbatch can use GPU 0 while GPU 1 finishes the first. A dependent token from R17 must wait.
+2. GPU 1 runs its layers and gathers the hidden rows that require scores. GPU 0 applies the final norm and projects those rows using its tied embedding. A later independent microbatch can use GPU 0 while GPU 1 finishes the first. A dependent token from R17 must wait.
 3. Commit the same valid length on both stages. If either fails, discard the provisional range on both, protect in-flight buffers and terminate the affected stream once. Never publish one stage’s success in isolation.
 
-With 2,048 FP16 hidden values, the boundary payload is **4 KiB per evaluated position**. R17’s four verification inputs send 16 KiB. Eight 256-position steps send 8 MiB in total. Count any duplicated output embeddings or additional return traffic separately.
+With 2,048 FP16 hidden values, the boundary payload is **4 KiB per evaluated position**. R17’s four verification inputs send 16 KiB. Eight 256-position steps send 8 MiB in total. Phase 7 also returns 4 KiB for each selected score row and keeps a single output embedding. Both stages use matching physical page numbers in their separate pools. See [multi-GPU serving](../README.md#phase-7-multi-gpu-serving) for the Rust and CLI interfaces.
 
 Probe and enable [peer access](https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__PEER.html) in each required direction. The [T4 interface](https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/tesla-product-literature/T4%20Product%20Brief.pdf#page=5) uses PCIe. Use NVLink where available. When direct access fails, stage through pinned host memory and fence both copies. A host buffer stays busy until the destination finishes reading it.
 

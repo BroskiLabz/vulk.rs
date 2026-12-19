@@ -7,7 +7,9 @@ use half::f16;
 use std::{ops::Range, path::Path};
 use thiserror::Error;
 
+mod stage;
 mod workspace;
+pub(crate) use stage::Stage;
 use workspace::{Layout, Workspace};
 type Buffer = CudaSlice<f16>;
 
@@ -90,13 +92,56 @@ impl Layer {
     }
 }
 
+/// The embedding is also the output matrix. A partition owns all of this or none.
+struct TiedHead {
+    embedding: Buffer,
+    norm: Buffer,
+    logits: Buffer,
+}
+
+impl TiedHead {
+    fn project(
+        &mut self,
+        gpu: &Cuda,
+        config: &Config,
+        selected: CudaView<'_, f16>,
+        scratch: &mut Buffer,
+        mut observe: impl FnMut(&str, CudaView<'_, f16>),
+    ) -> Result<(), ForwardError> {
+        let h = config.hidden_size();
+        let n = selected.len();
+        let scores = n / h;
+        if scores == 0
+            || !n.is_multiple_of(h)
+            || n > scratch.len()
+            || scores > self.logits.len() / config.vocab_size()
+        {
+            return Err(CudaError::Layout.into());
+        }
+        gpu.rms_norm(
+            selected,
+            &self.norm,
+            config.0.rms_norm_eps,
+            scratch.slice_mut(..n),
+        )?;
+        observe("final", scratch.slice(..n));
+        gpu.linear_into(
+            scratch.slice(..n),
+            &self.embedding,
+            h,
+            self.logits.slice_mut(..scores * config.vocab_size()),
+        )?;
+        Ok(())
+    }
+}
+
 /// A worker's immutable weights and reusable scratch on one CUDA stream.
 pub struct Qwen2<'gpu> {
     gpu: &'gpu Cuda,
     config: Config,
-    embedding: Buffer,
+    head: Option<TiedHead>,
+    first_layer: usize,
     layers: Vec<Layer>,
-    norm: Buffer,
     workspace: Workspace,
     pub(crate) workspace_bytes: u64,
 }
@@ -113,7 +158,8 @@ impl<'gpu> Qwen2<'gpu> {
         config: Config,
         context: Option<usize>,
     ) -> Result<Self, ForwardError> {
-        Self::load_inner(gpu, dir, config, context, None, ExecutionOptions::default())
+        let layout = Layout::new(&config, context)?;
+        Self::load_inner(gpu, dir, config, layout, None, None)
     }
     pub(crate) fn pooled(
         gpu: &'gpu Cuda,
@@ -124,14 +170,8 @@ impl<'gpu> Qwen2<'gpu> {
         pages: Option<u32>,
         options: ExecutionOptions,
     ) -> Result<(Self, u32), ForwardError> {
-        let model = Self::load_inner(
-            gpu,
-            dir,
-            config,
-            Some(context),
-            Some((capacities, pages)),
-            options,
-        )?;
+        let layout = Self::pooled_layout(&config, context, options)?;
+        let model = Self::load_inner(gpu, dir, config, layout, Some((capacities, pages)), None)?;
         let count = model.workspace.cache[0].k.len()
             / (crate::model::cache::BLOCK
                 * model.config.0.num_key_value_heads
@@ -139,16 +179,14 @@ impl<'gpu> Qwen2<'gpu> {
         Ok((model, count as u32))
     }
 
-    fn layout(
+    fn pooled_layout(
         config: &Config,
-        context: Option<usize>,
-        pooled: bool,
+        context: usize,
         options: ExecutionOptions,
     ) -> Result<Layout, ForwardError> {
-        let mut layout = Layout::new(config, context)?;
-        layout.tiled = options.attention && pooled && crate::model::cache::BLOCK == 16;
+        let mut layout = Layout::new(config, Some(context))?;
+        layout.tiled = options.attention && crate::model::cache::BLOCK == 16;
         layout.fused = options.fused
-            && pooled
             && config.0.intermediate_size
                 >= config.0.hidden_size + 2 * config.0.num_key_value_heads * config.head_dim()
             && config.0.intermediate_size <= u32::MAX as usize / (2 * workspace::STEP)
@@ -164,14 +202,12 @@ impl<'gpu> Qwen2<'gpu> {
         pages: u32,
         options: ExecutionOptions,
     ) -> Result<u64, ForwardError> {
-        let mut layout = Self::layout(config, Some(context), true, options)?;
+        let mut layout = Self::pooled_layout(config, context, options)?;
         layout.scores = capacities.1;
         layout.size_pool(config, u64::MAX, Some(pages), capacities.0)?;
         Checkpoint::open(dir, config)?
             .weight_bytes()
-            .checked_add(
-                layout.bytes() + crate::cuda::Sampler::bytes(config.vocab_size(), capacities.1),
-            )
+            .checked_add(layout.bytes() + layout.sampler_bytes())
             .ok_or(CudaError::Layout.into())
     }
 
@@ -179,11 +215,10 @@ impl<'gpu> Qwen2<'gpu> {
         gpu: &'gpu Cuda,
         dir: &Path,
         config: Config,
-        context: Option<usize>,
+        mut layout: Layout,
         pool: Option<((usize, usize), Option<u32>)>,
-        options: ExecutionOptions,
+        stage: Option<&Stage>,
     ) -> Result<Self, ForwardError> {
-        let mut layout = Self::layout(&config, context, pool.is_some(), options)?;
         let mut checkpoint = Checkpoint::open(dir, &config)?;
         let stream = gpu.stream();
         // Leave room for library workspaces, allocator rounding and lazy module loads.
@@ -192,8 +227,11 @@ impl<'gpu> Qwen2<'gpu> {
         } else {
             256u64 << 20
         };
-        let required = checkpoint
-            .weight_bytes()
+        let (indices, weights) = match stage {
+            Some(s) => (s.layers.clone(), s.weight_bytes(&config)?),
+            None => (0..config.layers(), checkpoint.weight_bytes()),
+        };
+        let required = weights
             .checked_add(layout.bytes() + headroom)
             .ok_or(CudaError::Layout)?;
         let (free, _) = stream.context().mem_get_info().map_err(CudaError::from)?;
@@ -220,15 +258,22 @@ impl<'gpu> Qwen2<'gpu> {
                 source: e.into(),
             })
         };
-        let embedding = upload("", &["model.embed_tokens.weight"])?;
-        let layers = (0..config.0.num_hidden_layers)
+        let tied = if layout.with_head {
+            Some((
+                upload("", &["model.embed_tokens.weight"])?,
+                upload("", &["model.norm.weight"])?,
+            ))
+        } else {
+            None
+        };
+        let first_layer = indices.start;
+        let layers = indices
             .map(|i| {
                 Layer::load(layout.fused, |keys| {
                     upload(&format!("model.layers.{i}."), keys)
                 })
             })
             .collect::<Result<_, _>>()?;
-        let norm = upload("", &["model.norm.weight"])?;
         if let Some(((sequences, scores), pages)) = pool {
             layout.scores = scores;
             stream.synchronize().map_err(CudaError::from)?;
@@ -240,15 +285,25 @@ impl<'gpu> Qwen2<'gpu> {
                 sequences,
             )?;
         }
+        let head = match tied {
+            Some((embedding, norm)) => Some(TiedHead {
+                embedding,
+                norm,
+                logits: stream
+                    .alloc_zeros(layout.logits())
+                    .map_err(CudaError::from)?,
+            }),
+            None => None,
+        };
         let workspace_bytes = layout.bytes();
         let workspace = Workspace::new(gpu, &config, layout)?;
         stream.synchronize().map_err(CudaError::from)?;
         Ok(Self {
             gpu,
             config,
-            embedding,
+            head,
+            first_layer,
             layers,
-            norm,
             workspace,
             workspace_bytes,
         })
@@ -272,7 +327,7 @@ impl<'gpu> Qwen2<'gpu> {
     /// or synchronize before reading elsewhere. Execution errors can surface at sync.
     pub fn forward(&mut self, ids: &[u32]) -> Result<&CudaSlice<f16>, ForwardError> {
         self.execute(ids, 0, true, |_, _| {})?;
-        Ok(&self.workspace.logits)
+        Ok(&self.head.as_ref().ok_or(CudaError::Layout)?.logits)
     }
 
     /// Only the request owner may supply a committed prefix. An unfinished chunk has no scores.
@@ -283,7 +338,7 @@ impl<'gpu> Qwen2<'gpu> {
         score: bool,
     ) -> Result<Option<&Buffer>, ForwardError> {
         self.execute(ids, start, score, |_, _| {})?;
-        Ok(score.then_some(&self.workspace.logits))
+        Ok(score.then_some(&self.head.as_ref().ok_or(CudaError::Layout)?.logits))
     }
 
     #[cfg(test)]
@@ -304,12 +359,14 @@ impl<'gpu> Qwen2<'gpu> {
             return Err(CudaError::Layout.into());
         }
         let rows = b.scores.len();
-        self.gpu.check_ids(
-            &b.ids,
-            &w.ids,
-            &self.embedding,
-            b.ids.len() * self.config.0.hidden_size,
-        )?;
+        if let Some(head) = &self.head {
+            self.gpu.check_ids(
+                &b.ids,
+                &w.ids,
+                &head.embedding,
+                b.ids.len() * self.config.hidden_size(),
+            )?;
+        }
         w.packed
             .as_mut()
             .ok_or(CudaError::Layout)?
@@ -321,10 +378,14 @@ impl<'gpu> Qwen2<'gpu> {
         } else {
             self.record_forward(b, timeline)?;
         }
-        Ok((rows > 0).then(|| {
-            self.workspace
-                .logits
-                .slice(..rows * self.config.vocab_size())
+        // Graph probes compare exactly what leaves each stage. The prefix
+        // always sends all rows, even on chunks without a score.
+        if self.is_prefix() {
+            return Ok(Some(self.stage_output(b.ids.len())?));
+        }
+        Ok((rows > 0).then(|| match &self.head {
+            Some(head) => head.logits.slice(..rows * self.config.vocab_size()),
+            None => self.workspace.q.slice(..rows * self.config.hidden_size()),
         }))
     }
 
@@ -363,6 +424,7 @@ impl<'gpu> Qwen2<'gpu> {
         timeline: &Timeline,
         mut observe: impl FnMut(&str, CudaView<'_, f16>),
     ) -> Result<(), ForwardError> {
+        let prefix = self.is_prefix();
         let gpu = self.gpu;
         let w = &mut self.workspace;
         let t = ids.len();
@@ -377,6 +439,7 @@ impl<'gpu> Qwen2<'gpu> {
         }
         let span = Step {
             timeline,
+            first_layer: self.first_layer,
             start,
             tokens: t,
             kv: if w.packed.is_some() {
@@ -388,21 +451,23 @@ impl<'gpu> Qwen2<'gpu> {
         let p = &self.config.0;
         let h = p.hidden_size;
         let n = t * h;
-        if w.packed.is_some() {
-            gpu.embed_uploaded(t, &w.ids, &self.embedding, w.hidden.slice_mut(..n))?;
-        } else {
-            gpu.embedding(ids, &mut w.ids, &self.embedding, w.hidden.slice_mut(..n))?;
+        if let Some(head) = &self.head {
+            if w.packed.is_some() {
+                gpu.embed_uploaded(t, &w.ids, &head.embedding, w.hidden.slice_mut(..n))?;
+            } else {
+                gpu.embedding(ids, &mut w.ids, &head.embedding, w.hidden.slice_mut(..n))?;
+            }
+            timeline.mark(gpu, "embedding")?;
+            observe("embedding", w.hidden.slice(..n));
         }
-        timeline.mark(gpu, "embedding")?;
-        observe("embedding", w.hidden.slice(..n));
         for (i, layer) in self.layers.iter().enumerate() {
             layer.run(gpu, &self.config, w, &span, i, &mut observe)?;
-            if i + 1 == self.layers.len() / 2 {
+            if self.first_layer + i + 1 == self.config.layers() / 2 {
                 observe("middle", w.hidden.slice(..n));
             }
         }
         timeline.mark(gpu, "transformer")?;
-        if scores == 0 {
+        if scores == 0 || prefix {
             return Ok(());
         }
         let selected = if let Some(batch) = &w.packed {
@@ -411,25 +476,16 @@ impl<'gpu> Qwen2<'gpu> {
         } else {
             w.hidden.slice(n - h..n)
         };
-        gpu.rms_norm(
-            selected,
-            &self.norm,
-            p.rms_norm_eps,
-            w.norm.slice_mut(..scores * h),
-        )?;
-        observe("final", w.norm.slice(..scores * h));
-        gpu.linear_into(
-            w.norm.slice(..scores * h),
-            &self.embedding,
-            h,
-            w.logits.slice_mut(..scores * p.vocab_size),
-        )?;
+        if let Some(head) = &mut self.head {
+            head.project(gpu, &self.config, selected, &mut w.norm, observe)?;
+        }
         Ok(())
     }
 }
 
 struct Step<'a> {
     timeline: &'a Timeline,
+    first_layer: usize,
     start: usize,
     tokens: usize,
     kv: Range<usize>,
@@ -450,6 +506,8 @@ impl Layer {
         // A cold pass shares one scratch pair. Cached execution keeps one pair per layer.
         let slot = if w.cache.len() == 1 { 0 } else { layer };
         let cache = &mut w.cache[slot];
+        // KV pages are local while errors and observations use checkpoint indices.
+        let layer = step.first_layer + layer;
         let h = p.hidden_size;
         let n = t * h;
 

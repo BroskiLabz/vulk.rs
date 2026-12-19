@@ -95,7 +95,7 @@ fn cached_replay() -> Result<(), Box<dyn Error>> {
                 }
             })?;
             let w = &model.workspace;
-            let logits = stream.clone_dtoh(&w.logits)?;
+            let logits = stream.clone_dtoh(&model.head.as_ref().unwrap().logits)?;
             stream.synchronize()?;
             for mode in ["cached", "cold"] {
                 common::compare_logits(
@@ -324,6 +324,160 @@ fn packed_isolation() -> Result<(), Box<dyn Error>> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn stage_fixture(layers: Range<usize>) -> Stage {
+    Stage {
+        layers,
+        context: 256,
+        capacities: (4, 8),
+        pages: 16,
+        options: ExecutionOptions::optimized(),
+    }
+}
+
+#[test]
+fn stage_ownership_rejects_gaps_and_invalid_capacities() {
+    let c = Config::parse(include_bytes!("../../../tests/fixtures/3B.json")).unwrap();
+    for range in [0..0, 36..36, 0..36, 1..35, 2..37, 0..37] {
+        assert!(Qwen2::stage_required(&c, &stage_fixture(range)).is_err());
+    }
+    let mut s = stage_fixture(0..1);
+    s.pages = 0;
+    assert!(Qwen2::stage_required(&c, &s).is_err());
+    s.pages = 1;
+    s.capacities = (4, 257);
+    assert!(Qwen2::stage_required(&c, &s).is_err());
+}
+
+#[test]
+fn stage_budget_counts_tied_head_once_and_only_local_kv() {
+    let c = Config::parse(include_bytes!("../../../tests/fixtures/3B.json")).unwrap();
+    for split in [1, 17, 35] {
+        let mut first = stage_fixture(0..split);
+        let mut last = stage_fixture(split..c.layers());
+        assert_eq!(
+            first.weight_bytes(&c).unwrap() + last.weight_bytes(&c).unwrap(),
+            6_171_877_376
+        );
+        for s in [&mut first, &mut last] {
+            let base = Qwen2::stage_required(&c, s).unwrap();
+            s.pages += 1;
+            let delta = Qwen2::stage_required(&c, s).unwrap() - base;
+            assert_eq!(delta, (s.layers.len() * 4 * 256 * 16) as u64);
+        }
+        // Extra score rows add one gather index on each GPU. Only the
+        // embedding owner allocates logit and sampler rows.
+        let a = Qwen2::stage_required(&c, &first).unwrap();
+        let b = Qwen2::stage_required(&c, &last).unwrap();
+        first.capacities.1 += 1;
+        last.capacities.1 += 1;
+        assert_eq!(Qwen2::stage_required(&c, &last).unwrap() - b, 4);
+        let sampler = |n| crate::cuda::Sampler::bytes(c.vocab_size(), n);
+        assert_eq!(
+            Qwen2::stage_required(&c, &first).unwrap() - a,
+            4 + 2 * c.vocab_size() as u64 + sampler(9) - sampler(8)
+        );
+    }
+}
+
+/// Isolate partition math from the inter-device transport. Both partitions
+/// use the same stream so every FP16 result should be bit-identical.
+#[test]
+#[ignore = "requires T4 and the 0.5B Qwen checkpoint"]
+fn stage_forward_parity() -> Result<(), Box<dyn Error>> {
+    use crate::{batch::Batch, cuda::Graphs, engine::ExecutionMetrics};
+
+    let owner = Cuda::new(0)?;
+    let dir = PathBuf::from(std::env::var("VULK_MODELS")?).join("0.5B");
+    let c = Config::load(&dir)?;
+    let mut prefill = Batch::default();
+    prefill.push(&[7; 16], 0, [3], false)?;
+    prefill.push(&[5, 4], 0, [1], false)?;
+    let mut decode = Batch::default();
+    decode.push(&[20], 16, [3, 2], true)?;
+    decode.push(&[21], 2, [1], true)?;
+    let mut verify = Batch::default();
+    verify.verify(&[16, 17, 18], 3, [1])?;
+    verify.push(&[9, 3], 17, [3, 2], true)?;
+    for options in [ExecutionOptions::default(), ExecutionOptions::optimized()] {
+        let (gpu, lease) = owner.acquire(options.graphs)?;
+        let s = gpu.stream();
+        let spec = |layers| Stage {
+            options,
+            ..stage_fixture(layers)
+        };
+        let a = spec(0..1);
+        let b = spec(1..c.layers());
+        assert_eq!(
+            Checkpoint::open(&dir, &c)?.weight_bytes(),
+            a.weight_bytes(&c)? + b.weight_bytes(&c)?
+        );
+        let (mut full, _) = Qwen2::pooled(
+            gpu,
+            &dir,
+            c.clone(),
+            a.context,
+            a.capacities,
+            Some(a.pages),
+            options,
+        )?;
+        let mut first = Qwen2::stage(gpu, &dir, c.clone(), &a)?;
+        let mut last = Qwen2::stage(gpu, &dir, c.clone(), &b)?;
+        assert!(last.head.is_none());
+        assert_eq!(first.workspace.cache.len(), 1);
+        assert_eq!(last.workspace.cache.len(), c.layers() - 1);
+        assert!(first.stage_input(1).is_err());
+        assert!(last.stage_output(1).is_err());
+        assert!(last.stage_input(257).is_err());
+        assert!(first.return_rows(a.capacities.1 + 1).is_err());
+        assert!(first.project(0).is_err());
+        let mut ag = Graphs::default();
+        let mut bg = Graphs::default();
+        if lease.is_some() {
+            for (model, graphs) in [(&mut first, &mut ag), (&mut last, &mut bg)] {
+                graphs.capture(
+                    gpu,
+                    model,
+                    2,
+                    a.context,
+                    a.pages,
+                    &mut ExecutionMetrics::default(),
+                )?;
+            }
+        }
+
+        let timeline = Timeline::default();
+        for batch in [&prefill, &decode, &verify] {
+            let rows = batch.ids.len();
+            let expected = full.packed(batch)?;
+            let activations = first.forward_stage(batch, &timeline, ag.find(batch))?;
+            let outgoing = s.clone_dtoh(&activations)?;
+            s.memcpy_dtod(&activations, &mut last.stage_input(rows)?)?;
+            let selected = last.finish_stage(batch, &timeline, bg.find(batch))?;
+            assert_eq!(selected.is_none(), expected.is_none());
+            if let (Some(selected), Some(expected)) = (selected, expected) {
+                let scores = batch.scores.len();
+                assert_eq!(selected.len(), scores * c.hidden_size());
+                s.memcpy_dtod(&selected, &mut first.return_rows(scores)?)?;
+                let output = s.clone_dtoh(&first.project(scores)?)?;
+                let reference = s.clone_dtoh(&expected)?;
+                let saved = s.clone_dtoh(&first.stage_output(rows)?)?;
+                s.synchronize()?;
+                assert!(output.iter().all(|x| x.is_finite()));
+                assert_eq!(output.len(), reference.len());
+                assert!(
+                    output
+                        .iter()
+                        .zip(reference)
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
+                );
+                assert_eq!(outgoing, saved, "projection changed outgoing activations");
+            }
+        }
+        s.synchronize()?;
     }
     Ok(())
 }

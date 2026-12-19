@@ -291,7 +291,9 @@ impl Scheduler {
         pages: u32,
     ) -> Self {
         let capacity = config.context.min(pages as usize * BLOCK);
+        let pool = Pool::new(pages);
         let shared = Arc::new(Shared {
+            hints: pool.hints(),
             queue: Mutex::default(),
             snapshot: Mutex::default(),
             ready: Condvar::new(),
@@ -300,9 +302,10 @@ impl Scheduler {
             config,
             capacity,
         });
+        shared.lock().load.pages = pool.stats();
         Self {
             shared,
-            pool: Pool::new(pages),
+            pool,
             active: Vec::with_capacity(config.max_active),
             paused: VecDeque::new(),
             eos,
@@ -409,6 +412,26 @@ impl Scheduler {
         }
     }
 
+    fn publish_load(&self, q: &mut Queue) {
+        let load = &mut q.load;
+        load.pages = self.pool.stats();
+        load.active = self.active.len();
+        load.paused = self.paused.len();
+        load.oldest = self
+            .active
+            .iter()
+            .chain(&self.paused)
+            .map(|j| j.sub.arrival)
+            .min();
+        load.context = self.active.iter().map(|j| j.sub.request.valid_kv()).sum();
+        load.remaining = self
+            .active
+            .iter()
+            .map(|j| j.target() - j.sub.request.valid_kv())
+            .chain(self.paused.iter().map(Job::target))
+            .sum();
+    }
+
     fn admit(&mut self) -> Result<(), GenerationError> {
         if self.draining && !self.active.is_empty() {
             return Ok(());
@@ -465,6 +488,8 @@ impl Scheduler {
                 last_token: None,
             });
         }
+        // Transfer waiting charges to active work before releasing the queue.
+        self.publish_load(&mut q);
         Ok(())
     }
 
@@ -928,9 +953,18 @@ impl Scheduler {
         if !self.healthy {
             return Err(GenerationError::Unhealthy);
         }
+        let start = Instant::now();
         let result = self.advance(draft, execute);
-        self.snapshot();
-        if result.is_err() {
+        if let Ok(busy) = result {
+            let elapsed = start.elapsed();
+            let mut q = self.shared.lock();
+            self.publish_load(&mut q);
+            if busy {
+                q.load.observe(elapsed);
+            }
+            drop(q);
+            self.snapshot();
+        } else {
             self.stop();
         }
         result
@@ -960,6 +994,9 @@ impl Scheduler {
     }
 
     fn stop(&mut self) {
+        if !self.healthy {
+            return;
+        }
         self.healthy = false;
         let mut q = self.shared.lock();
         q.closed = true;
@@ -971,6 +1008,9 @@ impl Scheduler {
             job.sub
                 .finish(Err(GenerationError::Unhealthy), &mut self.stats);
         }
+        self.publish_load(&mut q);
+        drop(q);
+        self.snapshot();
         // A failed synchronization leaves ownership uncertain. Quarantine
         // the entire replica, including its pool, until the owner drops it.
     }

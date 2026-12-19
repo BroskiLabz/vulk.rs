@@ -31,7 +31,7 @@ impl SpeculationConfig {
             }
         }
     }
-    pub(super) fn model(&self) -> Option<&Path> {
+    pub(crate) fn model(&self) -> Option<&Path> {
         match self {
             Self::Model { model, .. }
             | Self::Auto {
@@ -46,7 +46,25 @@ impl SpeculationConfig {
         }
         Ok(())
     }
-    pub(super) fn scores(&self, cfg: EngineConfig) -> usize {
+    pub(crate) fn draft_required(
+        &self,
+        cfg: EngineConfig,
+        options: ExecutionOptions,
+        config: &Config,
+    ) -> Result<u64, GenerationError> {
+        let path = self.model().ok_or(CudaError::Layout)?;
+        let n = cfg.max_active.min(LANES);
+        let pages = (n * cfg.context.div_ceil(BLOCK)) as u32;
+        // Distributions, readback and the draft's extra allocator margin.
+        Ok(
+            Qwen2::required(path, config, cfg.context, (n, n), pages, options)?
+                .checked_add(
+                    (8 * config.vocab_size() * n * self.width() + 4096) as u64 + (128 << 20),
+                )
+                .ok_or(CudaError::Layout)?,
+        )
+    }
+    pub(crate) fn scores(&self, cfg: EngineConfig) -> usize {
         // Bound ranking scratch independently of the physical page budget.
         (cfg.max_active + (cfg.max_active * self.width()).min(64)).min(cfg.max_positions)
     }

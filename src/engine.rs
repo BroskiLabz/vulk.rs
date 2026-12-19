@@ -26,10 +26,13 @@ use std::{
 };
 use tokio::sync::mpsc as channel;
 mod execution;
+mod pipeline;
 pub use execution::{ExecutionMetrics, ExecutionOptions, Profiling};
 mod speculation;
 pub use speculation::{SpeculationConfig, SpeculationMetrics};
+mod router;
 mod scheduler;
+pub use router::{Deployment, Router, Routing, RoutingMetrics};
 use scheduler::Scheduler;
 #[cfg(all(test, feature = "server"))]
 mod http_tests;
@@ -66,7 +69,7 @@ impl Default for EngineConfig {
     }
 }
 impl EngineConfig {
-    fn check(self) -> Result<(), GenerationError> {
+    pub(crate) fn check(self) -> Result<(), GenerationError> {
         if !(2..=KvLayout::MAX_CONTEXT).contains(&self.context)
             || !(1..=256).contains(&self.max_positions)
             || !(1..=self.max_positions).contains(&self.max_active)
@@ -183,6 +186,8 @@ impl Text {
 /// and the separate terminal channel always has room for one outcome.
 pub struct Response {
     pub id: u64,
+    /// Zero-based replica ordinal. This owner never changes after enqueue.
+    pub replica: usize,
     pub text: Text,
     pub result: Receiver<Result<Generation, GenerationError>>,
     cancel: Arc<AtomicBool>,
@@ -214,7 +219,8 @@ struct Submission {
 struct Queue {
     waiting: VecDeque<Submission>,
     tokens: usize,
-    next_id: u64,
+    load: router::Load,
+    assigned: u64,
     closed: bool,
     rejected: u64,
     abort: bool,
@@ -223,6 +229,7 @@ struct Queue {
 
 struct Shared {
     queue: Mutex<Queue>,
+    hints: crate::kv::PrefixHints,
     snapshot: Mutex<Metrics>,
     ready: Condvar,
     tokenizer: Tokenizer,
@@ -238,8 +245,12 @@ impl Shared {
 }
 
 #[derive(Clone)]
-pub struct Client(Arc<Shared>);
+pub struct Client(Arc<Shared>, Option<Arc<router::Routes>>);
 impl Client {
+    fn single(shared: Arc<Shared>) -> Self {
+        Self(shared, None)
+    }
+
     pub fn submit(&self, messages: &[Message], limit: usize) -> Result<Response, GenerationError> {
         self.submit_with(
             messages,
@@ -318,27 +329,16 @@ impl Client {
         config.validate(&self.0.legal)?;
         let draws = Draws::new(&config)?;
         let cfg = self.0.config;
-        let mut queue = self.0.lock();
-        if queue.closed {
-            return Err(GenerationError::Closed);
-        }
-        if queue.waiting.len() >= cfg.max_waiting
-            || ids.len() > cfg.max_waiting_tokens - queue.tokens
-        {
-            queue.rejected += 1;
-            return Err(GenerationError::Overloaded);
-        }
-        let id = queue
-            .next_id
-            .checked_add(1)
-            .ok_or(RequestError::InvalidStep)?;
+        // Client clones and replicas share one non-wrapping process ID space.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| RequestError::InvalidStep)?;
         let request = Request::new(id, ids, 0)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let (text, parts) = channel::channel(cfg.output_capacity.min(limit));
         let (result, done) = mpsc::sync_channel(1);
-        queue.next_id = id;
-        queue.tokens += request.prompt().len();
-        queue.waiting.push_back(Submission {
+        let submission = Submission {
             request,
             config,
             draws,
@@ -348,42 +348,52 @@ impl Client {
             cancel: cancel.clone(),
             text,
             result,
-        });
-        self.0.ready.notify_one();
+        };
+        let replica = if let Some(routes) = &self.1 {
+            routes.dispatch(submission)?
+        } else {
+            let mut q = self.0.lock();
+            if q.closed {
+                return Err(GenerationError::Closed);
+            }
+            if !q.fits(&self.0, &submission) {
+                q.rejected += 1;
+                return Err(GenerationError::Overloaded);
+            }
+            q.push(&self.0, submission);
+            0
+        };
         Ok(Response {
             id,
+            replica,
             text: Text(Mutex::new(parts)),
             result: done,
             cancel,
         })
     }
 
-    /// Read the latest owner snapshot without accessing CUDA.
-    pub fn metrics(&self) -> Metrics {
-        self.0
-            .snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
     pub fn is_closed(&self) -> bool {
-        self.0.lock().closed
+        self.owners().iter().all(|s| s.lock().closed)
     }
     /// Cancel all outstanding work at the next safe step boundary.
     pub fn abort(&self) {
-        let mut queue = self.0.lock();
-        queue.closed = true;
-        queue.abort = true;
-        self.0.ready.notify_all();
+        self.close(true);
     }
     #[cfg(feature = "server")]
     pub(crate) fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
         self.0.tokenizer.token_bytes(id)
     }
-    /// Stop admission and wake the owner. Already accepted work drains normally.
+    /// Stop admission and wake each owner. Already accepted work drains normally.
     pub fn shutdown(&self) {
-        self.0.lock().closed = true;
-        self.0.ready.notify_all();
+        self.close(false);
+    }
+    fn close(&self, abort: bool) {
+        for owner in self.owners() {
+            let mut q = owner.lock();
+            q.closed = true;
+            q.abort |= abort;
+            owner.ready.notify_all();
+        }
     }
 }
 
@@ -392,6 +402,7 @@ pub struct Engine<'gpu> {
     graphs: crate::cuda::Graphs,
     draft: Option<scheduler::Draft<'gpu>>,
     model: Qwen2<'gpu>,
+    pipeline: Option<pipeline::Pipeline<'gpu>>,
     picker: Sampler,
     readback: crate::cuda::Readback,
     timeline: crate::cuda::Timeline,
@@ -419,6 +430,17 @@ impl<'gpu> Engine<'gpu> {
         options: ExecutionOptions,
         spec: SpeculationConfig,
     ) -> Result<Self, GenerationError> {
+        Self::load_inner(gpu, dir, cfg, options, spec, None)
+    }
+
+    pub(crate) fn load_inner(
+        gpu: &'gpu Cuda,
+        dir: &Path,
+        cfg: EngineConfig,
+        options: ExecutionOptions,
+        spec: SpeculationConfig,
+        split: Option<(&'gpu Cuda, crate::distributed::Partition)>,
+    ) -> Result<Self, GenerationError> {
         cfg.check()?;
         spec.check()?;
         let scores = spec.scores(cfg);
@@ -430,16 +452,47 @@ impl<'gpu> Engine<'gpu> {
         let settings = fs::read(dir.join("generation_config.json")).map_err(ModelError::Io)?;
         let legal = tokenizer.legal_ids(vocab);
         let eos = generation::stop_ids(&settings, primary, &legal)?;
-        let draft = scheduler::Draft::load(gpu, dir, &config, cfg, options, &spec, &eos)?;
-        let (mut model, pages) = Qwen2::pooled(
-            gpu,
-            dir,
-            config,
-            cfg.context,
-            (cfg.max_active, scores),
-            cfg.pages,
-            options,
-        )?;
+        let draft = if spec.model().is_some() {
+            let bytes = match &split {
+                Some((_, p)) => Qwen2::stage_required(&config, &p.stages[0])?,
+                None => Qwen2::required(
+                    dir,
+                    &config,
+                    cfg.context,
+                    (cfg.max_active, scores),
+                    cfg.pages.unwrap_or(cfg.context.div_ceil(BLOCK) as u32),
+                    options,
+                )?,
+            };
+            scheduler::Draft::load(gpu, dir, (&config, bytes), cfg, options, &spec, &eos)?
+        } else {
+            None
+        };
+        let mut execution = ExecutionMetrics::default();
+        let (mut model, pages, pipeline) = if let Some((second, partition)) = split {
+            let pages = partition.stages[0].pages;
+            let (model, pipeline) = pipeline::Pipeline::load(
+                gpu,
+                second,
+                dir,
+                config,
+                partition,
+                cfg.max_positions,
+                &mut execution,
+            )?;
+            (model, pages, Some(pipeline))
+        } else {
+            let (model, pages) = Qwen2::pooled(
+                gpu,
+                dir,
+                config,
+                cfg.context,
+                (cfg.max_active, scores),
+                cfg.pages,
+                options,
+            )?;
+            (model, pages, None)
+        };
         let mut picker = Sampler::new(gpu, &legal, scores)?;
         picker.compact(options.compact_sampling);
         let timeline = crate::cuda::Timeline::new(gpu, options.profile, model.layers())?;
@@ -448,9 +501,10 @@ impl<'gpu> Engine<'gpu> {
         let mut scheduler = Scheduler::new(cfg, tokenizer, legal, eos, pages);
         scheduler.stats.speculation.draft_disabled = spec.model().is_some() && draft.is_none();
         scheduler.configure(spec);
-        scheduler.stats.execution.workspace_bytes =
+        scheduler.stats.execution = execution;
+        scheduler.stats.execution.workspace_bytes +=
             model.workspace_bytes + Sampler::bytes(vocab, scores);
-        scheduler.stats.execution.pinned_bytes =
+        scheduler.stats.execution.pinned_bytes +=
             words * 4 + model.pinned_bytes() + picker.pinned_bytes();
         if let Some(d) = &draft {
             d.account(&mut scheduler.stats, vocab);
@@ -470,6 +524,7 @@ impl<'gpu> Engine<'gpu> {
             gpu,
             model,
             picker,
+            pipeline,
             graphs,
             draft,
             scheduler,
@@ -481,7 +536,7 @@ impl<'gpu> Engine<'gpu> {
     }
 
     pub fn client(&self) -> Client {
-        Client(self.scheduler.shared.clone())
+        Client::single(self.scheduler.shared.clone())
     }
     pub fn submit_ids(&self, ids: Vec<u32>, limit: usize) -> Result<Response, GenerationError> {
         self.client().submit_ids(ids, limit)
@@ -513,14 +568,29 @@ impl<'gpu> Engine<'gpu> {
 
     /// Execute at most one packed step. False means the replica is idle.
     pub fn step(&mut self) -> Result<bool, GenerationError> {
-        self.scheduler
+        let result = self
+            .scheduler
             .drive_with(self.draft.as_mut(), |batch, out, mut flight| {
                 let gpu = self.gpu;
                 self.timeline.mark(gpu, "start")?;
-                let graph = self.graphs.find(batch);
-                let logits = self.model.dispatch(batch, &self.timeline, graph)?;
+                let (logits, replayed) = if let Some(pipeline) = self.pipeline.as_mut() {
+                    let replayed =
+                        pipeline.execute(&mut self.model, &self.graphs, batch, flight.metrics)?;
+                    let logits = if batch.scores.is_empty() {
+                        None
+                    } else {
+                        Some(self.model.project(batch.scores.len())?)
+                    };
+                    (logits, replayed)
+                } else {
+                    let graph = self.graphs.find(batch);
+                    (
+                        self.model.dispatch(batch, &self.timeline, graph)?,
+                        graph.is_some(),
+                    )
+                };
                 self.timeline.mark(gpu, "scoring")?;
-                if graph.is_some() {
+                if replayed {
                     flight.metrics.graph_replays += 1
                 } else {
                     flight.metrics.direct += 1;
@@ -554,7 +624,16 @@ impl<'gpu> Engine<'gpu> {
                 }
                 self.timeline.collect(flight.metrics)?;
                 Ok(())
-            })
+            });
+        if result.is_err() {
+            // The scheduler has quarantined the pool. Settle pending draft,
+            // stage and sampler work before releasing private stream buffers.
+            let _ = self.gpu.stream().synchronize();
+            if let Some(pipeline) = &self.pipeline {
+                let _ = pipeline.second.stream().synchronize();
+            }
+        }
+        result
     }
 
     /// Drive the owning thread until shutdown and all accepted work is resolved.

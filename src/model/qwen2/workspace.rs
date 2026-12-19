@@ -11,7 +11,8 @@ pub(super) struct Layout {
     capacity: usize,
     hidden: usize,
     kv: KvLayout,
-    layers: usize,
+    pub layers: usize,
+    pub with_head: bool,
     mlp: usize,
     angles: usize,
     vocab: usize,
@@ -46,6 +47,7 @@ impl Layout {
             hidden: elements(capacity, p.hidden_size)?,
             kv,
             layers,
+            with_head: true,
             mlp: elements(capacity, p.intermediate_size)?,
             angles: elements(limit, config.head_dim())?,
             pages: limit.div_ceil(BLOCK),
@@ -62,7 +64,7 @@ impl Layout {
         limit: Option<u32>,
         sequences: usize,
     ) -> Result<(), ForwardError> {
-        let page_bytes = (config.kv_bytes() as u64)
+        let page_bytes = ((config.kv_bytes() / config.layers() * self.layers) as u64)
             .checked_mul(BLOCK as u64)
             .ok_or(CudaError::Layout)?;
         self.scores = self.scores.max(sequences);
@@ -83,7 +85,7 @@ impl Layout {
         }
         self.sequences = sequences;
         self.pages = 0;
-        let fixed = self.bytes() + crate::cuda::Sampler::bytes(config.vocab_size(), self.scores);
+        let fixed = self.bytes() + self.sampler_bytes();
         let max = (free.saturating_sub(fixed) / page_bytes) as usize;
         let per_request = self.kv.capacity.div_ceil(BLOCK);
         let pages = limit.map_or(max.min(per_request * sequences), |n| n as usize);
@@ -102,13 +104,29 @@ impl Layout {
         self.pages * (self.kv.elements() / self.kv.capacity.div_ceil(BLOCK))
     }
 
+    pub fn sampler_bytes(&self) -> u64 {
+        if self.with_head {
+            crate::cuda::Sampler::bytes(self.vocab, self.scores)
+        } else {
+            0
+        }
+    }
+
+    pub fn logits(&self) -> usize {
+        if self.with_head {
+            self.vocab * self.scores.max(1)
+        } else {
+            0
+        }
+    }
+
     pub fn bytes(&self) -> u64 {
         // Three FP16 hidden buffers plus FP32 context, K/V, gate/up, RoPE and logits.
         let halfs = (5 - 2 * u64::from(self.tiled)) * self.hidden as u64
             + 2 * self.elements() as u64 * self.layers as u64
             + (2 + u64::from(self.fused)) * self.mlp as u64
             + self.angles as u64
-            + self.vocab as u64 * self.scores.max(1) as u64;
+            + self.logits() as u64;
         let packed = if self.sequences == 0 {
             0
         } else {
@@ -119,7 +137,12 @@ impl Layout {
                     * (self.angles / self.kv.capacity
                         + 2 * self.kv.elements() / self.kv.capacity.next_multiple_of(BLOCK))
         };
-        let metadata = self.capacity + 2 * self.kv.capacity + self.kv.capacity.div_ceil(BLOCK);
+        // Only the unpacked DeviceAttention owns a second set of row and page tables.
+        let metadata = if self.sequences == 0 {
+            self.capacity + 2 * self.kv.capacity + self.kv.capacity.div_ceil(BLOCK)
+        } else {
+            self.capacity
+        };
         2 * halfs + 4 * metadata as u64 + packed as u64
     }
 }
@@ -142,7 +165,6 @@ pub(super) struct Workspace {
     pub context: Option<CudaSlice<f32>>,
     pub gate: Buffer,
     pub up: Buffer,
-    pub logits: Buffer,
 }
 
 // Store cos and sin once per absolute position and split-half pair.
@@ -224,7 +246,6 @@ impl Workspace {
             },
             gate: s.alloc_zeros(layout.mlp)?,
             up: s.alloc_zeros(layout.mlp * (1 + usize::from(layout.fused)))?,
-            logits: s.alloc_zeros(layout.vocab * layout.scores.max(1))?,
         })
     }
 }

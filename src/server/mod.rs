@@ -1,4 +1,4 @@
-//! Text-only Chat Completions and Completions on one continuously batched replica.
+//! Text-only Chat Completions and Completions on continuously batched replicas.
 use crate::{
     engine::{Client, Response as Stream},
     generation::{Finish, Generation, GenerationError},
@@ -393,7 +393,7 @@ impl Reply {
     }
 }
 
-/// Bind a preconfigured listener to one healthy replica. The caller joins its worker.
+/// Serve a local client or a replica router. The caller joins the workers.
 pub async fn serve(
     listener: TcpListener,
     client: Client,

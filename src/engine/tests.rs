@@ -4,7 +4,7 @@ pub(super) fn replica(config: EngineConfig, pages: u32) -> (Scheduler, Client) {
     config.check().unwrap();
     let tokenizer = Tokenizer::test_bpe();
     let scheduler = Scheduler::new(config, tokenizer, vec![1, 1, 1], vec![2], pages);
-    let client = Client(scheduler.shared.clone());
+    let client = Client::single(scheduler.shared.clone());
     (scheduler, client)
 }
 

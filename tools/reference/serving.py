@@ -158,6 +158,21 @@ class Server:
         )
         assert not m["vulk_pages_live"] and not m["vulk_pages_reserved"]
         assert not m["vulk_draft_pages_live"]
+        layout = os.getenv("VULK_PARALLELISM", "single")
+        owners = 2 if layout == "data" else 1
+        assert m["vulk_replicas"] == m["vulk_replicas_ready"] == owners
+        assert not m["vulk_pipeline_errors_total"] and not m["vulk_failed_total"]
+        for i in range(owners):
+            label = 'replica="' + str(i) + '"'
+            assert m[f"vulk_replica_completed_total{{{label}}}"]
+            assert not m[f"vulk_replica_pages_live{{{label}}}"]
+        if layout == "pipeline":
+            assert m["vulk_pipeline_batches_total"] == m["vulk_steps_total"]
+            assert m["vulk_pipeline_transfer_bytes_total"] > 0
+            if os.getenv("VULK_EXECUTION", "auto") == "auto":
+                assert m["vulk_pipeline_overlaps_total"] > 0
+        else:
+            assert not m["vulk_pipeline_transfer_bytes_total"]
         if os.getenv("VULK_SPECULATION") == "model":
             assert m["vulk_draft_model_total"] and m["vulk_draft_proposed_total"]
         assert m["vulk_pinned_host_bytes"] > 0 and m["vulk_workspace_bytes"] > 0
@@ -285,9 +300,16 @@ class Server:
             "8",
             "--execution",
             mode,
-            "--device",
-            "0",
         ]
+        layout = os.getenv("VULK_PARALLELISM", "single")
+        args += [
+            "--parallelism",
+            layout,
+            "--devices",
+            "0" if layout == "single" else "0,1",
+        ]
+        if layout == "pipeline":
+            args += ["--transfer", os.getenv("VULK_TRANSFER", "auto")]
         args += ["--speculation", strategy]
         if strategy in ("model", "auto"):
             args += ["--draft-model", str(Path(os.environ["VULK_MODELS"]) / "0.5B")]

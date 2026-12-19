@@ -20,7 +20,7 @@ pub enum ModelError {
     Tensor(#[from] safetensors::SafeTensorError),
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 struct Parameters {
     architectures: Vec<String>,
     model_type: String,
@@ -41,7 +41,7 @@ struct Parameters {
     bos_token_id: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Config(Parameters);
 
 impl Config {
@@ -95,6 +95,12 @@ impl Config {
 
     pub fn vocab_size(&self) -> usize {
         self.0.vocab_size
+    }
+    pub fn hidden_size(&self) -> usize {
+        self.0.hidden_size
+    }
+    pub fn layers(&self) -> usize {
+        self.0.num_hidden_layers
     }
     pub fn eos_token_id(&self) -> u32 {
         self.0.eos_token_id
@@ -156,5 +162,7 @@ pub use weights::Checkpoint;
 
 #[cfg(feature = "cuda")]
 mod qwen2;
+#[cfg(feature = "cuda")]
+pub(crate) use qwen2::Stage;
 #[cfg(feature = "cuda")]
 pub use qwen2::{ForwardError, Qwen2};

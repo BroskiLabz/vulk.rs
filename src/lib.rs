@@ -16,6 +16,8 @@ mod kv;
 mod batch;
 
 #[cfg(feature = "cuda")]
+pub mod distributed;
+#[cfg(feature = "cuda")]
 pub mod engine;
 pub mod sampling;
 

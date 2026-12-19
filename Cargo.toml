@@ -7,6 +7,7 @@ default-run = "vulk"
 
 [features]
 cuda = ["dep:cudarc", "dep:tokio", "dep:rand_chacha", "dep:rand_core"]
+nccl = ["cuda", "cudarc/nccl"]
 
 server = ["cuda", "dep:axum", "tokio/rt-multi-thread", "tokio/macros", "tokio/time", "tokio/signal", "tokio/net", "tokio/io-util", "dep:futures-util", "dep:tracing", "dep:tracing-subscriber", "dep:subtle"]
 

@@ -9,6 +9,12 @@ use cudarc::{
 };
 use driver::{CudaView, CudaViewMut, DeviceSlice};
 use half::f16;
+#[cfg(feature = "nccl")]
+mod nccl;
+mod topology;
+mod transfer;
+pub use topology::{DeviceInfo, Topology};
+pub use transfer::{DeviceLink, TransferMode};
 mod graph;
 pub(crate) use graph::Graphs;
 mod timing;
@@ -26,6 +32,13 @@ use thiserror::Error;
 pub enum CudaError {
     #[error("missing CUDA driver, NVRTC or cuBLAS shared library")]
     MissingLibrary,
+    #[error("invalid CUDA devices: {0}")]
+    Devices(&'static str),
+    #[error("CUDA transfer unavailable: {0}")]
+    Transfer(&'static str),
+    #[cfg(feature = "nccl")]
+    #[error("NCCL failed with status {0:?}")]
+    Nccl(cudarc::nccl::sys::ncclResult_t),
     #[error("empty candidate set or nonfinite legal logit")]
     InvalidLogits,
     #[error("unsupported compute capability {0:?}")]
@@ -61,14 +74,22 @@ pub struct Versions {
 
 pub struct Cuda {
     capture_owner: std::sync::Mutex<()>,
-    worker: std::sync::OnceLock<Box<Self>>,
-    stream: Arc<CudaStream>,
     blas: CudaBlas,
+    stream: Arc<CudaStream>,
+    worker: std::sync::OnceLock<Box<Self>>,
     attention: CudaFunction,
     square: CudaFunction,
     greedy: CudaFunction,
     distribution: distribution::Kernels,
     ops: ops::Kernels,
+}
+
+impl Drop for Cuda {
+    fn drop(&mut self) {
+        // Another stage may have been active on this thread. cudarc destroys
+        // cuBLAS handles without first binding the handle's context.
+        let _ = self.stream.context().bind_to_thread();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -140,7 +161,7 @@ impl Attention<'_> {
 }
 
 impl Cuda {
-    pub fn new(ordinal: usize) -> Result<Self, CudaError> {
+    fn check_libraries() -> Result<(), CudaError> {
         // SAFETY: probe the same trusted system libraries that cudarc will load.
         if !unsafe {
             driver::sys::is_culib_present()
@@ -149,11 +170,22 @@ impl Cuda {
         } {
             return Err(CudaError::MissingLibrary);
         }
+        Ok(())
+    }
+    fn context(ordinal: usize) -> Result<Arc<CudaContext>, CudaError> {
+        if ordinal > i32::MAX as usize {
+            return Err(CudaError::Devices("device ordinal exceeds CUDA range"));
+        }
         let context = CudaContext::new(ordinal)?;
         let sm = context.compute_capability()?;
         if sm < (7, 5) {
             return Err(CudaError::Unsupported(sm));
         }
+        Ok(context)
+    }
+    pub fn new(ordinal: usize) -> Result<Self, CudaError> {
+        Self::check_libraries()?;
+        let context = Self::context(ordinal)?;
         let stream = context.new_stream()?;
         let blas = CudaBlas::new(stream.clone())?;
         let opts = CompileOptions {
@@ -228,15 +260,15 @@ impl Cuda {
         &self.stream
     }
     pub fn versions(&self) -> Result<Versions, CudaError> {
-        let (mut driver, mut major, mut minor, mut cublas) = (0, 0, 0, 0);
+        self.stream.context().bind_to_thread()?;
+        let (mut major, mut minor, mut cublas) = (0, 0, 0);
         // SAFETY: all output parameters point to live integers and the handle belongs to self.
         unsafe {
-            driver::sys::cuDriverGetVersion(&mut driver).result()?;
             nvrtc::sys::nvrtcVersion(&mut major, &mut minor).result()?;
             cublas::sys::cublasGetVersion_v2(*self.blas.handle(), &mut cublas).result()?;
         }
         Ok(Versions {
-            driver,
+            driver: topology::driver_version()?,
             nvrtc: (major, minor),
             cublas,
         })
@@ -306,6 +338,7 @@ impl Cuda {
         {
             return Err(CudaError::Layout);
         }
+        self.stream.context().bind_to_thread()?;
         // SAFETY: extents were checked above, output is disjoint and all use the handle's stream.
         unsafe { self.blas.gemm(cfg, w, &x, &mut out)? };
         Ok(())

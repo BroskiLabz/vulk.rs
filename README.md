@@ -2,7 +2,7 @@
 
 Rust inference engine for text generation. [Architecture](docs/architecture.md) · [Diagram](Architecture.svg)
 
-Phase 6 serves Qwen2.5 Instruct 0.5B or 3B on one NVIDIA T4 per replica.
+Phase 7 serves Qwen2.5 Instruct 0.5B or 3B on one or two NVIDIA T4s.
 Clients can share the Rust engine or connect over HTTP. Requests share model
 weights and a paged KV pool. Each request owns its sampling and output state.
 Python is used for independent validation.
@@ -107,6 +107,89 @@ visible-gap percentiles measure local delivery. The sample readback interval
 also includes any outstanding forward work on the same CUDA stream. Measure
 network receipt separately. The worker publishes snapshots at step boundaries
 approximately every 100 ms and when idle.
+
+## Phase 7 multi-GPU serving
+
+Keep `--device 0` for one GPU. With two visible GPUs, choose independent
+replicas for throughput or split the transformer when memory limits a
+whole replica. Use the same server build and checkpoint as above.
+
+```sh
+export CUDA_VISIBLE_DEVICES=0,1
+bash tools/reference/cuda12.sh target/release/vulk-server \
+  --model "$VULK_MODELS/3B" --devices 0,1 --parallelism data --routing adaptive
+
+# Alternative launch for the 36-layer model
+bash tools/reference/cuda12.sh target/release/vulk-server \
+  --model "$VULK_MODELS/3B" --devices 0,1 --parallelism pipeline --split-layer 18
+```
+
+[Placement](src/distributed.rs) uses process-visible CUDA ordinals in the
+specified order. Startup records device identities, free memory, peer
+capability and the selected placement. All owners must load before readiness.
+
+| Selection | Behavior |
+| --- | --- |
+| `--parallelism auto` (default) | Use all selected GPUs that fit a complete replica. When neither fits, try one two-stage pipeline. |
+| `single` | Require one device. |
+| `data` | Require two complete replicas. Each owns weights, an optional draft, a queue, a scheduler, graphs and a KV pool. |
+| `pipeline` | Require two devices and one nonempty layer group per device. `--split-layer N` starts the second stage at zero-based layer N. |
+
+The planner includes FP16 weights, temporary storage, the sampler, a mandatory
+draft, a minimum working cache and allocation margins on each GPU. By default
+it budgets for at least one full context. An explicit Rust `EngineConfig.pages`
+sets the physical pool size and can reduce admission capacity. Automatic
+splitting maximizes common usable pages up to the active-context limit,
+then favors even layer counts. Inspect stage times with `--profile summary`
+and override the split for asymmetric hardware. The loader checks free
+memory again after uploading weights. Explicit modes fail if they cannot fit.
+
+### Request ownership
+
+A Rust caller can pass the checkpoint, `EngineConfig`, `ExecutionOptions`,
+`SpeculationConfig` and `Placement` to `PlacementPlan::new`, then call
+`Deployment::launch(plan, Routing::Adaptive)`. Clone `deployment.client()`
+for producers and call `deployment.join()` to close admission and drain.
+`abort()` requests cancellation. Dropping an unjoined deployment aborts and
+joins its threads. The original [Engine API](#concurrent-rust-api) remains
+available for applications driving one worker directly.
+
+The [router](src/engine/router.rs) assigns each request once and exposes its
+owner in `Response.replica`. The adaptive policy estimates time to first token
+using queued and active work, context, step times and scoped prefix matches.
+A cache estimate never reserves pages. The scheduler checks the prefix and
+capacity again at admission. Use `--routing round-robin` or `least-loaded`
+for comparisons. Queue limits apply per replica. Model errors close the
+affected owner. Other owners can accept new requests. The server keeps
+`/ready` available while an owner remains open and never migrates a live stream.
+
+### Pipeline traffic and failure handling
+
+One scheduler reserves the same page numbers on both devices. Each stores
+only its layers' KV. The [executor](src/engine/pipeline.rs) sends FP16 hidden
+rows to stage 1 and receives only the rows requiring scores. Stage 0 owns the
+tied embedding, final normalization, output projection, draft and sampler.
+A 3B step transfers 4 KiB per input position plus 4 KiB per score. With
+overlap enabled, batches with unscored prefill rows can run two independent
+groups of sequences on different stages concurrently. Decode-only batches
+stay packed to avoid reading the weights twice. Verification chains stay
+together. A transfer or stage failure discards the step and quarantines
+the entire replica.
+
+`--transfer auto` uses bidirectional peer copies when supported and otherwise
+reserves a pinned host buffer at startup. Force `host` or `peer` to test a
+particular path. For `--transfer nccl`, build with `--features server,nccl`
+and make `libnccl.so` available. Explicit modes never change transport after
+a failure. NCCL completion events have a 30-second timeout after grouped
+submission. A blocked driver call may still require process recovery.
+
+Use `vulk_replicas_ready` and the bounded `vulk_replica_*` metrics to
+compare owners. Aggregate percentiles pool each owner's recent observations.
+`vulk_pipeline_transfer_bytes_total` counts both directions.
+`vulk_pipeline_link_wait_seconds_total` includes outstanding producer work.
+Use the [isolated link benchmark](tests/transfer.rs) to measure the link alone.
+Profiling adds `vulk_device_stage0_seconds_total` and
+`vulk_device_stage1_seconds_total`. Concurrent intervals can overlap.
 
 ## Phase 6 speculative decoding
 
@@ -490,6 +573,23 @@ The script expects `0.5B/` and `3B/` under `VULK_MODELS`, with regular checkpoin
 Keep generated artifacts outside the repository. To run only the Rust model tests against
 existing snapshots, use `cargo test --locked --release --test models -- --include-ignored`.
 
+### Reproduce the two-T4 checks
+
+With the same virtual environment and snapshots, expose both GPUs and run
+
+```sh
+CUDA_VISIBLE_DEVICES=0,1 tools/reference/check-dual.sh
+```
+
+The [dual suite](tools/reference/check-dual.sh) exercises both checkpoints,
+reversed device order, uneven layer splits, speculative generation, cache
+pressure, terminal errors, full HTTP/SSE checks and explicit NCCL. The
+pinned environment supplies the optional NCCL runtime. Set `VULK_BENCH=1`
+for transfer latency, model throughput and skewed routing measurements,
+`VULK_SANITIZE=1` for focused device memory checks and `VULK_DUAL_SOAK=1`
+for 4.5 hours of serial load across six engine workloads and HTTP. Run the
+single-device suite separately to include the earlier phase regressions.
+
 ## What the checks establish
 
 | Component | Contract |
@@ -528,6 +628,105 @@ The absolute error limit of `2e-5` applies to the seeded FP32 attention probes o
 | --- | ---: | ---: | ---: | ---: |
 | 0.5B | 290 | 14 / 2 | 64 | 4.77e-7 |
 | 3B | 434 | 16 / 2 | 128 | 7.16e-7 |
+
+## Phase 7 two-T4 validation
+
+Both Kaggle T4s exposed SM 7.5 and CUDA 12.8 libraries. CUDA reported no
+peer access in either direction. Automatic transfers used pinned host memory.
+Forced peer mode correctly failed preflight. The [transport test](tests/transfer.rs)
+checked all 65,536 FP16 bit patterns in both directions, including short copies
+and untouched guard elements. Independent data replicas sent no activations.
+
+The instrumented release suite passed 117 tests across 19 binaries, including
+the earlier single-GPU regressions. It also passed 12 HTTP and SSE runs across
+both checkpoints. Rust line coverage reached 96.26% (6,332 of 6,578 lines),
+excluding test code and CUDA kernels. A separate optimized build repeated
+the six dual-GPU correctness tests and six dual-GPU HTTP and SSE runs.
+
+### Throughput and routing
+
+The [paired benchmark](tests/distributed.rs) used one warmup and five measured
+bursts per configuration. Each burst submitted 128 requests with the same
+42-token prompt, a 12-token output limit, no prefix sharing and up to 32
+active requests per replica. Each GPU took 384 of 768 requests in the dual
+run. Rates below are median generated token IDs per second with the range
+across trials. The ratios describe this workload and include batching effects.
+
+| Qwen2.5 | One T4 | Two independent T4s | Speedup |
+| --- | ---: | ---: | ---: |
+| 0.5B | 2,452 (2,442–2,463) | 4,675 (4,659–4,690) | 1.91× |
+| 3B | 406 (399–414) | 860 (850–865) | 2.11× |
+
+A second workload alternated 378-token and 42-token prompts, with 32 requests
+and eight active slots per replica. Round-robin puts each length on a separate
+card in this arrival order. The table reports rolling p95 time to first visible
+text and p95 gaps between text updates in milliseconds at the worker channel.
+The timing windows include warmup. Network and tokenization costs are excluded.
+
+| Qwen2.5 | Round-robin first / gap | Least loaded first / gap | Adaptive first / gap |
+| --- | ---: | ---: | ---: |
+| 0.5B | 747 / 36.4 | 755 / 36.7 | 479 / 32.9 |
+| 3B | 3,174 / 150.0 | 3,153 / 148.4 | 1,868 / 133.0 |
+
+The [single-device regression check](tests/execution.rs) ran the same
+benchmark in Phase 6, Phase 7, Phase 7, Phase 6 order on GPU 0. Comparing
+the mean of each revision's two medians, Phase 7 throughput was 0.9–2.7%
+lower across the eight combinations of checkpoint, execution preset and
+active limit. This check measures the existing single-owner engine path.
+
+### Pipeline tradeoffs
+
+The profiled pipeline used 32 requests per burst, the same short prompt
+and output limit, and equal layer counts. With overlap disabled it produced
+2,228 IDs/s for 0.5B and 509 IDs/s for 3B. With prefill overlap enabled the
+rates were 2,183 and 445 IDs/s. Use `--overlap off` for this short 3B workload.
+Both checkpoints fit a single T4. Prefer two independent replicas for
+throughput when both cards can hold the full working set.
+
+Isolated one-way median times were 17.8 µs via pinned memory and 29.4 µs via
+NCCL for 4 KiB, and 241.5 µs and 201.4 µs respectively for 1 MiB. The
+[loopback harness](tools/reference/serving.py) passed JSON and SSE checks on
+both models for data replicas, host-staged pipelines and NCCL pipelines with
+model drafting.
+
+### Sustained load
+
+The six [engine runs](tests/distributed.rs) on Kaggle completed 245,162
+requests and handled 18,485 intentional cancellations with zero failures.
+Each round checked greedy token IDs and verified that all KV pages were
+free or idle after draining. Within each run the sampled free memory on
+each GPU stayed constant. The suite checks after warmup and then roughly
+once a minute, so it does not measure transient peaks.
+
+| Qwen2.5 workload | Minutes | Rounds | Completed | Cancelled | Committed IDs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.5B replicas | 30 | 16,910 | 114,134 | 8,454 | 1,606,328 |
+| 3B replicas | 60 | 6,323 | 42,672 | 3,161 | 600,568 |
+| 3B replicas, mixed lengths and prefix reuse | 30 | 2,763 | 18,642 | 1,381 | 262,368 |
+| 3B pipeline | 60 | 5,280 | 35,640 | 2,640 | 501,600 |
+| 3B pipeline with 0.5B draft | 30 | 4,348 | 29,349 | 2,174 | 413,060 |
+| 3B pipeline with six KV pages and history drafting | 30 | 675 | 4,725 | 675 | 67,500 |
+
+The mixed-length workload reused 3,418,944 cached positions. The 0.5B
+draft proposed 295,664 tokens. Limiting the pipeline to six pages forced
+2,025 preemptions.
+
+The separate 30-minute [HTTP soak](tools/reference/serving.py) ran 8,930
+rounds against two 0.5B replicas. Each round compared JSON and SSE output,
+disconnected a stream, checked page reclamation and polled readiness.
+Server RSS peaked at 800,608 KiB, 800 KiB above the warm baseline.
+
+### Device diagnostics
+
+Compute Sanitizer found no memory, leak, synchronization, initialization or
+shared-memory race errors in the selected engine checks. The strict transfer
+run with NCCL enabled reported eight CUDA 209 diagnostics during startup.
+Initializing NCCL alone reproduced all eight. [NCCL 2.27.5 probes optional
+kernels](https://github.com/NVIDIA/nccl/blob/v2.27.5-1/src/enqueue.cc#L23-L39)
+and skips missing images. The dual script keeps CUDA API reporting enabled
+for the host transfer and injected pipeline failure. Its separate NCCL pass
+disables API reporting and checks memory accesses and leaks. Both passed.
+A physical peer copy and a live device outage remain untested.
 
 ## Phase 6 T4 validation
 
