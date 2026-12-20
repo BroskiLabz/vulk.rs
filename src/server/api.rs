@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{Message, render_chat};
+use crate::model::{Message, ModelFamily};
 use crate::sampling::GenerationConfig;
 use serde::Deserialize;
 
@@ -42,6 +42,7 @@ impl Input {
         mut self,
         chat: bool,
         model: &str,
+        family: ModelFamily,
     ) -> Result<(String, GenerationConfig, bool, bool), ApiError> {
         if self.model != model {
             return Err(ApiError(StatusCode::NOT_FOUND, "unknown model"));
@@ -50,7 +51,7 @@ impl Input {
             return Err(BAD);
         }
         let prompt = match (chat, self.messages, self.prompt) {
-            (true, Some(m), None) => render_chat(&m).map_err(|_| BAD)?,
+            (true, Some(m), None) => family.render_chat(&m).map_err(|_| BAD)?,
             (false, None, Some(text)) if !text.is_empty() => text,
             _ => return Err(BAD),
         };
@@ -165,7 +166,7 @@ mod tests {
         let raw = json!({"model":"m","prompt":"abc","max_tokens":7,"logprobs":3,"temperature":0.7,"top_k":5,"stream":true,"stream_options":{"include_usage":true}});
         let (text, c, s, u) = serde_json::from_value::<Input>(raw.clone())
             .unwrap()
-            .prepare(false, "m")
+            .prepare(false, "m", ModelFamily::Qwen2)
             .unwrap();
         assert_eq!(text, "abc");
         assert_eq!((c.max_new_tokens, c.top_k, c.top_logprobs), (7, Some(5), 3));
@@ -184,7 +185,7 @@ mod tests {
             assert!(
                 serde_json::from_value::<Input>(v)
                     .unwrap()
-                    .prepare(false, "m")
+                    .prepare(false, "m", ModelFamily::Qwen2)
                     .is_err()
             );
         }
@@ -192,10 +193,11 @@ mod tests {
         unknown["scope"] = json!(3);
         assert!(serde_json::from_value::<Input>(unknown).is_err());
         let v = json!({"model":"m","messages":[{"role":"user","content":"hi"}],"stop":"END","max_completion_tokens":15});
-        let (_, c, _, _) = serde_json::from_value::<Input>(v)
+        let (text, c, _, _) = serde_json::from_value::<Input>(v)
             .unwrap()
-            .prepare(true, "m")
+            .prepare(true, "m", ModelFamily::SmolLm2)
             .unwrap();
+        assert!(text.contains("assistant named SmolLM"));
         assert_eq!(c.stop, ["END"]);
         assert_eq!(c.max_new_tokens, 15);
     }

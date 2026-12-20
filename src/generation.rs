@@ -1,8 +1,15 @@
-//! Single-owner greedy generation. GPU writes are provisional until Request::commit.
+//! Single-owner generation. A provisional step becomes visible only at Request::commit.
+use crate::{
+    completion::StopMatcher,
+    cpu::CpuModel,
+    model::{Config, KvLayout, Message, ModelError, Tokenizer, WeightPrecision},
+    request::{Request, RequestError},
+    sampling::{self, Draws, GenerationConfig, TokenLogprob},
+};
+#[cfg(feature = "cuda")]
 use crate::{
     cuda::{Cuda, CudaError, Greedy},
-    model::{Config, ForwardError, KvLayout, Message, ModelError, Qwen2, Tokenizer, render_chat},
-    request::{Request, RequestError},
+    model::{ForwardError, Qwen2},
 };
 use serde::Deserialize;
 use std::{
@@ -26,14 +33,16 @@ pub enum GenerationError {
     Backpressure,
     #[error(transparent)]
     Model(#[from] ModelError),
+    #[cfg(feature = "cuda")]
     #[error(transparent)]
     Forward(#[from] ForwardError),
+    #[cfg(feature = "cuda")]
     #[error(transparent)]
     Cuda(#[from] CudaError),
     #[error(transparent)]
     Request(#[from] RequestError),
     #[error(
-        "need a nonempty prompt and a positive output budget within {capacity} tokens (prompt {prompt}, output {limit})"
+        "need a nonempty prompt and an output of 1 to 4096 tokens within {capacity} tokens (prompt {prompt}, output {limit})"
     )]
     Budget {
         capacity: usize,
@@ -87,40 +96,114 @@ pub(crate) fn stop_ids(json: &[u8], primary: u32, legal: &[u8]) -> Result<Vec<u3
     Ok(ids)
 }
 
-/// A generation worker exclusively borrows its model and cache for each call.
-pub struct Generator<'gpu> {
-    gpu: &'gpu Cuda,
-    model: Qwen2<'gpu>,
+struct Session {
     tokenizer: Tokenizer,
     legal: Vec<u8>,
     eos: Vec<u32>,
-    picker: Greedy,
     capacity: usize,
     next_id: u64,
-    healthy: bool,
 }
 
-impl<'gpu> Generator<'gpu> {
-    pub fn load(gpu: &'gpu Cuda, dir: &Path, capacity: usize) -> Result<Self, GenerationError> {
+impl Session {
+    fn load<M, E: Into<GenerationError>>(
+        dir: &Path,
+        capacity: usize,
+        open: impl FnOnce(Config) -> Result<M, E>,
+    ) -> Result<(Self, M), GenerationError> {
         let config = Config::load(dir)?;
         KvLayout::new(&config, capacity)?;
         let tokenizer = Tokenizer::load(dir, &config)?;
-        let eos_id = config.eos_token_id();
-        let vocab = config.vocab_size();
         let settings = fs::read(dir.join("generation_config.json")).map_err(ModelError::Io)?;
-        let model = Qwen2::open(gpu, dir, config, Some(capacity))?;
+        let vocab = config.vocab_size();
+        let primary = config.eos_token_id();
+        // Verify the checkpoint dimensions before allocating a model-sized mask.
+        let model = open(config).map_err(Into::into)?;
         let legal = tokenizer.legal_ids(vocab);
-        let eos = stop_ids(&settings, eos_id, &legal)?;
-        let picker = Greedy::new(gpu, &legal)?;
+        let eos = stop_ids(&settings, primary, &legal)?;
+        Ok((
+            Self {
+                tokenizer,
+                legal,
+                eos,
+                capacity,
+                next_id: 0,
+            },
+            model,
+        ))
+    }
+
+    fn encode(&self, messages: &[Message]) -> Result<Vec<u32>, ModelError> {
+        self.tokenizer
+            .encode(&self.tokenizer.render_chat(messages)?)
+    }
+
+    fn request(&mut self, ids: Vec<u32>, limit: usize) -> Result<Request, GenerationError> {
+        validate(&ids, limit, self.capacity, &self.legal)?;
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or(RequestError::InvalidStep)?;
+        Ok(Request::new(self.next_id, ids, 0)?)
+    }
+}
+
+/// A generation worker exclusively borrows its model and cache for each call.
+#[cfg(feature = "cuda")]
+pub struct Generator<'gpu> {
+    gpu: &'gpu Cuda,
+    model: Qwen2<'gpu>,
+    session: Session,
+    picker: Greedy,
+    healthy: bool,
+}
+
+#[cfg(feature = "cuda")]
+impl<'gpu> Generator<'gpu> {
+    pub fn load(gpu: &'gpu Cuda, dir: &Path, capacity: usize) -> Result<Self, GenerationError> {
+        Self::load_with_precision(gpu, dir, capacity, WeightPrecision::Fp16)
+    }
+
+    pub fn load_with_precision(
+        gpu: &'gpu Cuda,
+        dir: &Path,
+        capacity: usize,
+        precision: WeightPrecision,
+    ) -> Result<Self, GenerationError> {
+        Self::load_with_kv(
+            gpu,
+            dir,
+            capacity,
+            precision,
+            crate::model::KvPrecision::Fp16,
+        )
+    }
+
+    pub fn load_with_kv(
+        gpu: &'gpu Cuda,
+        dir: &Path,
+        capacity: usize,
+        precision: WeightPrecision,
+        kv_precision: crate::model::KvPrecision,
+    ) -> Result<Self, GenerationError> {
+        let (session, model) = Session::load(dir, capacity, |config| {
+            if kv_precision == crate::model::KvPrecision::Int8 {
+                let options = crate::engine::ExecutionOptions {
+                    precision,
+                    kv_precision,
+                    ..Default::default()
+                };
+                let pages = capacity.div_ceil(crate::model::cache::BLOCK) as u32;
+                return Qwen2::pooled(gpu, dir, config, capacity, (1, 1), Some(pages), options)
+                    .map(|(model, _)| model);
+            }
+            Qwen2::open_with_precision(gpu, dir, config, Some(capacity), precision)
+        })?;
+        let picker = Greedy::new(gpu, &session.legal)?;
         Ok(Self {
             gpu,
             model,
-            tokenizer,
-            legal,
-            eos,
+            session,
             picker,
-            capacity,
-            next_id: 0,
             healthy: true,
         })
     }
@@ -134,8 +217,7 @@ impl<'gpu> Generator<'gpu> {
         cancel: &AtomicBool,
         emit: impl FnMut(&str) -> io::Result<()>,
     ) -> Result<Generation, GenerationError> {
-        let ids = self.tokenizer.encode(&render_chat(messages)?)?;
-        self.generate_ids(ids, limit, cancel, emit)
+        self.generate_ids(self.session.encode(messages)?, limit, cancel, emit)
     }
 
     /// Lower-level entry point for an already formatted and tokenized prompt.
@@ -149,26 +231,22 @@ impl<'gpu> Generator<'gpu> {
         if !self.healthy {
             return Err(GenerationError::Unhealthy);
         }
-        validate(&ids, limit, self.capacity, &self.legal)?;
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .ok_or(RequestError::InvalidStep)?;
-        let mut request = Request::new(self.next_id, ids, 0)?;
+        let mut request = self.session.request(ids, limit)?;
         let run = Run {
-            tokenizer: &self.tokenizer,
-            eos: &self.eos,
+            tokenizer: &self.session.tokenizer,
+            eos: &self.session.eos,
             limit,
             cancel,
             chunk: self.model.step_capacity(),
+            stops: &[],
         };
         let finish = run.drive(
             &mut request,
-            |input, start, score| {
+            |input, r, score| {
                 // A driver failure can be asynchronous. Do not reuse provisional
                 // storage after a failed launch or synchronization.
                 self.healthy = false;
-                let next = match self.model.append(input, start, score)? {
+                let next = match self.model.append(input, r.valid_kv(), score)? {
                     Some(logits) => Some(self.picker.select(self.gpu, logits)?),
                     None => {
                         self.gpu.stream().synchronize().map_err(CudaError::from)?;
@@ -188,6 +266,138 @@ impl<'gpu> Generator<'gpu> {
     }
 }
 
+/// Sequential CPU decoding with request-local sampling and reusable KV storage.
+pub struct CpuGenerator {
+    session: Session,
+    model: CpuModel,
+}
+
+impl CpuGenerator {
+    pub fn load(
+        dir: &Path,
+        capacity: usize,
+        precision: WeightPrecision,
+    ) -> Result<Self, GenerationError> {
+        Self::load_with_kv(dir, capacity, precision, crate::model::KvPrecision::Fp16)
+    }
+
+    /// Select cache storage independently of the projection weights.
+    pub fn load_with_kv(
+        dir: &Path,
+        capacity: usize,
+        precision: WeightPrecision,
+        kv_precision: crate::model::KvPrecision,
+    ) -> Result<Self, GenerationError> {
+        let (session, model) = Session::load(dir, capacity, |config| {
+            CpuModel::open(dir, config, capacity, precision, kv_precision)
+        })?;
+        Ok(Self { session, model })
+    }
+
+    pub fn generate(
+        &mut self,
+        messages: &[Message],
+        limit: usize,
+        cancel: &AtomicBool,
+        emit: impl FnMut(&str) -> io::Result<()>,
+    ) -> Result<Generation, GenerationError> {
+        self.generate_ids(self.session.encode(messages)?, limit, cancel, emit)
+    }
+
+    pub fn generate_ids(
+        &mut self,
+        ids: Vec<u32>,
+        limit: usize,
+        cancel: &AtomicBool,
+        emit: impl FnMut(&str) -> io::Result<()>,
+    ) -> Result<Generation, GenerationError> {
+        self.generate_ids_with(
+            ids,
+            GenerationConfig {
+                max_new_tokens: limit,
+                ..Default::default()
+            },
+            cancel,
+            emit,
+        )
+    }
+
+    pub fn generate_with(
+        &mut self,
+        messages: &[Message],
+        config: GenerationConfig,
+        cancel: &AtomicBool,
+        emit: impl FnMut(&str) -> io::Result<()>,
+    ) -> Result<Generation, GenerationError> {
+        self.generate_ids_with(self.session.encode(messages)?, config, cancel, emit)
+    }
+
+    pub fn generate_ids_with(
+        &mut self,
+        ids: Vec<u32>,
+        config: GenerationConfig,
+        cancel: &AtomicBool,
+        emit: impl FnMut(&str) -> io::Result<()>,
+    ) -> Result<Generation, GenerationError> {
+        let limit = config.max_new_tokens;
+        let mut request = self.session.request(ids, limit)?;
+        let legal = &self.session.legal;
+        config.validate(legal)?;
+        let mut draws = Draws::new(&config)?;
+        let mut logprobs = Vec::<TokenLogprob>::new();
+        let run = Run {
+            tokenizer: &self.session.tokenizer,
+            eos: &self.session.eos,
+            limit,
+            cancel,
+            chunk: 1,
+            stops: &config.stop,
+        };
+        let finish = run.drive(
+            &mut request,
+            |input, r, score| {
+                let logits = self.model.step(input[0], r.valid_kv(), score)?;
+                if !score {
+                    return Ok(None);
+                }
+                if config.fast() {
+                    // First maximum wins ties, matching the CUDA greedy selector.
+                    let mut best = None;
+                    let mut peak = f32::NEG_INFINITY;
+                    for (id, (&value, &allowed)) in logits.iter().zip(legal).enumerate() {
+                        if allowed != 0 && value > peak {
+                            peak = value;
+                            best = Some(id as u32);
+                        }
+                    }
+                    return Ok(best);
+                }
+                let row = sampling::reference(
+                    &config,
+                    logits,
+                    legal,
+                    r.prompt(),
+                    r.output(),
+                    draws.at(r.output().len()),
+                )?;
+                let id = row.id;
+                if config.logprobs {
+                    logprobs.push(row);
+                }
+                Ok(Some(id))
+            },
+            emit,
+        )?;
+        // A cancellation after execution discards the provisional sample.
+        logprobs.truncate(request.output().len());
+        Ok(Generation {
+            request,
+            finish,
+            logprobs,
+        })
+    }
+}
+
 pub(crate) fn validate(
     ids: &[u32],
     limit: usize,
@@ -195,7 +405,10 @@ pub(crate) fn validate(
     legal: &[u8],
 ) -> Result<(), GenerationError> {
     let prompt = ids.len();
-    if prompt == 0 || limit == 0 || prompt.checked_add(limit).is_none_or(|n| n > capacity) {
+    if prompt == 0
+        || !(1..=KvLayout::MAX_GENERATED).contains(&limit)
+        || prompt.checked_add(limit).is_none_or(|n| n > capacity)
+    {
         return Err(GenerationError::Budget {
             capacity,
             prompt,
@@ -256,16 +469,18 @@ struct Run<'a> {
     limit: usize,
     cancel: &'a AtomicBool,
     chunk: usize,
+    stops: &'a [String],
 }
 
 impl Run<'_> {
     fn drive(
         &self,
         r: &mut Request,
-        mut execute: impl FnMut(&[u32], usize, bool) -> Result<Option<u32>, GenerationError>,
+        mut execute: impl FnMut(&[u32], &Request, bool) -> Result<Option<u32>, GenerationError>,
         mut emit: impl FnMut(&str) -> io::Result<()>,
     ) -> Result<Finish, GenerationError> {
         let mut decoder = self.tokenizer.stream();
+        let mut matcher = StopMatcher::default();
         loop {
             if self.cancel.load(Ordering::Acquire) {
                 r.cancel();
@@ -283,7 +498,7 @@ impl Run<'_> {
                 pending = [r.pending_input().ok_or(RequestError::InvalidStep)?.1];
                 &pending
             };
-            let candidate = execute(input, start, score).inspect_err(|_| {
+            let candidate = execute(input, r, score).inspect_err(|_| {
                 r.fail(ticket);
             })?;
             if score != candidate.is_some() {
@@ -306,6 +521,8 @@ impl Run<'_> {
                 r.cancel();
                 return Ok(Finish::Cancelled);
             }
+            let (text, matched) = matcher.push(self.stops, text, finish.is_some());
+            let finish = if matched { Some(Finish::Stop) } else { finish };
             if !r.commit(ticket, candidate.as_slice(), &text, finish.is_some())? {
                 return Err(RequestError::InvalidStep.into());
             }
@@ -340,17 +557,18 @@ mod tests {
             limit: 2,
             cancel: &cancel,
             chunk: 256,
+            stops: &[],
         };
         for &stop in run.eos {
             let mut request = Request::new(1, vec![7; 257], 0)?;
             let mut text = String::new();
             let finish = run.drive(
                 &mut request,
-                |input, pos, score| match (pos, input, score) {
+                |input, r, score| match (r.valid_kv(), input, score) {
                     (0, first, false) if first == [7; 256] => Ok(None),
                     (256, [7], true) => Ok(Some(21)),
                     (257, [21], true) => Ok(Some(stop)),
-                    _ => panic!("unexpected input at {pos}"),
+                    _ => panic!("unexpected input at {}", r.valid_kv()),
                 },
                 |s| {
                     text.push_str(s);
@@ -366,15 +584,15 @@ mod tests {
         let mut failed = Request::new(2, vec![7], 0)?;
         let result = run.drive(
             &mut failed,
-            |_, start, _| match start {
+            |_, r, _| match r.valid_kv() {
                 0 => Ok(Some(21)),
-                _ => Err(CudaError::Layout.into()),
+                _ => Err(RequestError::InvalidStep.into()),
             },
             |_| Ok(()),
         );
         assert!(matches!(
             result,
-            Err(GenerationError::Cuda(CudaError::Layout))
+            Err(GenerationError::Request(RequestError::InvalidStep))
         ));
         assert_eq!(failed.status(), Status::Failed);
         assert_eq!(failed.valid_kv(), 1);

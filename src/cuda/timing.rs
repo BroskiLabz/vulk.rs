@@ -15,7 +15,8 @@ impl Timeline {
         let n = match mode {
             Profiling::Off => 0,
             Profiling::Summary => 8,
-            Profiling::Detailed => 8 + 8 * layers,
+            // Up to seven unpack operations per layer need two event boundaries each.
+            Profiling::Detailed => 8 + 22 * layers,
         };
         let events = (0..n)
             .map(|_| {

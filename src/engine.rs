@@ -6,7 +6,7 @@ use crate::{
     cuda::{Cuda, CudaError, Sampler},
     generation::{self, Finish, Generation, GenerationError},
     kv::{Pool, Table},
-    model::{Config, KvLayout, Message, ModelError, Qwen2, Tokenizer, cache::BLOCK, render_chat},
+    model::{Config, KvLayout, Message, ModelError, Qwen2, Tokenizer, cache::BLOCK},
     request::{Request, RequestError, Ticket},
 };
 use crate::{
@@ -27,7 +27,7 @@ use std::{
 use tokio::sync::mpsc as channel;
 mod execution;
 mod pipeline;
-pub use execution::{ExecutionMetrics, ExecutionOptions, Profiling};
+pub use execution::{ExecutionMetrics, ExecutionOptions, OffloadConfig, OffloadPolicy, Profiling};
 mod speculation;
 pub use speculation::{SpeculationConfig, SpeculationMetrics};
 mod router;
@@ -56,7 +56,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
-            context: 4096,
+            context: KvLayout::DEFAULT_CONTEXT,
             max_active: 32,
             max_waiting: 128,
             max_waiting_tokens: 65536,
@@ -77,7 +77,7 @@ impl EngineConfig {
             || self.max_waiting == 0
             || self.max_waiting_tokens == 0
             || self.pages == Some(0)
-            || !(1..=KvLayout::MAX_CONTEXT).contains(&self.output_capacity)
+            || !(1..=KvLayout::MAX_GENERATED).contains(&self.output_capacity)
             || self.gap_target == Some(Duration::ZERO)
         {
             return Err(ModelError::Config("invalid scheduler bounds").into());
@@ -86,10 +86,33 @@ impl EngineConfig {
     }
 }
 
+#[derive(Default, Clone, Debug)]
+pub struct KvMetrics {
+    pub payload_bytes: usize,
+    pub scale_bytes: usize,
+    pub draft_bytes: usize,
+    pub page_bytes: usize,
+    pub host_capacity: usize,
+    pub host_used: usize,
+    pub pinned_bytes: usize,
+    pub inflight_pages: usize,
+    pub saved_requests: usize,
+    pub offloads: u64,
+    pub restores: u64,
+    pub offload_bytes: u64,
+    pub restore_bytes: u64,
+    /// Host time in submission and completion, excluding concurrent inference.
+    pub transfer_time: Duration,
+    pub transfer_failures: u64,
+    pub fallbacks: u64,
+    pub overlaps: u64,
+}
+
 /// Durations measure host delivery to the request channel. Timing distributions
 /// cover the most recent 1024 observations. Counters are lifetime totals.
 #[derive(Debug, Default, Clone)]
 pub struct Metrics {
+    pub kv: KvMetrics,
     pub execution: ExecutionMetrics,
     pub speculation: SpeculationMetrics,
     pub steps: u64,
@@ -247,6 +270,9 @@ impl Shared {
 #[derive(Clone)]
 pub struct Client(Arc<Shared>, Option<Arc<router::Routes>>);
 impl Client {
+    pub fn family(&self) -> crate::model::ModelFamily {
+        self.0.tokenizer.family()
+    }
     fn single(shared: Arc<Shared>) -> Self {
         Self(shared, None)
     }
@@ -268,7 +294,9 @@ impl Client {
         let arrival = Instant::now();
         config.validate(&self.0.legal)?;
         self.enqueue(
-            self.0.tokenizer.encode(&render_chat(messages)?)?,
+            self.0
+                .tokenizer
+                .encode(&self.0.tokenizer.render_chat(messages)?)?,
             config,
             None,
             arrival,
@@ -401,6 +429,8 @@ pub struct Engine<'gpu> {
     gpu: &'gpu Cuda,
     graphs: crate::cuda::Graphs,
     draft: Option<scheduler::Draft<'gpu>>,
+    // Transfer streams must drain before their device buffers are dropped.
+    stages: Vec<crate::cuda::Staging>,
     model: Qwen2<'gpu>,
     pipeline: Option<pipeline::Pipeline<'gpu>>,
     picker: Sampler,
@@ -442,14 +472,17 @@ impl<'gpu> Engine<'gpu> {
         split: Option<(&'gpu Cuda, crate::distributed::Partition)>,
     ) -> Result<Self, GenerationError> {
         cfg.check()?;
-        spec.check()?;
+        options.check(&spec)?;
         let scores = spec.scores(cfg);
         let (gpu, owner) = gpu.acquire(options.graphs)?;
         let config = Config::load(dir)?;
         let tokenizer = Tokenizer::load(dir, &config)?;
+        let metadata = config.clone();
         let primary = config.eos_token_id();
         let vocab = config.vocab_size();
         let settings = fs::read(dir.join("generation_config.json")).map_err(ModelError::Io)?;
+        // Check the embedding extent before allocating a mask from untrusted metadata.
+        crate::model::Checkpoint::open(dir, &config)?;
         let legal = tokenizer.legal_ids(vocab);
         let eos = generation::stop_ids(&settings, primary, &legal)?;
         let draft = if spec.model().is_some() {
@@ -468,7 +501,11 @@ impl<'gpu> Engine<'gpu> {
         } else {
             None
         };
-        let mut execution = ExecutionMetrics::default();
+        let mut execution = ExecutionMetrics {
+            precision: options.precision,
+            draft_precision: options.draft_precision,
+            ..Default::default()
+        };
         let (mut model, pages, pipeline) = if let Some((second, partition)) = split {
             let pages = partition.stages[0].pages;
             let (model, pipeline) = pipeline::Pipeline::load(
@@ -493,7 +530,7 @@ impl<'gpu> Engine<'gpu> {
             )?;
             (model, pages, None)
         };
-        let mut picker = Sampler::new(gpu, &legal, scores)?;
+        let mut picker = Sampler::new(gpu, &legal, scores, cfg.context)?;
         picker.compact(options.compact_sampling);
         let timeline = crate::cuda::Timeline::new(gpu, options.profile, model.layers())?;
         let words = Sampler::words(scores);
@@ -501,13 +538,35 @@ impl<'gpu> Engine<'gpu> {
         let mut scheduler = Scheduler::new(cfg, tokenizer, legal, eos, pages);
         scheduler.stats.speculation.draft_disabled = spec.model().is_some() && draft.is_none();
         scheduler.configure(spec);
+        scheduler.configure_cache(options, &metadata, pages)?;
+        let mut stages = Vec::new();
+        if options.offload.policy != OffloadPolicy::Off {
+            let budget = scheduler.stats.kv.host_capacity;
+            stages.push(crate::cuda::Staging::new(
+                gpu,
+                pages,
+                model.kv_page_bytes() / BLOCK,
+                budget,
+            )?);
+            if let Some(p) = pipeline.as_ref() {
+                stages.push(crate::cuda::Staging::new(
+                    p.second,
+                    pages,
+                    p.tail.kv_page_bytes() / BLOCK,
+                    budget,
+                )?);
+            }
+            scheduler.stats.kv.pinned_bytes = stages.iter().map(crate::cuda::Staging::bytes).sum();
+            execution.pinned_bytes += scheduler.stats.kv.pinned_bytes;
+        }
         scheduler.stats.execution = execution;
+        scheduler.stats.execution.account_weights(&model);
         scheduler.stats.execution.workspace_bytes +=
-            model.workspace_bytes + Sampler::bytes(vocab, scores);
+            model.workspace_bytes + picker.workspace_bytes();
         scheduler.stats.execution.pinned_bytes +=
             words * 4 + model.pinned_bytes() + picker.pinned_bytes();
         if let Some(d) = &draft {
-            d.account(&mut scheduler.stats, vocab);
+            d.account(&mut scheduler.stats);
         }
         let mut graphs = crate::cuda::Graphs::default();
         if owner.is_some() {
@@ -526,6 +585,7 @@ impl<'gpu> Engine<'gpu> {
             picker,
             pipeline,
             graphs,
+            stages,
             draft,
             scheduler,
             _capture_owner: owner,
@@ -568,9 +628,24 @@ impl<'gpu> Engine<'gpu> {
 
     /// Execute at most one packed step. False means the replica is idle.
     pub fn step(&mut self) -> Result<bool, GenerationError> {
-        let result = self
-            .scheduler
-            .drive_with(self.draft.as_mut(), |batch, out, mut flight| {
+        let start = Instant::now();
+        let prepared = if let Some(p) = self.pipeline.as_mut() {
+            self.scheduler.prepare(&mut scheduler::offload::Banks {
+                stages: &mut self.stages,
+                layers: &mut [self.model.kv(), p.tail.kv()],
+            })
+        } else {
+            self.scheduler.prepare(&mut scheduler::offload::Banks {
+                stages: &mut self.stages,
+                layers: &mut [self.model.kv()],
+            })
+        };
+        self.scheduler.stats.execution.planning += start.elapsed();
+        let result = self.scheduler.drive_with(
+            start,
+            prepared,
+            self.draft.as_mut(),
+            |batch, out, mut flight| {
                 let gpu = self.gpu;
                 self.timeline.mark(gpu, "start")?;
                 let (logits, replayed) = if let Some(pipeline) = self.pipeline.as_mut() {
@@ -584,6 +659,8 @@ impl<'gpu> Engine<'gpu> {
                     (logits, replayed)
                 } else {
                     let graph = self.graphs.find(batch);
+                    self.model
+                        .count_projections(batch.ids.len(), flight.metrics);
                     (
                         self.model.dispatch(batch, &self.timeline, graph)?,
                         graph.is_some(),
@@ -624,10 +701,14 @@ impl<'gpu> Engine<'gpu> {
                 }
                 self.timeline.collect(flight.metrics)?;
                 Ok(())
-            });
+            },
+        );
         if result.is_err() {
             // The scheduler has quarantined the pool. Settle pending draft,
             // stage and sampler work before releasing private stream buffers.
+            for stage in &self.stages {
+                let _ = stage.fence();
+            }
             let _ = self.gpu.stream().synchronize();
             if let Some(pipeline) = &self.pipeline {
                 let _ = pipeline.second.stream().synchronize();

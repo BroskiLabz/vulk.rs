@@ -11,6 +11,7 @@ use vulk::{
     cuda::TransferMode,
     distributed::{Parallelism, Placement, PlacementPlan},
     engine::{Deployment, EngineConfig, ExecutionOptions, Profiling, Routing, SpeculationConfig},
+    model::{KvPrecision, WeightPrecision},
     server,
 };
 
@@ -18,6 +19,9 @@ const USAGE: &str =
     "vulk-server --model DIR [--model-name NAME] [--host IP] [--port N] [--device N | --devices I,J]
     [--parallelism auto|single|data|pipeline] [--routing adaptive|round-robin|least-loaded]
     [--split-layer N] [--transfer auto|host|peer|nccl]
+    [--weight-precision fp16|int8|int4|packed-int8|packed-int4|mixed-int4-int8] [--quant-group-size 32|64|128]
+    [--draft-weight-precision fp16|int8|int4|packed-int8|packed-int4|mixed-int4-int8]
+    [--kv-precision fp16|int8] [--kv-offload off|always|auto] [--host-kv-mib N] [--pages N]
     [--context N] [--max-active N] [--max-batch-tokens N] [--max-waiting N]
     [--execution auto|direct] [--cuda-graphs on|off] [--overlap on|off]
     [--profile off|summary|detailed]
@@ -46,6 +50,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Box<
     let mut devices = None;
     let mut config = EngineConfig::default();
     let mut execution = ExecutionOptions::optimized();
+    let (mut precision, mut draft_precision, mut group) = (None, None, None);
+    let (mut policy, mut mib) = (None, None);
+    let mut kv = None;
     let mut graphs = None;
     let mut overlap = None;
     let mut strategy = None;
@@ -63,6 +70,15 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Box<
         }
         let val = args.next().ok_or(USAGE)?;
         match flag.as_str() {
+            "--pages" if config.pages.is_none() => config.pages = Some(val.parse()?),
+            "--kv-offload" if policy.is_none() => policy = Some(val.parse()?),
+            "--host-kv-mib" if mib.is_none() => mib = Some(val.parse::<usize>()?),
+            "--kv-precision" if kv.is_none() => kv = Some(val.parse()?),
+            "--weight-precision" if precision.is_none() => precision = Some(val.parse()?),
+            "--draft-weight-precision" if draft_precision.is_none() => {
+                draft_precision = Some(val.parse()?)
+            }
+            "--quant-group-size" if group.is_none() => group = Some(val.parse::<usize>()?),
             "--speculation" => strategy = Some(val),
             "--draft-model" if !val.is_empty() => model = Some(PathBuf::from(val)),
             "--max-draft-tokens" => width = Some(val.parse::<usize>()?),
@@ -136,7 +152,31 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Box<
         .ok_or("invalid model name")?;
     execution.graphs = graphs.unwrap_or(execution.graphs);
     execution.overlap = overlap.unwrap_or(execution.overlap);
+    execution.offload.policy = policy.unwrap_or_default();
+    execution.offload.host_bytes = mib
+        .unwrap_or_default()
+        .checked_mul(1 << 20)
+        .ok_or("host budget overflow")?;
+    execution.offload.bytes()?;
     execution.profile = profile;
+    execution.kv_precision = kv.unwrap_or_default();
+    execution.precision = precision.unwrap_or_default();
+    execution.draft_precision = draft_precision.unwrap_or_default();
+    if draft_precision.is_some() && model.is_none() {
+        return Err("draft precision requires --draft-model".into());
+    }
+    if let Some(group) = group {
+        if execution.precision == WeightPrecision::Fp16
+            && execution.draft_precision == WeightPrecision::Fp16
+        {
+            return Err("group size requires quantized weights".into());
+        }
+        for p in [&mut execution.precision, &mut execution.draft_precision] {
+            if *p != WeightPrecision::Fp16 {
+                *p = p.with_group(group)?;
+            }
+        }
+    }
     let speculation = match (strategy.as_deref().unwrap_or("off"), model, width) {
         ("off", None, None) => SpeculationConfig::Off,
         ("history", None, w) => SpeculationConfig::History {
@@ -194,12 +234,34 @@ async fn run() -> Result<(), Box<dyn Error>> {
     {
         return Err("invalid or missing VULK_API_KEY".into());
     }
+    if opts.execution.kv_precision == KvPrecision::Int8 {
+        tracing::warn!("INT8 KV storage is experimental and can reduce output quality.");
+    }
+    if opts.execution.precision != WeightPrecision::Fp16
+        || opts.execution.draft_precision != WeightPrecision::Fp16
+    {
+        tracing::warn!(
+            "Quantized weights are experimental. Target quantization can reduce output quality."
+        );
+    }
     let listener = TcpListener::bind(opts.addr).await?;
     let deployment = tokio::task::spawn_blocking(move || {
-        let plan=PlacementPlan::new(&opts.dir,opts.config,opts.execution,opts.speculation,opts.placement)?;
-        tracing::info!(topology=?plan.topology(),replicas=?plan.devices().collect::<Vec<_>>(),split=?plan.split_layer(),pages=?plan.pages(),routing=?opts.routing,"placement");
-        Deployment::launch(plan,opts.routing)
-    }).await??;
+        let plan = PlacementPlan::new(
+            &opts.dir,
+            opts.config,
+            opts.execution,
+            opts.speculation,
+            opts.placement,
+        )?;
+        tracing::info!(
+            topology=?plan.topology(), replicas=?plan.devices().collect::<Vec<_>>(),
+            split=?plan.split_layer(), pages=?plan.pages(), routing=?opts.routing,
+            precision=%opts.execution.precision, draft_precision=%opts.execution.draft_precision,
+            "placement"
+        );
+        Deployment::launch(plan, opts.routing)
+    })
+    .await??;
     let stopped = deployment.stopped();
     tracing::info!(address=%listener.local_addr()?,model=%opts.name,"ready");
     let result = server::serve(listener, deployment.client(), opts.name, key, async move {
@@ -227,7 +289,33 @@ async fn main() -> ExitCode {
 
 #[test]
 fn options_are_strict() {
+    for precision in ["int4", "int8", "packed-int4", "packed-int8"] {
+        let args = format!(
+            "--model m --weight-precision {precision} --kv-precision int8 --execution direct --quant-group-size 128 --speculation model --draft-model d --draft-weight-precision int8"
+        );
+        let opts = parse(args.split_whitespace().map(str::to_owned))
+            .unwrap()
+            .unwrap();
+        assert_eq!(opts.execution.precision.to_string(), precision);
+        assert_eq!(opts.execution.draft_precision.to_string(), "int8");
+        assert_eq!(opts.execution.kv_precision, KvPrecision::Int8);
+        assert!(!opts.execution.fused);
+    }
     for args in [
+        "--model m --kv-offload always",
+        "--model m --kv-offload always --host-kv-mib 18446744073709551615",
+        "--model m --kv-offload auto --host-kv-mib 0",
+        "--model m --kv-offload sometimes",
+        "--model m --host-kv-mib 512",
+        "--model m --kv-precision fp16 --kv-precision int8",
+        "--model m --kv-precision int4",
+        "--model m --weight-precision int4 --weight-precision fp16",
+        "--model m --weight-precision int8 --quant-group-size 48",
+        "--model m --weight-precision bf16",
+        "--model m --weight-precision int8-g64 --quant-group-size 32",
+        "--model m --speculation model --draft-model d --draft-weight-precision packed-int4-g32 --quant-group-size 64",
+        "--model m --draft-weight-precision int4",
+        "--model m --quant-group-size 128",
         "",
         "--other x",
         "--port",
@@ -259,6 +347,7 @@ fn options_are_strict() {
     assert!(parse(["--help".into()].into_iter()).unwrap().is_none());
     for extra in [
         "",
+        "--kv-offload auto --host-kv-mib 64 --pages 256",
         "--devices 0,1 --parallelism data --routing round-robin",
         "--devices 0,1 --routing least-loaded",
         "--devices 1,0 --parallelism pipeline --split-layer 17 --transfer host",

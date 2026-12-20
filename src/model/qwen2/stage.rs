@@ -23,26 +23,16 @@ impl Stage {
         let mut layout = Qwen2::pooled_layout(config, self.context, self.options)?;
         layout.layers = self.layers.len();
         layout.with_head = prefix;
-        layout.scores = self.capacities.1;
-        layout.size_pool(config, u64::MAX, Some(self.pages), self.capacities.0)?;
+        layout.pool_minimum(config, self.capacities, Some(self.pages))?;
         Ok(layout)
     }
 
     // Checkpoint::open enforces these shapes. Concatenating the projections
     // changes the number of allocations, never their total element count.
     pub(super) fn weight_bytes(&self, config: &Config) -> Result<u64, CudaError> {
-        let h = config.hidden_size() as u128;
-        let kv = (config.0.num_key_value_heads * config.head_dim()) as u128;
-        let m = config.0.intermediate_size as u128;
-        let matrices = h * (2 * h + 2 * kv + 3 * m);
-        let biases_and_norms = h + 2 * kv + 2 * h;
-        let tied = if self.layers.start == 0 {
-            h * (config.vocab_size() as u128 + 1)
-        } else {
-            0
-        };
-        let elements = (matrices + biases_and_norms) * self.layers.len() as u128 + tied;
-        (2 * elements).try_into().map_err(|_| CudaError::Layout)
+        WeightFootprint::new(config, self.layers.clone(), self.options.precision, false)
+            .map(|w| w.resident)
+            .map_err(|_| CudaError::Layout)
     }
 }
 

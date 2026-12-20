@@ -1,12 +1,21 @@
 //! Checked launches. All buffers belong to one stream and outputs are exclusive views.
 use super::*;
 use driver::CudaModule;
+#[path = "cache.rs"]
+mod cache;
+pub(crate) use cache::LayerKv;
 #[path = "packed.rs"]
 mod packed;
 pub(crate) use packed::DeviceBatch;
 
 pub(super) struct Kernels {
     qkv_store: CudaFunction,
+    qkv_store_int8: CudaFunction,
+    int8_attention: CudaFunction,
+    int8_half_attention: CudaFunction,
+    quantize_scatter: CudaFunction,
+    #[cfg(test)]
+    reconstruct: CudaFunction,
     gate_up: CudaFunction,
     residual_norm: CudaFunction,
     half_attention: CudaFunction,
@@ -24,6 +33,12 @@ impl Kernels {
     pub(super) fn load(module: &Arc<CudaModule>) -> Result<Self, CudaError> {
         Ok(Self {
             qkv_store: module.load_function("qkv_store")?,
+            qkv_store_int8: module.load_function("qkv_store_int8")?,
+            int8_attention: module.load_function("paged_gqa_int8")?,
+            int8_half_attention: module.load_function("paged_gqa_int8_half")?,
+            quantize_scatter: module.load_function("quantize_scatter_kv")?,
+            #[cfg(test)]
+            reconstruct: module.load_function("reconstruct_kv")?,
             gate_up: module.load_function("gate_up")?,
             residual_norm: module.load_function("residual_norm")?,
             half_attention: module.load_function("paged_gqa_half")?,
@@ -93,10 +108,10 @@ impl Cuda {
         plan: &DeviceAttention,
         start: usize,
         q: CudaView<'_, f16>,
-        k: &CudaSlice<f16>,
-        v: &CudaSlice<f16>,
+        cache: &LayerKv,
         mut out: CudaViewMut<'_, T>,
     ) -> Result<(), CudaError> {
+        cache.check(self, plan)?;
         let n = self.extent(&q)?;
         let width = plan.heads * plan.dim;
         if !n.is_multiple_of(width)
@@ -105,18 +120,19 @@ impl Cuda {
                 .checked_add((n / width) as usize)
                 .is_none_or(|end| end > plan.active)
             || !Arc::ptr_eq(plan.rows.stream(), &self.stream)
-            || self.extent(k)? as usize != plan.cache
-            || self.extent(v)? as usize != plan.cache
         {
             return Err(CudaError::Layout);
         }
         use std::any::TypeId;
-        let kernel = if TypeId::of::<T>() == TypeId::of::<f32>() {
-            &self.attention
-        } else if TypeId::of::<T>() == TypeId::of::<f16>() && plan.block == 16 {
-            &self.ops.half_attention
-        } else {
+        let half = TypeId::of::<T>() == TypeId::of::<f16>() && plan.block == 16;
+        if !half && TypeId::of::<T>() != TypeId::of::<f32>() {
             return Err(CudaError::Layout);
+        }
+        let kernel = match (cache, half) {
+            (LayerKv::Fp16 { .. }, false) => &self.attention,
+            (LayerKv::Fp16 { .. }, true) => &self.ops.half_attention,
+            (LayerKv::Int8 { .. }, false) => &self.ops.int8_attention,
+            (LayerKv::Int8 { .. }, true) => &self.ops.int8_half_attention,
         };
         // Each row is a pair of (table offset, inclusive absolute position).
         let rows = plan
@@ -131,11 +147,13 @@ impl Cuda {
         // SAFETY: pack validated these rows and cache extents. Each block has one
         // or eight whole warps, and dim is constrained to 64 or 128.
         unsafe {
-            self.stream
-                .launch_builder(kernel)
-                .arg(&q)
-                .arg(k)
-                .arg(v)
+            let mut launch = self.stream.launch_builder(kernel);
+            launch.arg(&q);
+            match cache {
+                LayerKv::Fp16 { k, v } => launch.arg(k).arg(v),
+                LayerKv::Int8 { k, v, ks, vs } => launch.arg(k).arg(v).arg(ks).arg(vs),
+            };
+            launch
                 .arg(&plan.pages)
                 .arg(&rows)
                 .arg(&plan.block)
@@ -413,12 +431,15 @@ mod tests {
             let mut data = make(len);
             // The last logical block maps to physical page zero. Only slot zero is live.
             data[dim..16 * dim].fill(f16::NAN);
-            let kv = s.clone_htod(&data)?;
+            let kv = LayerKv::Fp16 {
+                k: s.clone_htod(&data)?,
+                v: s.clone_htod(&data)?,
+            };
             let mut out = s.alloc_zeros::<f32>(width)?;
-            gpu.attention_into(&plan, end, q.as_view(), &kv, &kv, out.as_view_mut())?;
+            gpu.attention_into(&plan, end, q.as_view(), &kv, out.as_view_mut())?;
             let actual = s.clone_dtoh(&out)?;
             let mut tiled = s.alloc_zeros::<f16>(width)?;
-            gpu.attention_into(&plan, end, q.as_view(), &kv, &kv, tiled.as_view_mut())?;
+            gpu.attention_into(&plan, end, q.as_view(), &kv, tiled.as_view_mut())?;
             let halves = s.clone_dtoh(&tiled)?;
             s.synchronize()?;
             assert!(actual.iter().map(|&x| f16::from_f32(x)).eq(halves));
@@ -436,7 +457,7 @@ mod tests {
             }
             for start in [end + 1, usize::MAX] {
                 assert!(
-                    gpu.attention_into(&plan, start, q.as_view(), &kv, &kv, out.as_view_mut())
+                    gpu.attention_into(&plan, start, q.as_view(), &kv, out.as_view_mut())
                         .is_err()
                 );
             }

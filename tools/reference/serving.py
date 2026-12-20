@@ -17,6 +17,7 @@ CHAT = "/v1/chat/completions"
 RAW = "/v1/completions"
 PROMPT = "Count from 1 to 10, separated by commas."
 TEXT = "1, 2, 3, 4, "
+LIMITS = (1, 4, 8, 12)
 KEY = secrets.token_hex(32)
 
 
@@ -27,6 +28,11 @@ def percentile(values):
 class Server:
     def __init__(self, model):
         self.model = model
+        self.precision = os.getenv("VULK_WEIGHT_PRECISION", "fp16")
+        self.kv = os.getenv("VULK_KV_PRECISION", "fp16")
+        self.offload = os.getenv("VULK_KV_OFFLOAD", "off")
+        self.draft = os.getenv("VULK_DRAFT_WEIGHT_PRECISION")
+        self.expected = {n: TEXT[:n] for n in LIMITS}
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
@@ -36,9 +42,11 @@ class Server:
             "max_tokens": 12,
         }
 
-    def request(self, path, data=None, expected=200, key=KEY, disconnect=False):
+    def request(
+        self, path, data=None, expected=200, key=KEY, disconnect=False, timeout=90
+    ):
         start = time.monotonic()
-        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=90)
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
         try:
             if data is None:
@@ -116,10 +124,24 @@ class Server:
             (self.base | {"prompt": "x" * (1 << 20)}, 413),
         ]:
             assert "error" in self.request(CHAT, data, status)
-        self.compare(CHAT, self.base, TEXT)
-        self.compare(CHAT, self.base | {"stop": ", 2", "logprobs": True}, "1")
-        self.compare(CHAT, self.base | {"stop": ["1, ", "other"]}, "")
-        self.compare(CHAT, self.base | {"banned_tokens": [16]}, forbidden="1")
+        # Retain the fixed Qwen FP16 oracle. Other deployments can legitimately
+        # use different tokens. Compare each burst with isolated requests.
+        if self.precision != "fp16" or self.model == "SmolLM2" or self.kv != "fp16":
+            for n in LIMITS:
+                probe = self.request(CHAT, self.base | {"max_tokens": n})
+                self.expected[n] = probe["choices"][0]["message"]["content"]
+                assert self.expected[n] and 0 < probe["usage"]["completion_tokens"] <= n
+        text = self.expected[12]
+        self.compare(CHAT, self.base, text)
+        first = self.expected[1]
+        assert text.startswith(first) and len(text) > len(first)
+        stop = text[len(first) : len(first) + 3]
+        self.compare(
+            CHAT, self.base | {"stop": stop, "logprobs": True}, text.split(stop)[0]
+        )
+        self.compare(CHAT, self.base | {"stop": [text[:3], "other"]}, "")
+        one = 33 if self.model == "SmolLM2" else 16
+        self.compare(CHAT, self.base | {"banned_tokens": [one]}, forbidden="1")
         sample = {
             "seed": 42,
             "temperature": 0.85,
@@ -141,9 +163,11 @@ class Server:
         for _ in range(5):
             for mode in ("json", "sse"):
                 self.burst(mode)
+        if self.offload != "off":
+            self.pressure()
         self.cancel_and_drain()
         before = self.metrics()["vulk_completed_total"]
-        self.compare(CHAT, self.base, TEXT)
+        self.compare(CHAT, self.base, text)
         # Both terminal responses can arrive before their owner snapshot.
         for _ in range(100):
             m = self.metrics()
@@ -157,6 +181,12 @@ class Server:
             == m["vulk_steps_total"]
         )
         assert not m["vulk_pages_live"] and not m["vulk_pages_reserved"]
+        assert not m["vulk_kv_host_used_bytes"] and not m["vulk_kv_inflight_pages"]
+        assert (m["vulk_kv_scale_bytes"] > 0) == (self.kv == "int8")
+        if self.offload != "off":
+            assert m["vulk_kv_restores_total"] > 0
+            assert not m["vulk_kv_offload_failures_total"]
+            assert m["vulk_kv_host_capacity_bytes"] == 64 << 20
         assert not m["vulk_draft_pages_live"]
         layout = os.getenv("VULK_PARALLELISM", "single")
         owners = 2 if layout == "data" else 1
@@ -176,6 +206,21 @@ class Server:
         if os.getenv("VULK_SPECULATION") == "model":
             assert m["vulk_draft_model_total"] and m["vulk_draft_proposed_total"]
         assert m["vulk_pinned_host_bytes"] > 0 and m["vulk_workspace_bytes"] > 0
+        (info,) = [key for key in m if key.startswith("vulk_model_info{")]
+        assert f'precision="{self.precision}"' in info
+        if self.draft and os.getenv("VULK_SPECULATION") == "model":
+            assert f'draft="{self.draft}"' in info
+        assert m["vulk_model_weight_bytes"] > 0
+        if self.precision != "fp16" or (
+            self.draft and self.draft != "fp16" and m["vulk_draft_pages"]
+        ):
+            assert m["vulk_quantization_scale_bytes"] > 0
+            assert m["vulk_quantization_workspace_bytes"] > 0
+            assert m["vulk_quantized_projections_total"] > 0
+        else:
+            assert not m["vulk_quantization_scale_bytes"]
+            assert not m["vulk_quantization_workspace_bytes"]
+            assert not m["vulk_quantized_projections_total"]
         if os.getenv("VULK_EXECUTION", "auto") == "auto":
             assert m["vulk_graph_replays_total"]
             if os.getenv("VULK_SPECULATION", "off") == "off":
@@ -203,6 +248,28 @@ class Server:
         assert not m["vulk_pages_reserved"] and not m["vulk_failed_total"]
         assert not m["vulk_draft_pages_live"]
 
+    def pressure(self):
+        # Five four-page prompts fill the pool. The pending token needs a fifth page.
+        body = {
+            "model": self.model,
+            # A large greedy margin keeps the oracle stable across arrival schedules.
+            "prompt": " 1, 2, 3, 4," * 5 + " 1, ",
+            "max_tokens": 8,
+            "banned_tokens": [151643, 151645],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        barrier = threading.Barrier(8, timeout=30)
+
+        def one(_):
+            barrier.wait()
+            return self.request(RAW, body)[:3]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            answers = list(pool.map(one, range(8)))
+        usage = {"prompt_tokens": 64, "completion_tokens": 8, "total_tokens": 72}
+        assert answers == [("2, 3, 4,", "length", usage)] * 8, answers
+
     def soak(self, pid, seconds):
         def rss_kib():
             for line in Path(f"/proc/{pid}/status").read_text().splitlines():
@@ -214,7 +281,9 @@ class Server:
         baseline = peak = rss_kib()
         rounds = 0
         while time.monotonic() - start < seconds:
-            self.compare(CHAT, self.base, TEXT)
+            self.compare(CHAT, self.base, self.expected[12])
+            if self.offload != "off":
+                self.pressure()
             self.cancel_and_drain()
             self.request("/ready")
             peak = max(peak, rss_kib())
@@ -230,6 +299,19 @@ class Server:
             f"HTTP soak {time.monotonic() - start:.1f}s {rounds} rounds, RSS KiB {baseline} -> {rss_kib()} peak {peak}",
             flush=True,
         )
+        if self.offload != "off":
+            assert (
+                not m["vulk_kv_offload_failures_total"]
+                and not m["vulk_kv_host_used_bytes"]
+            )
+            assert m["vulk_kv_restores_total"] > 0
+            print(
+                "restores",
+                m["vulk_kv_restores_total"],
+                "cancelled",
+                m["vulk_cancelled_total"],
+                flush=True,
+            )
         assert peak <= baseline + 64 * 1024, "post-warmup server RSS grew over 64 MiB"
 
     def compare(self, path, data, expected=None, forbidden=None):
@@ -266,30 +348,44 @@ class Server:
         barrier = threading.Barrier(32, action=start_clock, timeout=30)
 
         def one(i):
-            n = [1, 4, 8, 12][i % 4]
+            n = LIMITS[i % len(LIMITS)]
             body = self.base | {"max_tokens": n, "stream": mode == "sse"}
+            if mode == "sse":
+                body["stream_options"] = {"include_usage": True}
             barrier.wait()
             data = self.request(CHAT, body)
             if mode == "sse":
-                assert data[0] == TEXT[:n]
-                return data[3]
-            assert data["choices"][0]["message"]["content"] == TEXT[:n]
-            return []
+                assert data[0] == self.expected[n], (n, data[0], self.expected[n])
+                return data[3], data[2]["completion_tokens"]
+            assert data["choices"][0]["message"]["content"] == self.expected[n]
+            return [], data["usage"]["completion_tokens"]
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
             tasks = [pool.submit(one, i) for i in range(32)]
-            batches = [t.result() for t in tasks]
+            batches, counts = zip(*(t.result() for t in tasks))
             duration = time.monotonic() - start
         timing = ""
         if mode == "sse":
             gaps = [b - a for times in batches for a, b in itertools.pairwise(times)]
-            timing = f"client first p95 {percentile([v[0] for v in batches])}ms gap p95 {percentile(gaps)}ms"
-        print(self.model, mode, f"{200 / duration:.1f} IDs/s", timing, flush=True)
+            timing = f"client first p95 {percentile([v[0] for v in batches])}ms"
+            if gaps:
+                timing += f" gap p95 {percentile(gaps)}ms"
+        print(
+            self.model, mode, f"{sum(counts) / duration:.1f} IDs/s", timing, flush=True
+        )
 
     def run(self):
         mode = os.getenv("VULK_EXECUTION", "auto")
         strategy = os.getenv("VULK_SPECULATION", "off")
-        print(self.model, "execution", mode, "speculation", strategy, flush=True)
+        print(
+            self.model,
+            self.precision,
+            "execution",
+            mode,
+            "speculation",
+            strategy,
+            flush=True,
+        )
         args = [
             "target/release/vulk-server",
             "--model",
@@ -301,6 +397,20 @@ class Server:
             "--execution",
             mode,
         ]
+        args += ["--kv-precision", self.kv]
+        if self.offload != "off":
+            args += [
+                "--kv-offload",
+                self.offload,
+                "--pages",
+                "20",
+                "--host-kv-mib",
+                "64",
+            ]
+        if "VULK_WEIGHT_PRECISION" in os.environ:
+            args += ["--weight-precision", self.precision]
+        if self.draft is not None:
+            args += ["--draft-weight-precision", self.draft]
         layout = os.getenv("VULK_PARALLELISM", "single")
         args += [
             "--parallelism",
@@ -318,7 +428,8 @@ class Server:
                 for _ in range(900):
                     assert p.poll() is None, "worker exited during startup"
                     try:
-                        self.request("/ready")
+                        # The socket is bound before on-load packing and replica startup.
+                        self.request("/ready", timeout=300)
                         break
                     except ConnectionRefusedError:
                         time.sleep(0.1)
@@ -326,7 +437,7 @@ class Server:
                     raise TimeoutError("server startup")
                 self.check()
                 seconds = int(os.getenv("VULK_HTTP_SOAK_SECONDS", "0"))
-                if self.model == "0.5B" and seconds > 0:
+                if self.model == os.getenv("VULK_HTTP_MODEL", "0.5B") and seconds > 0:
                     self.soak(p.pid, seconds)
             finally:
                 p.terminate()
@@ -338,5 +449,6 @@ class Server:
 
 
 if __name__ == "__main__":
-    for size in ("0.5B", "3B"):
+    selected = os.getenv("VULK_HTTP_MODEL")
+    for size in [selected] if selected else ("0.5B", "3B"):
         Server(size).run()

@@ -71,6 +71,10 @@ impl Table {
     pub fn cached(&self) -> usize {
         self.indexed * BLOCK
     }
+    #[cfg(feature = "cuda")]
+    pub fn generations(&self) -> impl Iterator<Item = u64> + '_ {
+        self.pages.iter().map(|p| p.generation)
+    }
     pub fn indices(&self) -> impl Iterator<Item = u32> + '_ {
         self.pages.iter().map(|p| p.index)
     }
@@ -124,7 +128,12 @@ impl Pool {
         }
     }
 
-    fn available(&self) -> usize {
+    #[cfg(feature = "cuda")]
+    pub fn charged(&self, t: &Table) -> usize {
+        t.pages.len() + t.promised
+    }
+
+    pub fn available(&self) -> usize {
         self.free.len() + self.idle - self.promised
     }
 
@@ -169,6 +178,16 @@ impl Pool {
         self.promised += need;
         t.promised += need;
         true
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn private(&self, t: &Table, valid: usize) -> bool {
+        valid > 0
+            && t.pages.len() == valid.div_ceil(BLOCK)
+            && t.pages.iter().all(|p| {
+                let m = &self.meta[p.index as usize];
+                m.users == 1 && m.key.is_none() && m.generation == p.generation
+            })
     }
 
     pub fn exclusive(&self, t: &Table) -> usize {

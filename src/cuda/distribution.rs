@@ -1,8 +1,12 @@
 use super::*;
-use crate::sampling::{Alternative, GenerationConfig, MAX_BANNED, MAX_TOP, TokenLogprob};
+use crate::model::KvLayout;
+use crate::sampling::{
+    Alternative, GenerationConfig, MAX_BANNED, MAX_TOP, TokenLogprob, history_fits,
+};
 const PARAMS: usize = 12;
 const WORDS: usize = 2 * (1 + MAX_TOP);
-const HISTORY: usize = crate::model::KvLayout::MAX_CONTEXT + MAX_BANNED;
+// token_counts packs the prompt and banned flags above the generated count.
+const _: () = assert!(KvLayout::MAX_GENERATED <= u16::MAX as usize);
 
 pub(super) struct Kernels {
     greedy_tiles: CudaFunction,
@@ -181,6 +185,7 @@ impl Distributions {
 
 pub(crate) struct Sampler {
     greedy: Greedy,
+    context: usize,
     input: timing::Upload,
     params: CudaSlice<u32>,
     history: CudaSlice<u32>,
@@ -192,21 +197,30 @@ pub(crate) struct Sampler {
     compact: bool,
 }
 impl Sampler {
-    pub fn bytes(vocab: usize, n: usize) -> u64 {
-        (vocab + n * (20 * vocab.next_multiple_of(256) + 4 * (PARAMS + HISTORY + WORDS + 2))) as u64
+    pub fn bytes(vocab: usize, n: usize, context: usize) -> u64 {
+        let words = PARAMS + context + MAX_BANNED + WORDS + 2;
+        vocab as u64 + n as u64 * (20 * vocab.next_multiple_of(256) as u64 + 4 * words as u64)
     }
-    pub fn new(gpu: &Cuda, legal: &[u8], n: usize) -> Result<Self, CudaError> {
+    pub fn workspace_bytes(&self) -> u64 {
+        Self::bytes(self.greedy.legal.len(), self.bad.len(), self.context)
+    }
+    pub fn new(gpu: &Cuda, legal: &[u8], n: usize, context: usize) -> Result<Self, CudaError> {
+        if !(1..=KvLayout::MAX_CONTEXT).contains(&context) {
+            return Err(CudaError::Layout);
+        }
         let greedy = Greedy::with_capacity(gpu, legal, n)?;
         let len = legal.len().next_multiple_of(256) * n;
         if len > u32::MAX as usize / 2 {
             return Err(CudaError::Layout);
         }
         let s = &gpu.stream;
+        let history = n * (context + MAX_BANNED);
         Ok(Self {
             greedy,
-            input: timing::Upload::new(gpu, n * (HISTORY + PARAMS))?,
+            context,
+            input: timing::Upload::new(gpu, history + n * PARAMS)?,
             params: s.alloc_zeros(n * PARAMS)?,
-            history: s.alloc_zeros(n * HISTORY)?,
+            history: s.alloc_zeros(history)?,
             counts: s.alloc_zeros(len)?,
             bad: s.alloc_zeros(n)?,
             a: s.alloc_zeros(len)?,
@@ -264,13 +278,7 @@ impl Sampler {
             || stride > WORDS
             || rows.history.len() > self.history.len()
             || rows.history.iter().any(|&id| id as usize >= v)
-            || rows.params.as_chunks::<PARAMS>().0.iter().any(|p| {
-                p[1] == 0
-                    || (p[7] != 0 && 2 * (1 + p[7] as usize) > stride)
-                    || p[1] as usize > v
-                    || p[7] as usize > MAX_TOP
-                    || p[8..].iter().map(|&x| x as usize).sum::<usize>() > rows.history.len()
-            })
+            || !rows.valid_params(v, stride, self.context)
         {
             return Err(CudaError::Layout);
         }
@@ -368,6 +376,18 @@ impl Sampler {
 }
 
 impl SamplingRows {
+    fn valid_params(&self, vocab: usize, stride: usize, context: usize) -> bool {
+        self.params.as_chunks::<PARAMS>().0.iter().all(|p| {
+            let top = p[7] as usize;
+            (1..=vocab).contains(&(p[1] as usize))
+                && top <= MAX_TOP
+                && (top == 0 || 2 * (1 + top) <= stride)
+                && history_fits(p[9] as usize, p[10] as usize, context)
+                && p[11] as usize <= MAX_BANNED
+                && p[8..].iter().map(|&x| u64::from(x)).sum::<u64>() <= self.history.len() as u64
+        })
+    }
+
     fn stride(&self) -> usize {
         self.params
             .as_chunks::<PARAMS>()
@@ -427,7 +447,7 @@ fn distribution_parity() -> Result<(), CudaError> {
     for v in [3, 257, 151936] {
         let mut legal = vec![1; v];
         legal[0] = 0;
-        let mut sampler = Sampler::new(&gpu, &legal, 6)?;
+        let mut sampler = Sampler::new(&gpu, &legal, 6, KvLayout::DEFAULT_CONTEXT)?;
         sampler.compact(true);
         let mut rows = SamplingRows::default();
         let mut logits = Vec::new();
@@ -534,7 +554,7 @@ fn torch_parity() -> Result<(), Box<dyn std::error::Error>> {
         &f.options, &f.logits, &f.legal, &f.prompt, &f.output, f.draw,
     )?);
     let gpu = Cuda::new(0)?;
-    let mut sampler = Sampler::new(&gpu, &f.legal, 1)?;
+    let mut sampler = Sampler::new(&gpu, &f.legal, 1, KvLayout::DEFAULT_CONTEXT)?;
     let device = gpu
         .stream
         .clone_htod(&f.logits.into_iter().map(f16::from_f32).collect::<Vec<_>>())?;
@@ -554,7 +574,7 @@ fn compact_selection_handles_tails_masks_ties_and_invalid_rows() -> Result<(), C
     for v in [3, 255, 256, 257, 151936] {
         let mut legal = vec![1; v];
         legal[0] = 0;
-        let mut sampler = Sampler::new(&gpu, &legal, 4)?;
+        let mut sampler = Sampler::new(&gpu, &legal, 4, KvLayout::DEFAULT_CONTEXT)?;
         sampler.compact(true);
         let mut data = vec![f16::NEG_ONE; 4 * v];
         data[0] = f16::NAN;
@@ -599,6 +619,62 @@ fn compact_selection_handles_tails_masks_ties_and_invalid_rows() -> Result<(), C
 }
 
 #[test]
+fn sampler_history_scales_with_context_per_score_row() {
+    let bytes = |context| Sampler::bytes(257, 9, context);
+    assert_eq!(bytes(32768) - bytes(4096), 9 * 4 * (32768 - 4096));
+    assert_eq!(bytes(4097) - bytes(4096), 9 * 4);
+}
+
+#[cfg(test)]
+fn speculative_penalty_rows() -> SamplingRows {
+    let config = GenerationConfig {
+        max_new_tokens: 4096,
+        repetition_penalty: 2.,
+        frequency_penalty: 1.,
+        banned_tokens: vec![3; MAX_BANNED],
+        ..Default::default()
+    };
+    let mut rows = SamplingRows::default();
+    let prompt = vec![1; 32768 - 4096];
+    let output = vec![0; 4096 - 8];
+    for offset in 0..=8 {
+        rows.push_prefix(&config, &prompt, &output, &[0; 8][..offset], 0., 4);
+    }
+    rows
+}
+
+#[test]
+fn speculative_penalties_bound_each_row_including_the_prefix() {
+    let mut rows = speculative_penalty_rows();
+    assert!(rows.valid_params(4, WORDS, 32768));
+    assert!(!rows.valid_params(4, WORDS, 32767));
+    let config = GenerationConfig {
+        frequency_penalty: 1.,
+        ..Default::default()
+    };
+    rows.push_prefix(&config, &[1], &[0; 4096], &[0], 0., 4);
+    assert!(!rows.valid_params(4, WORDS, 32768));
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn long_history_penalties_keep_counts_separate_from_flags() -> Result<(), CudaError> {
+    let gpu = Cuda::new(0)?;
+    let mut sampler = Sampler::new(&gpu, &[1; 4], 9, 32768)?;
+    assert_eq!(
+        sampler.pinned_bytes(),
+        4 * 9 * (PARAMS + 32768 + MAX_BANNED)
+    );
+    let mut rows = speculative_penalty_rows();
+    let scores = [8192., 4., 3., 100.].map(f16::from_f32).repeat(9);
+    let device = gpu.stream.clone_htod(&scores)?;
+    let mut ids = [0; 9];
+    sampler.select(&gpu, device.as_view(), &mut rows, &mut ids)?;
+    assert_eq!(ids, [0, 0, 0, 0, 0, 0, 2, 2, 2]);
+    Ok(())
+}
+
+#[test]
 fn malformed_scoring_metadata_is_rejected() {
     let mut rows = SamplingRows::default();
     rows.push(
@@ -624,7 +700,7 @@ fn malformed_scoring_metadata_is_rejected() {
 #[ignore = "requires CUDA"]
 fn sampled_correction_uses_the_target_score_and_residual_support() -> Result<(), CudaError> {
     let gpu = Cuda::new(0)?;
-    let mut sampler = Sampler::new(&gpu, &[1, 1, 1], 3)?;
+    let mut sampler = Sampler::new(&gpu, &[1, 1, 1], 3, KvLayout::DEFAULT_CONTEXT)?;
     sampler.compact(true);
     let mut q = Distributions::new(&gpu, 3, 3)?;
     let cfg = GenerationConfig {
@@ -665,7 +741,7 @@ fn sampled_correction_uses_the_target_score_and_residual_support() -> Result<(),
 fn sampled_frequency_matches_filtered_target() -> Result<(), CudaError> {
     const N: usize = 64;
     let gpu = Cuda::new(0)?;
-    let mut picker = Sampler::new(&gpu, &[1; 4], N)?;
+    let mut picker = Sampler::new(&gpu, &[1; 4], N, KvLayout::DEFAULT_CONTEXT)?;
     picker.compact(true);
     let mut q = Distributions::new(&gpu, 4, N)?;
     let config = GenerationConfig {

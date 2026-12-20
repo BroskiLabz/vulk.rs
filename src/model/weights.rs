@@ -1,3 +1,4 @@
+mod artifact;
 use super::{Config, ModelError as Error};
 use half::{bf16, f16};
 use safetensors::tensor::{Dtype, Metadata, TensorInfo};
@@ -47,6 +48,13 @@ fn unique<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d.deserialize_map(Entries(std::marker::PhantomData))
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Entry {
+    Tensor(TensorInfo),
+    Metadata(#[serde(deserialize_with = "unique")] BTreeMap<String, String>),
+}
+
 fn header(file: &mut impl Read, length: u64) -> Result<(u64, Metadata), Error> {
     let mut size = [0; 8];
     file.read_exact(&mut size)?;
@@ -57,16 +65,17 @@ fn header(file: &mut impl Read, length: u64) -> Result<(u64, Metadata), Error> {
     let mut bytes = vec![0; n as usize];
     file.read_exact(&mut bytes)?;
     let mut parser = serde_json::Deserializer::from_slice(&bytes);
-    let mut tensors: BTreeMap<String, serde_json::Value> = unique(&mut parser)?;
+    let tensors: BTreeMap<String, Entry> = unique(&mut parser)?;
     parser.end()?;
-    let meta = tensors
-        .remove("__metadata__")
-        .map(serde_json::from_value)
-        .transpose()?;
-    let mut entries = tensors
-        .into_iter()
-        .map(|(name, value)| serde_json::from_value::<TensorInfo>(value).map(|info| (name, info)))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut meta = None;
+    let mut entries = Vec::new();
+    for (name, entry) in tensors {
+        match entry {
+            Entry::Metadata(m) if name == "__metadata__" => meta = Some(m.into_iter().collect()),
+            Entry::Tensor(t) if name != "__metadata__" => entries.push((name, t)),
+            _ => return Err(Error::Weights(format!("invalid tensor header for {name}"))),
+        }
+    }
     entries.sort_unstable_by_key(|(_, info)| info.data_offsets);
     let metadata = Metadata::new(meta, entries)?;
     if metadata.data_len() as u64 != length - 8 - n || metadata.data_len() == 0 {
@@ -79,6 +88,7 @@ struct Location {
     shard: usize,
     offset: u64,
     elements: usize,
+    width: usize,
 }
 
 /// Holds the same file handles used for validation. Load one tensor at a time.
@@ -86,6 +96,7 @@ pub struct Checkpoint {
     shards: Vec<File>,
     tensors: BTreeMap<String, Location>,
     bytes: u64,
+    artifact: Option<artifact::Artifact>,
 }
 
 impl Checkpoint {
@@ -134,6 +145,7 @@ impl Checkpoint {
                     shard: shards.len(),
                     offset: base + lo as u64,
                     elements: (hi - lo) / 2,
+                    width: info.shape.last().copied().unwrap_or(0),
                 };
                 if info.dtype != Dtype::BF16
                     || !valid_shape(config, &name, &info.shape)
@@ -147,11 +159,11 @@ impl Checkpoint {
             }
             shards.push(file);
         }
-        // Each layer has 7 matrices, 3 QKV biases and 2 RMS norms. The LM head is tied.
+        // Seven matrices, two RMS norms and optional QKV biases. The head is tied.
         if config
             .0
             .num_hidden_layers
-            .checked_mul(12)
+            .checked_mul(if config.attention_bias() { 12 } else { 9 })
             .and_then(|n| n.checked_add(2))
             != Some(tensors.len())
             || index.is_some_and(|idx| {
@@ -166,6 +178,7 @@ impl Checkpoint {
             shards,
             tensors,
             bytes: total,
+            artifact: None,
         })
     }
 
@@ -179,6 +192,11 @@ impl Checkpoint {
     }
 
     pub fn load(&mut self, name: &str) -> Result<Vec<f16>, Error> {
+        if let Some(pack) = &mut self.artifact
+            && pack.folded_norm(name)
+        {
+            return pack.halves(name);
+        }
         let loc = self
             .tensors
             .get(name)
@@ -232,10 +250,11 @@ fn valid_shape(config: &Config, name: &str, shape: &[usize]) -> bool {
         return false;
     }
     match key {
-        "input_layernorm.weight" | "post_attention_layernorm.weight" | "self_attn.q_proj.bias" => {
-            shape == [h]
+        "input_layernorm.weight" | "post_attention_layernorm.weight" => shape == [h],
+        "self_attn.q_proj.bias" => config.attention_bias() && shape == [h],
+        "self_attn.k_proj.bias" | "self_attn.v_proj.bias" => {
+            config.attention_bias() && shape == [kv]
         }
-        "self_attn.k_proj.bias" | "self_attn.v_proj.bias" => shape == [kv],
         "self_attn.q_proj.weight" | "self_attn.o_proj.weight" => shape == [h, h],
         "self_attn.k_proj.weight" | "self_attn.v_proj.weight" => shape == [kv, h],
         "mlp.gate_proj.weight" | "mlp.up_proj.weight" => shape == [m, h],

@@ -1,5 +1,6 @@
-//! The initial backend supports dense Qwen2.5 checkpoints with tied embeddings.
+//! Dense Qwen2.5 and SmolLM2 decoders with tied embeddings.
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 use thiserror::Error;
 use tokenizers::{DecodeOptions, EncodeOptions};
@@ -10,7 +11,7 @@ pub enum ModelError {
     Io(#[from] std::io::Error),
     #[error("invalid model metadata: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("unsupported Qwen configuration: {0}")]
+    #[error("unsupported model configuration: {0}")]
     Config(&'static str),
     #[error("tokenizer: {0}")]
     Tokenizer(#[from] tokenizers::Error),
@@ -27,7 +28,15 @@ struct Parameters {
     hidden_act: String,
     torch_dtype: String,
     tie_word_embeddings: bool,
-    use_sliding_window: bool,
+    use_sliding_window: Option<bool>,
+    attention_bias: Option<bool>,
+    #[serde(default)]
+    mlp_bias: bool,
+    #[serde(default)]
+    rope_interleaved: bool,
+    rope_scaling: Option<serde::de::IgnoredAny>,
+    quantization_config: Option<serde::de::IgnoredAny>,
+    head_dim: Option<usize>,
     hidden_size: usize,
     intermediate_size: usize,
     num_hidden_layers: usize,
@@ -41,8 +50,14 @@ struct Parameters {
     bos_token_id: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelFamily {
+    Qwen2,
+    SmolLm2,
+}
+
 #[derive(Debug, Clone)]
-pub struct Config(Parameters);
+pub struct Config(Parameters, ModelFamily, [u8; 32]);
 
 impl Config {
     pub fn load(dir: &Path) -> Result<Self, ModelError> {
@@ -51,21 +66,47 @@ impl Config {
 
     pub fn parse(json: &[u8]) -> Result<Self, ModelError> {
         let p: Parameters = serde_json::from_slice(json)?;
-        if p.architectures != ["Qwen2ForCausalLM"]
-            || p.model_type != "qwen2"
-            || p.hidden_act != "silu"
+        // The Llama architecture label alone does not determine the chat template
+        // or even the projection layout. Accept the tested SmolLM2-135M profile.
+        let family = match p.model_type.as_str() {
+            "qwen2"
+                if p.architectures == ["Qwen2ForCausalLM"]
+                    && p.use_sliding_window == Some(false)
+                    && p.attention_bias != Some(false) =>
+            {
+                ModelFamily::Qwen2
+            }
+            "llama"
+                if p.architectures == ["LlamaForCausalLM"]
+                    && p.use_sliding_window != Some(true)
+                    && p.attention_bias == Some(false)
+                    && (p.hidden_size, p.intermediate_size, p.num_hidden_layers)
+                        == (576, 1536, 30)
+                    && (p.num_attention_heads, p.num_key_value_heads) == (9, 3)
+                    && (p.vocab_size, p.bos_token_id, p.eos_token_id) == (49152, 1, 2) =>
+            {
+                ModelFamily::SmolLm2
+            }
+            _ => return Err(ModelError::Config("architecture or attention layout")),
+        };
+        if p.hidden_act != "silu"
             || p.torch_dtype != "bfloat16"
             || !p.tie_word_embeddings
-            || p.use_sliding_window
+            || p.mlp_bias
+            || p.rope_interleaved
+            || p.rope_scaling.is_some()
+            || p.quantization_config.is_some()
         {
             return Err(ModelError::Config(
-                "architecture, activation, dtype or cache layout",
+                "activation, weight format or rotary layout",
             ));
         }
         if p.num_key_value_heads == 0
             || p.num_attention_heads == 0
             || !p.num_attention_heads.is_multiple_of(p.num_key_value_heads)
             || !p.hidden_size.is_multiple_of(p.num_attention_heads)
+            || p.head_dim
+                .is_some_and(|d| d != p.hidden_size / p.num_attention_heads)
             || !matches!(p.hidden_size / p.num_attention_heads, 64 | 128)
         {
             return Err(ModelError::Config(
@@ -75,6 +116,7 @@ impl Config {
         if p.num_hidden_layers == 0
             || p.intermediate_size == 0
             || p.max_position_embeddings == 0
+            || p.vocab_size > i32::MAX as usize
             || p.bos_token_id as usize >= p.vocab_size
             || p.eos_token_id as usize >= p.vocab_size
             || !p.rms_norm_eps.is_finite()
@@ -90,9 +132,31 @@ impl Config {
                 "dimensions, special token IDs, epsilon or RoPE",
             ));
         }
-        Ok(Self(p))
+        // Bind sidecars to the exact configuration parsed, even if the file changes later.
+        Ok(Self(p, family, Sha256::digest(json).into()))
     }
 
+    pub fn family(&self) -> ModelFamily {
+        self.1
+    }
+    pub fn attention_bias(&self) -> bool {
+        self.family() == ModelFamily::Qwen2
+    }
+    pub fn intermediate_size(&self) -> usize {
+        self.0.intermediate_size
+    }
+    pub fn num_attention_heads(&self) -> usize {
+        self.0.num_attention_heads
+    }
+    pub fn num_key_value_heads(&self) -> usize {
+        self.0.num_key_value_heads
+    }
+    pub fn rms_norm_eps(&self) -> f32 {
+        self.0.rms_norm_eps
+    }
+    pub fn rope_theta(&self) -> f32 {
+        self.0.rope_theta
+    }
     pub fn vocab_size(&self) -> usize {
         self.0.vocab_size
     }
@@ -118,17 +182,21 @@ impl Config {
     }
 }
 
-pub struct Tokenizer(tokenizers::Tokenizer);
+pub struct Tokenizer(tokenizers::Tokenizer, ModelFamily);
 
 impl Tokenizer {
     #[cfg(all(test, feature = "cuda"))]
     pub(crate) fn test_bpe() -> Self {
-        Self(tokenizers::from_str(r#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2},"merges":[]},"decoder":{"type":"ByteLevel"}}"#).unwrap())
+        Self(tokenizers::from_str(r#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2},"merges":[]},"decoder":{"type":"ByteLevel"}}"#).unwrap(), ModelFamily::Qwen2)
     }
 
     pub fn load(dir: &Path, config: &Config) -> Result<Self, ModelError> {
         let tokenizer = tokenizers::from_file(dir.join("tokenizer.json"))?;
-        if tokenizer.token_to_id("<|endoftext|>") != Some(config.0.bos_token_id)
+        let bos = match config.family() {
+            ModelFamily::Qwen2 => "<|endoftext|>",
+            ModelFamily::SmolLm2 => "<|im_start|>",
+        };
+        if tokenizer.token_to_id(bos) != Some(config.0.bos_token_id)
             || tokenizer.token_to_id("<|im_end|>") != Some(config.0.eos_token_id)
             || tokenizer
                 .get_vocab(true)
@@ -136,7 +204,11 @@ impl Tokenizer {
         {
             return Err(ModelError::Config("tokenizer vocabulary mismatch"));
         }
-        Ok(Self(tokenizer))
+        Ok(Self(tokenizer, config.family()))
+    }
+
+    pub fn family(&self) -> ModelFamily {
+        self.1
     }
 
     /// Input has already been rendered with the checkpoint's chat template.
@@ -153,12 +225,15 @@ impl Tokenizer {
     }
 }
 
+pub(crate) mod angles;
 mod chat;
 pub use chat::{Message, render_chat};
 pub(crate) mod cache;
-pub use cache::KvLayout;
+pub use cache::{KvFootprint, KvLayout, KvPrecision};
 mod weights;
 pub use weights::Checkpoint;
+pub mod quantization;
+pub use quantization::WeightPrecision;
 
 #[cfg(feature = "cuda")]
 mod qwen2;

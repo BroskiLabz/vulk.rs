@@ -204,7 +204,7 @@ async fn admit(
     if a.client.is_closed() {
         return Err(CLOSED);
     }
-    let (prompt, cfg, stream, include_usage) = input.prepare(chat, &a.model)?;
+    let (prompt, cfg, stream, include_usage) = input.prepare(chat, &a.model, a.client.family())?;
     let score_text = (cfg.logprobs && !cfg.stop.is_empty()).then(String::new);
     let offset = if chat { 0 } else { prompt.chars().count() };
     let _slot = a.admission.try_acquire().map_err(|_| FULL)?;

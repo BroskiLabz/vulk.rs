@@ -42,7 +42,7 @@ fn autoregressive_generation() -> Result<(), Box<dyn Error>> {
             serde_json::from_slice(&fs::read(path.join(format!("decode-{size}.json")))?)?;
         let before = free()?;
         let clock = Instant::now();
-        let mut worker = Generator::load(&gpu, &dir, KvLayout::MAX_CONTEXT)?;
+        let mut worker = Generator::load(&gpu, &dir, KvLayout::DEFAULT_CONTEXT)?;
         println!(
             "{size} loaded {:?} {} MiB",
             clock.elapsed(),

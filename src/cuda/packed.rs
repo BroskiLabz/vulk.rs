@@ -161,17 +161,12 @@ impl DeviceBatch {
         Ok(())
     }
 
-    pub fn scatter(
-        &self,
-        gpu: &Cuda,
-        k: &mut CudaSlice<f16>,
-        v: &mut CudaSlice<f16>,
-    ) -> Result<(), CudaError> {
+    pub fn scatter(&self, gpu: &Cuda, cache: &mut LayerKv) -> Result<(), CudaError> {
         let p = &self.plan;
+        cache.check(gpu, p)?;
         let width = p.groups * p.dim;
         if p.active == 0
-            || gpu.extent(k)? as usize != p.cache
-            || gpu.extent(v)? as usize != p.cache
+            || gpu.extent(&self.slots)? < p.active as u32
             || gpu.extent(&self.keys)? / width < p.active as u32
             || gpu.extent(&self.values)? / width < p.active as u32
         {
@@ -180,15 +175,24 @@ impl DeviceBatch {
         // SAFETY: upload verified every destination slot against this layer capacity.
         // Batch::push gives each writer an exclusive page and distinct positions.
         unsafe {
-            gpu.stream
-                .launch_builder(&gpu.ops.scatter)
+            let (kernel, cfg) = match cache {
+                LayerKv::Fp16 { .. } => (&gpu.ops.scatter, grid(p.active as u32, 1, 256)),
+                LayerKv::Int8 { .. } => (
+                    &gpu.ops.quantize_scatter,
+                    grid(p.active as u32, 2 * p.groups, p.dim / 2),
+                ),
+            };
+            let mut launch = gpu.stream.launch_builder(kernel);
+            launch
                 .arg(&self.keys)
                 .arg(&self.values)
                 .arg(&self.slots)
-                .arg(&width)
-                .arg(k)
-                .arg(v)
-                .launch(grid(p.active as u32, 1, 256))?;
+                .arg(&width);
+            match cache {
+                LayerKv::Fp16 { k, v } => launch.arg(k).arg(v),
+                LayerKv::Int8 { k, v, ks, vs } => launch.arg(k).arg(v).arg(ks).arg(vs),
+            };
+            launch.launch(cfg)?;
         }
         Ok(())
     }
@@ -214,13 +218,15 @@ fn physical_writes_and_batched_sampler() -> Result<(), CudaError> {
     let table = s.alloc_zeros::<f16>(64 * 17)?;
     let mut ids = s.alloc_zeros(4)?;
     device.upload(&gpu, &batch, &table, &mut ids)?;
-    let mut k = s.alloc_zeros::<f16>(64 * 64)?;
-    let mut v = s.alloc_zeros::<f16>(64 * 64)?;
+    let mut cache = LayerKv::new(&gpu, crate::model::KvPrecision::Fp16, 64 * 64, 64)?;
     s.memcpy_htod(&[f16::ONE; 256], &mut device.keys)?;
     s.memcpy_htod(&[f16::NEG_ONE; 256], &mut device.values)?;
-    device.scatter(&gpu, &mut k, &mut v)?;
-    let keys = s.clone_dtoh(&k)?;
-    let values = s.clone_dtoh(&v)?;
+    device.scatter(&gpu, &mut cache)?;
+    let LayerKv::Fp16 { k, v } = &cache else {
+        unreachable!()
+    };
+    let keys = s.clone_dtoh(k)?;
+    let values = s.clone_dtoh(v)?;
     s.synchronize()?;
     for i in 0..keys.len() {
         let live = matches!(i / 64, 47 | 0 | 48);
@@ -246,5 +252,220 @@ fn physical_writes_and_batched_sampler() -> Result<(), CudaError> {
         g.select_rows(&gpu, logits.as_view(), &mut ids[..2])
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn int8_kv_matches_cpu_and_reconstructed_attention() -> Result<(), Box<dyn std::error::Error>> {
+    let gpu = Cuda::new(0)?;
+    let s = gpu.stream();
+    for dim in [64, 128] {
+        let layout = Attention {
+            dim,
+            heads: 4,
+            kv_heads: 2,
+            block: BLOCK,
+            tables: &[],
+            rows: &[],
+        };
+        let width = 2 * dim;
+        let n = 17;
+        let len = 3 * BLOCK * width;
+        let mut device = DeviceBatch::new(&gpu, layout, 3, n, len, 1)?;
+        let mut batch = Batch::default();
+        batch.push(&vec![1; n], 0, [2, 0], true)?;
+        let mut table = vec![f16::ZERO; dim * n];
+        for row in table.chunks_exact_mut(dim) {
+            row[..dim / 2].fill(f16::ONE);
+        }
+        let mut ids = s.alloc_zeros(n)?;
+        device.upload(&gpu, &batch, &s.clone_htod(&table)?, &mut ids)?;
+        let mut keys: Vec<_> = (0..n * width)
+            .map(|i| f16::from_f32((i as i32 % 257 - 128) as f32 / 19.))
+            .collect();
+        let values: Vec<_> = keys.iter().rev().copied().collect();
+        keys[..dim].fill(f16::ZERO);
+        keys[dim..2 * dim].fill(f16::from_bits(1));
+        keys[width..width + 4].copy_from_slice(&[
+            f16::from_f32(127.),
+            f16::from_f32(0.5),
+            f16::from_f32(-1.5),
+            f16::from_f32(2.5),
+        ]);
+        keys[2 * width] = f16::MAX;
+        let mut fused = Vec::new();
+        let queries = vec![f16::from_f32(0.125); 2 * width * n];
+        for row in 0..n {
+            fused.extend_from_slice(&queries[row * 2 * width..(row + 1) * 2 * width]);
+            fused.extend_from_slice(&keys[row * width..(row + 1) * width]);
+            fused.extend_from_slice(&values[row * width..(row + 1) * width]);
+        }
+        let mut q = s.clone_htod(&queries)?;
+        let mut actual = s.alloc_zeros::<f16>(queries.len())?;
+        let mut reference = s.alloc_zeros::<f16>(queries.len())?;
+        for combine in [false, true] {
+            let mut cache = LayerKv::new(&gpu, crate::model::KvPrecision::Int8, len, dim)?;
+            if combine {
+                device.qkv_store(
+                    &gpu,
+                    s.clone_htod(&fused)?.as_view(),
+                    &s.alloc_zeros(4 * width)?,
+                    q.as_view_mut(),
+                    &mut cache,
+                )?;
+            } else {
+                s.memcpy_htod(&keys, &mut device.keys)?;
+                s.memcpy_htod(&values, &mut device.values)?;
+                device.scatter(&gpu, &mut cache)?;
+            }
+            let LayerKv::Int8 { k, v, ks, vs } = &cache else {
+                unreachable!()
+            };
+            let restored = cache.reconstruct(&gpu, dim)?;
+            let LayerKv::Fp16 { k: rk, v: rv } = &restored else {
+                unreachable!()
+            };
+            for (original, codes, scales, dense) in [(&keys, k, ks, rk), (&values, v, vs, rv)] {
+                let mut expected = vec![0i8; len];
+                let mut factors = vec![f16::ZERO; len / dim];
+                for (row, &slot) in batch.slots.iter().enumerate() {
+                    for head in 0..2 {
+                        let at = slot as usize * 2 + head;
+                        let from = (row * 2 + head) * dim;
+                        factors[at] = crate::cpu::quantize_head(
+                            &original[from..from + dim],
+                            &mut expected[at * dim..(at + 1) * dim],
+                        )?;
+                    }
+                }
+                let got = s.clone_dtoh(codes)?;
+                let stored = s.clone_dtoh(scales)?;
+                let decoded = s.clone_dtoh(dense)?;
+                s.synchronize()?;
+                assert_eq!(expected, got);
+                assert_eq!(factors, stored);
+                assert!(decoded.iter().enumerate().all(|(i,x)| *x==f16::from_f32(got[i] as f32 * stored[i/dim].to_f32())));
+            }
+            for split in [false, true] {
+                device.plan.split = split;
+                gpu.attention_into(&device.plan, 0, q.as_view(), &cache, actual.as_view_mut())?;
+                gpu.attention_into(
+                    &device.plan,
+                    0,
+                    q.as_view(),
+                    &restored,
+                    reference.as_view_mut(),
+                )?;
+                let a = s.clone_dtoh(&actual)?;
+                let b = s.clone_dtoh(&reference)?;
+                s.synchronize()?;
+                assert_eq!(a, b);
+            }
+        }
+        let mut short = LayerKv::new(&gpu, crate::model::KvPrecision::Int8, len - dim, dim)?;
+        assert!(device.scatter(&gpu, &mut short).is_err());
+        assert!(
+            gpu.attention_into(&device.plan, 0, q.as_view(), &short, actual.as_view_mut())
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "T4 and kv_quality.py attention fixtures"]
+fn phase9_compressed_attention_full_window() -> Result<(), Box<dyn std::error::Error>> {
+    use safetensors::{Dtype, SafeTensors};
+    let gpu = Cuda::new(0)?;
+    let stream = gpu.stream();
+    let root = std::path::PathBuf::from(std::env::var("VULK_REFERENCE")?);
+    let length = crate::model::KvLayout::MAX_CONTEXT;
+    let pages = length / BLOCK;
+    let table: Vec<_> = (0..pages).map(|p| ((p * 17 + 7) % pages) as u32).collect();
+    for dim in [64, 128] {
+        let bytes = std::fs::read(root.join(format!("kv-attention-{dim}.safetensors")))?;
+        let data = SafeTensors::deserialize(&bytes)?;
+        let read = |key: &str| {
+            let t = data.tensor(key).unwrap();
+            assert_eq!(t.dtype(), Dtype::F16);
+            t.data()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(f16::from_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let ends = data.tensor("ends")?;
+        assert_eq!(ends.dtype(), Dtype::I32);
+        let rows: Vec<_> = ends
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&n| (0, u32::from_le_bytes(n) - 1))
+            .collect();
+        assert_eq!(rows.last(), Some(&(0, (length - 1) as u32)));
+        let layout = Attention {
+            dim,
+            heads: 4,
+            kv_heads: 2,
+            block: BLOCK,
+            tables: &[&table],
+            rows: &rows,
+        };
+        let keys = read("keys");
+        let values = read("values");
+        let len = length * 2 * dim;
+        assert_eq!((keys.len(), values.len()), (len, len));
+        let mut cache = LayerKv::new(&gpu, crate::model::KvPrecision::Int8, len, dim)?;
+        let mut device = DeviceBatch::new(&gpu, layout, pages, 256, len, 1)?;
+        let mut ids = stream.alloc_zeros(256)?;
+        let angles = stream.alloc_zeros(length * dim)?;
+        let mut batch = Batch::new(length);
+        for start in (0..length).step_by(256) {
+            let end = start + 256;
+            batch.clear();
+            batch.push(
+                &[0; 256],
+                start,
+                table[..end / BLOCK].iter().copied(),
+                false,
+            )?;
+            device.upload(&gpu, &batch, &angles, &mut ids)?;
+            let span = start * 2 * dim..end * 2 * dim;
+            stream.memcpy_htod(&keys[span.clone()], &mut device.keys)?;
+            stream.memcpy_htod(&values[span], &mut device.values)?;
+            device.scatter(&gpu, &mut cache)?;
+        }
+        let q = stream.clone_htod(&read("queries"))?;
+        let expected = data.tensor("expected")?;
+        assert_eq!(expected.dtype(), Dtype::F32);
+        assert_eq!(expected.shape(), [rows.len(), 4, dim]);
+        let mut plan = gpu.prepare_attention(layout, q.len(), len)?;
+        let mut direct = stream.alloc_zeros::<f32>(q.len())?;
+        let mut tiled = stream.alloc_zeros::<f16>(q.len())?;
+        for split in [false, true] {
+            plan.split = split;
+            gpu.attention_into(&plan, 0, q.as_view(), &cache, direct.as_view_mut())?;
+            gpu.attention_into(&plan, 0, q.as_view(), &cache, tiled.as_view_mut())?;
+            let a = stream.clone_dtoh(&direct)?;
+            let b = stream.clone_dtoh(&tiled)?;
+            stream.synchronize()?;
+            let mut peak = 0f32;
+            for (i, &raw) in expected.data().as_chunks::<4>().0.iter().enumerate() {
+                let want = f32::from_le_bytes(raw);
+                let error = (a[i] - want).abs();
+                assert!(
+                    error < 2e-5,
+                    "dim={dim} split={split} index={i} error={error}"
+                );
+                assert_eq!(b[i], f16::from_f32(a[i]));
+                peak = peak.max(error);
+            }
+            println!("INT8 32K dim={dim} split={split} max={peak}");
+        }
+    }
     Ok(())
 }

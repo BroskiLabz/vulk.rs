@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct Preview {
     pub(super) batch: Batch,
     pub(super) owners: Vec<u64>,
+    pub(super) generations: Vec<u64>,
 }
 
 pub(in crate::engine) struct InFlight<'a> {
@@ -21,6 +22,7 @@ impl InFlight<'_> {
         let start = Instant::now();
         let next = &mut self.next;
         next.batch.clear();
+        next.generations.clear();
         next.owners.clear();
         // Results are committed back to front. Decoders with fresh visible
         // text will sort in that order on the next pass.
@@ -40,6 +42,7 @@ impl InFlight<'_> {
                     next.owners.clear();
                     break;
                 }
+                next.generations.extend(job.table.generations());
                 next.owners.push(r.id());
             }
         }
@@ -59,6 +62,10 @@ impl Preview {
                 let base = self.batch.rows[2 * i] as usize;
                 let end = base + pos.div_ceil(BLOCK);
                 r.id() == self.owners[i]
+                    && self
+                        .generations
+                        .get(base..end)
+                        .is_some_and(|g| j.table.generations().eq(g.iter().copied()))
                     && !pos.is_multiple_of(BLOCK)
                     && self.batch.rows[2 * i + 1] as usize == pos
                     && j.table

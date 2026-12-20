@@ -100,6 +100,22 @@ impl Request {
         Ok(())
     }
 
+    // Pausing never rewinds the request. A host snapshot can only reattach to
+    // the exact committed prefix, including decode inputs beyond the prompt.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn restore(&self, id: u64, valid: usize) -> Result<(), RequestError> {
+        if self.id != id
+            || self.active.is_some()
+            || self.status != Status::Running
+            || valid == 0
+            || self.valid_kv != valid
+            || valid >= self.prompt.len() + self.output.len()
+        {
+            return Err(RequestError::InvalidStep);
+        }
+        Ok(())
+    }
+
     /// Rebuild only previously processed inputs. The last sampled ID stays pending.
     #[cfg(feature = "cuda")]
     pub(crate) fn replay(&mut self, ticket: Ticket) -> Result<(), RequestError> {
@@ -191,4 +207,25 @@ impl Request {
         self.status = Status::Failed;
         true
     }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn restore_retains_only_committed_inputs_and_step_order() {
+    let mut r = Request::new(4, vec![3, 5], 0).unwrap();
+    assert!(r.restore(4, 0).is_err());
+    let t = r.begin(1, 2).unwrap();
+    assert!(r.restore(4, 2).is_err());
+    r.commit(t, &[7], "a", false).unwrap();
+    let t = r.begin(2, 4).unwrap();
+    r.commit(t, &[2, 3], "b", false).unwrap();
+    assert!(r.restore(4, 6).is_err());
+    assert!(r.restore(5, 4).is_err());
+    assert!(r.restart(4).is_err());
+    assert!(r.restore(4, 4).is_ok());
+    assert_eq!(r.pending_input(), Some((4, 3)));
+    assert_eq!(r.visible_bytes(), 2);
+    assert!(r.begin(2, 1).is_err());
+    r.cancel();
+    assert!(r.restore(4, 4).is_err());
 }

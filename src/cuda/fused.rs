@@ -7,9 +7,9 @@ impl DeviceBatch {
         x: CudaView<'_, f16>,
         bias: &CudaSlice<f16>,
         mut q: CudaViewMut<'_, f16>,
-        cache: (&mut CudaSlice<f16>, &mut CudaSlice<f16>),
+        cache: &mut LayerKv,
     ) -> Result<(), CudaError> {
-        let (k, v) = cache;
+        cache.check(gpu, &self.plan)?;
         let p = &self.plan;
         let n = p.active as u32;
         let heads = p.heads + 2 * p.groups;
@@ -18,8 +18,6 @@ impl DeviceBatch {
             || gpu.extent(&x)? != n * width
             || gpu.extent(bias)? != width
             || gpu.extent(&q)? != n * p.heads * p.dim
-            || gpu.extent(k)? as usize != p.cache
-            || gpu.extent(v)? as usize != p.cache
             || gpu.extent(&self.angles)? < n * p.dim
             || gpu.extent(&self.slots)? < n
         {
@@ -28,18 +26,24 @@ impl DeviceBatch {
         // SAFETY: upload checked each slot and Batch::push excluded shared writes.
         // Each head has exactly dim/2 pairs and all spans were checked above.
         unsafe {
-            gpu.stream
-                .launch_builder(&gpu.ops.qkv_store)
+            let kernel = match cache {
+                LayerKv::Fp16 { .. } => &gpu.ops.qkv_store,
+                LayerKv::Int8 { .. } => &gpu.ops.qkv_store_int8,
+            };
+            let mut launch = gpu.stream.launch_builder(kernel);
+            launch
                 .arg(&x)
                 .arg(bias)
                 .arg(&self.angles)
                 .arg(&self.slots)
                 .arg(&p.heads)
                 .arg(&p.groups)
-                .arg(&mut q)
-                .arg(k)
-                .arg(v)
-                .launch(grid(n, heads, p.dim / 2))?;
+                .arg(&mut q);
+            match cache {
+                LayerKv::Fp16 { k, v } => launch.arg(k).arg(v),
+                LayerKv::Int8 { k, v, ks, vs } => launch.arg(k).arg(v).arg(ks).arg(vs),
+            };
+            launch.launch(grid(n, heads, p.dim / 2))?;
         }
         Ok(())
     }

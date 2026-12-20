@@ -56,13 +56,16 @@ impl SpeculationConfig {
         let n = cfg.max_active.min(LANES);
         let pages = (n * cfg.context.div_ceil(BLOCK)) as u32;
         // Distributions, readback and the draft's extra allocator margin.
-        Ok(
-            Qwen2::required(path, config, cfg.context, (n, n), pages, options)?
-                .checked_add(
-                    (8 * config.vocab_size() * n * self.width() + 4096) as u64 + (128 << 20),
-                )
-                .ok_or(CudaError::Layout)?,
-        )
+        Ok(Qwen2::required(
+            path,
+            config,
+            cfg.context,
+            (n, n),
+            pages,
+            options.for_draft(),
+        )?
+        .checked_add((8 * config.vocab_size() * n * self.width() + 4096) as u64 + (128 << 20))
+        .ok_or(CudaError::Layout)?)
     }
     pub(crate) fn scores(&self, cfg: EngineConfig) -> usize {
         // Bound ranking scratch independently of the physical page budget.

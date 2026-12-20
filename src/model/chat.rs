@@ -1,5 +1,5 @@
-//! The plain-text subset of the two pinned Qwen2.5 Instruct templates.
-use super::{ModelError, Tokenizer};
+//! The plain-text subset of the pinned Qwen2.5 and SmolLM2 Instruct templates.
+use super::{ModelError, ModelFamily, Tokenizer};
 use serde::Deserialize;
 use tokenizers::{DecodeOptions, DecodeStream};
 
@@ -16,40 +16,57 @@ pub enum Message {
     Assistant(String),
 }
 
-/// Render an optional system message, alternating turns, and the assistant prefix.
+/// Render with the original Qwen2.5 template. Loaded models use [Tokenizer::render_chat].
 pub fn render_chat(messages: &[Message]) -> Result<String, ModelError> {
-    let (system, turns) = match messages {
-        [Message::System(system), rest @ ..] => (system.as_str(), rest),
-        _ => (
-            "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.",
-            messages,
-        ),
-    };
-    if turns.len().is_multiple_of(2) {
-        return Err(ModelError::Config("chat must end in a user turn"));
-    }
-    let mut text = format!("<|im_start|>system\n{system}<|im_end|>\n");
-    for (i, message) in turns.iter().enumerate() {
-        let (role, content) = match (i % 2, message) {
-            (0, Message::User(content)) => ("user", content),
-            (1, Message::Assistant(content)) => ("assistant", content),
-            _ => {
-                return Err(ModelError::Config(
-                    "expected alternating user and assistant messages",
-                ));
-            }
+    ModelFamily::Qwen2.render_chat(messages)
+}
+
+impl ModelFamily {
+    pub fn render_chat(self, messages: &[Message]) -> Result<String, ModelError> {
+        let (system, turns) = match messages {
+            [Message::System(system), rest @ ..] => (system.as_str(), rest),
+            _ => (
+                match self {
+                    Self::Qwen2 => {
+                        "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
+                    }
+                    Self::SmolLm2 => {
+                        "You are a helpful AI assistant named SmolLM, trained by Hugging Face"
+                    }
+                },
+                messages,
+            ),
         };
-        text.push_str("<|im_start|>");
-        text.push_str(role);
-        text.push('\n');
-        text.push_str(content);
-        text.push_str("<|im_end|>\n");
+        if turns.len().is_multiple_of(2) {
+            return Err(ModelError::Config("chat must end in a user turn"));
+        }
+        let mut text = format!("<|im_start|>system\n{system}<|im_end|>\n");
+        for (i, message) in turns.iter().enumerate() {
+            let (role, content) = match (i % 2, message) {
+                (0, Message::User(content)) => ("user", content),
+                (1, Message::Assistant(content)) => ("assistant", content),
+                _ => {
+                    return Err(ModelError::Config(
+                        "expected alternating user and assistant messages",
+                    ));
+                }
+            };
+            text.push_str("<|im_start|>");
+            text.push_str(role);
+            text.push('\n');
+            text.push_str(content);
+            text.push_str("<|im_end|>\n");
+        }
+        text.push_str("<|im_start|>assistant\n");
+        Ok(text)
     }
-    text.push_str("<|im_start|>assistant\n");
-    Ok(text)
 }
 
 impl Tokenizer {
+    pub fn render_chat(&self, messages: &[Message]) -> Result<String, ModelError> {
+        self.family().render_chat(messages)
+    }
+
     /// Decode the assistant continuation only. Keep partial UTF-8 until a complete
     /// character is available. The request owner reconciles any tail on finish.
     pub fn stream(&self) -> DecodeStream {
@@ -57,7 +74,6 @@ impl Tokenizer {
             .decode_stream(Vec::new(), DecodeOptions::keep_specials())
     }
 
-    #[cfg(feature = "cuda")]
     pub(crate) fn legal_ids(&self, size: usize) -> Vec<u8> {
         let mut mask = vec![0; size];
         for (_, id) in self.0.get_vocab(true) {
@@ -69,7 +85,7 @@ impl Tokenizer {
 
 #[cfg(feature = "server")]
 impl Tokenizer {
-    /// Qwen byte-level BPE pieces may end inside a UTF-8 scalar. Preserve the
+    /// Byte-level BPE pieces may end inside a UTF-8 scalar. Preserve the
     /// original bytes even if the individual piece renders as a replacement.
     pub(crate) fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
         let token = self.0.id_to_token(id)?;

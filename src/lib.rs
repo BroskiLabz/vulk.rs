@@ -1,4 +1,4 @@
-//! Qwen2.5 inference, paged KV storage and continuous batching on CUDA.
+//! Qwen2.5 and SmolLM2 inference on CPU or CUDA, with paged batching on CUDA.
 pub mod model;
 pub mod request;
 
@@ -6,7 +6,7 @@ pub mod request;
 #[allow(unsafe_code)]
 pub mod cuda;
 
-#[cfg(feature = "cuda")]
+pub mod cpu;
 pub mod generation;
 
 #[cfg(any(feature = "cuda", test))]
@@ -21,7 +21,6 @@ pub mod distributed;
 pub mod engine;
 pub mod sampling;
 
-#[cfg(any(feature = "cuda", test))]
 mod completion;
 
 #[cfg(feature = "server")]

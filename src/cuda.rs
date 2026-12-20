@@ -11,17 +11,21 @@ use driver::{CudaView, CudaViewMut, DeviceSlice};
 use half::f16;
 #[cfg(feature = "nccl")]
 mod nccl;
+mod residency;
 mod topology;
 mod transfer;
+pub(crate) use residency::Staging;
 pub use topology::{DeviceInfo, Topology};
 pub use transfer::{DeviceLink, TransferMode};
 mod graph;
 pub(crate) use graph::Graphs;
+mod quantization;
+pub(crate) use quantization::{LinearWeight, fused_supported};
 mod timing;
 pub(crate) use timing::{Readback, Timeline};
 mod ops;
 mod sampling;
-pub(crate) use ops::{DeviceAttention, DeviceBatch};
+pub(crate) use ops::{DeviceAttention, DeviceBatch, LayerKv};
 pub(crate) use sampling::Greedy;
 mod distribution;
 pub(crate) use distribution::{Distributions, Sampler, SamplingRows};
@@ -75,6 +79,7 @@ pub struct Versions {
 pub struct Cuda {
     capture_owner: std::sync::Mutex<()>,
     blas: CudaBlas,
+    packed_blas: CudaBlas,
     stream: Arc<CudaStream>,
     worker: std::sync::OnceLock<Box<Self>>,
     attention: CudaFunction,
@@ -82,6 +87,9 @@ pub struct Cuda {
     greedy: CudaFunction,
     distribution: distribution::Kernels,
     ops: ops::Kernels,
+    dequantize: CudaFunction,
+    quantized_product: CudaFunction,
+    quantized_gemm: CudaFunction,
 }
 
 impl Drop for Cuda {
@@ -188,6 +196,17 @@ impl Cuda {
         let context = Self::context(ordinal)?;
         let stream = context.new_stream()?;
         let blas = CudaBlas::new(stream.clone())?;
+        // Keep the established dense algorithm selection and graph captures unchanged.
+        let packed_blas = CudaBlas::new(stream.clone())?;
+        // cuBLAS may otherwise reduce split-K partial sums in the FP16 output type.
+        // SAFETY: the new handle is bound to this context and still exclusive.
+        unsafe {
+            cublas::sys::cublasSetMathMode(
+                *packed_blas.handle(),
+                cublas::sys::cublasMath_t::CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION,
+            )
+            .result()?;
+        }
         let opts = CompileOptions {
             arch: Some("compute_75"),
             include_paths: vec![
@@ -210,7 +229,9 @@ impl Cuda {
                 "\n",
                 include_str!("../kernels/verification.cu"),
                 "\n",
-                include_str!("../kernels/fused.cu")
+                include_str!("../kernels/fused.cu"),
+                "\n",
+                include_str!("../kernels/quantization.cu")
             ),
             opts,
         )?;
@@ -220,11 +241,15 @@ impl Cuda {
             worker: Default::default(),
             stream,
             blas,
+            packed_blas,
             attention: module.load_function("paged_gqa")?,
             square: module.load_function("square")?,
             greedy: module.load_function("greedy")?,
             distribution: distribution::Kernels::load(&module)?,
             ops: ops::Kernels::load(&module)?,
+            dequantize: module.load_function("dequantize")?,
+            quantized_product: module.load_function("quantized_product")?,
+            quantized_gemm: module.load_function("quantized_gemm")?,
         })
     }
     /// Settle async frees before sizing the next pool. Only one engine may
@@ -248,7 +273,8 @@ impl Cuda {
             let private = Self::new(self.stream.context().ordinal())?;
             // SAFETY: the private context wrapper has its own tracking flag.
             // No buffer allocated through it escapes the packed engine. All
-            // kernels, copies and frees use its one non-blocking stream.
+            // graph work uses one stream. KV transfers use separate fenced
+            // streams and hold private page pins until completion.
             unsafe {
                 private.stream.context().disable_event_tracking();
             }
@@ -292,7 +318,7 @@ impl Cuda {
     fn projection(
         &self,
         x: &CudaView<'_, f16>,
-        w: &CudaSlice<f16>,
+        w: &impl DeviceSlice<f16>,
         width: usize,
     ) -> Result<GemmConfig<f16>, CudaError> {
         if width == 0
@@ -329,7 +355,18 @@ impl Cuda {
     pub(crate) fn linear_into(
         &self,
         x: CudaView<'_, f16>,
-        w: &CudaSlice<f16>,
+        w: &impl driver::DevicePtr<f16>,
+        width: usize,
+        out: CudaViewMut<'_, f16>,
+    ) -> Result<(), CudaError> {
+        self.gemm_into(&self.blas, x, w, width, out)
+    }
+
+    fn gemm_into(
+        &self,
+        blas: &CudaBlas,
+        x: CudaView<'_, f16>,
+        w: &impl driver::DevicePtr<f16>,
         width: usize,
         mut out: CudaViewMut<'_, f16>,
     ) -> Result<(), CudaError> {
@@ -340,7 +377,7 @@ impl Cuda {
         }
         self.stream.context().bind_to_thread()?;
         // SAFETY: extents were checked above, output is disjoint and all use the handle's stream.
-        unsafe { self.blas.gemm(cfg, w, &x, &mut out)? };
+        unsafe { blas.gemm(cfg, w, &x, &mut out)? };
         Ok(())
     }
 
@@ -365,8 +402,7 @@ impl Cuda {
             &plan,
             0,
             query.as_view(),
-            &keys,
-            &values,
+            &LayerKv::Fp16 { k: keys, v: values },
             output.slice_mut(..q.len()),
         )?;
         let mut result = stream.clone_dtoh(&output)?;

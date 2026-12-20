@@ -109,6 +109,7 @@ fn failed_step_closes_replica_and_resolves_every_stream() {
 fn limits_shutdown_and_waiting_cancellation() {
     for field in [
         "context",
+        "output",
         "positions",
         "active",
         "waiting",
@@ -120,7 +121,8 @@ fn limits_shutdown_and_waiting_cancellation() {
     ] {
         let mut cfg = EngineConfig::default();
         match field {
-            "context" => cfg.context = 4097,
+            "context" => cfg.context = 32769,
+            "output" => cfg.output_capacity = 4097,
             "positions" => cfg.max_positions = 257,
             "active" => cfg.max_active = 257,
             "waiting" => cfg.max_waiting = 0,
@@ -845,4 +847,32 @@ fn idle_metrics_are_published_even_when_the_last_result_races_a_reader() {
     });
     let m = c.metrics();
     assert_eq!((m.completed, m.active, m.pages.live), (1, 0, 0));
+}
+
+#[test]
+fn offload_configuration_is_bounded_and_independent_of_draft_storage() {
+    for (policy, host, good) in [
+        ("off", 0, true),
+        ("off", 4, false),
+        ("always", 0, false),
+        ("always", 4, true),
+        ("auto", 1, true),
+        ("auto", usize::MAX, false),
+    ] {
+        let options = ExecutionOptions {
+            kv_precision: crate::model::KvPrecision::Int8,
+            offload: OffloadConfig {
+                policy: policy.parse().unwrap(),
+                host_bytes: host,
+            },
+            ..ExecutionOptions::optimized()
+        };
+        assert_eq!(options.check(&SpeculationConfig::Off).is_ok(), good);
+        assert_eq!(
+            options.for_draft().kv_precision,
+            crate::model::KvPrecision::Fp16
+        );
+        assert_eq!(options.for_draft().offload, OffloadConfig::default());
+    }
+    assert!("on".parse::<OffloadPolicy>().is_err());
 }

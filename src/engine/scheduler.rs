@@ -2,6 +2,8 @@ use super::*;
 #[path = "draft.rs"]
 mod draft;
 pub(super) use draft::Draft;
+#[path = "offload.rs"]
+pub(super) mod offload;
 #[path = "planning.rs"]
 mod planning;
 use super::speculation::Proposal;
@@ -157,6 +159,7 @@ impl Service {
 }
 
 struct Job {
+    saved: Option<offload::History>,
     sub: Submission,
     table: Table,
     decoder: tokenizers::DecodeStream,
@@ -241,6 +244,7 @@ struct Work {
 pub(super) struct Scheduler {
     pub shared: Arc<Shared>,
     pool: Pool,
+    residency: offload::Residency,
     active: Vec<Job>,
     paused: VecDeque<Job>,
     eos: Vec<u32>,
@@ -306,11 +310,15 @@ impl Scheduler {
         Self {
             shared,
             pool,
+            residency: Default::default(),
             active: Vec::with_capacity(config.max_active),
             paused: VecDeque::new(),
             eos,
-            batch: Batch::default(),
-            preview: Preview::default(),
+            batch: Batch::new(capacity),
+            preview: Preview {
+                batch: Batch::new(capacity),
+                ..Preview::default()
+            },
             work: Vec::with_capacity(config.max_active),
             results: vec![0; config.max_active],
             healthy: true,
@@ -359,8 +367,10 @@ impl Scheduler {
             }
         }
         for _ in 0..self.paused.len() {
-            if let Some(job) = self.paused.pop_front() {
+            if let Some(mut job) = self.paused.pop_front() {
                 if abort || job.sub.cancelled() {
+                    job.discard(&mut self.stats.kv);
+                    self.pool.release(job.table);
                     job.sub.finish(Ok(Finish::Cancelled), &mut self.stats);
                 } else {
                     self.paused.push_back(job);
@@ -382,7 +392,7 @@ impl Scheduler {
 
     // Reserve imminent crossings before admission. Under pressure drain the
     // survivors before resuming victims, so recomputation cannot livelock.
-    fn protect_decodes(&mut self) -> Result<(), GenerationError> {
+    fn protect_decodes(&mut self, io: &mut dyn offload::Transfer) -> Result<(), GenerationError> {
         loop {
             let shortage = self.active.iter_mut().any(|j| {
                 j.decode()
@@ -392,6 +402,10 @@ impl Scheduler {
             });
             if !shortage {
                 return Ok(());
+            }
+            if self.stats.kv.inflight_pages != 0 {
+                self.settle(io)?;
+                continue;
             }
             let victim = self
                 .active
@@ -404,9 +418,9 @@ impl Scheduler {
                 })
                 .min_by_key(|&(_, cost, time)| (cost, std::cmp::Reverse(time)));
             let (i, _, _) = victim.ok_or(CudaError::Layout)?;
-            let mut job = self.active.swap_remove(i);
-            self.pool.release(std::mem::take(&mut job.table));
+            let job = self.active.swap_remove(i);
             self.paused.push_back(job);
+            self.save(io)?;
             self.draining = true;
             self.stats.preemptions += 1;
         }
@@ -428,7 +442,13 @@ impl Scheduler {
             .active
             .iter()
             .map(|j| j.target() - j.sub.request.valid_kv())
-            .chain(self.paused.iter().map(Job::target))
+            .chain(self.paused.iter().map(|j| {
+                if j.saved.is_some() || self.pool.charged(&j.table) > 0 {
+                    self.shared.config.prefill_chunk.min(j.target())
+                } else {
+                    j.target()
+                }
+            }))
             .sum();
     }
 
@@ -436,7 +456,14 @@ impl Scheduler {
         if self.draining && !self.active.is_empty() {
             return Ok(());
         }
+        if self.paused.front().is_some_and(|j| j.saved.is_some()) {
+            return Err(CudaError::Layout.into());
+        }
         if let Some(mut job) = self.paused.pop_front() {
+            if self.pool.charged(&job.table) > 0 {
+                self.active.push(job);
+                return Ok(());
+            }
             job.table = self
                 .pool
                 .admit(job.sub.request.prompt(), job.sub.scope, job.target())
@@ -479,6 +506,7 @@ impl Scheduler {
             self.stats.admitted += 1;
             self.stats.queue_delay.record(sub.arrival.elapsed());
             self.active.push(Job {
+                saved: None,
                 sub,
                 table,
                 decoder: self.shared.tokenizer.stream(),
@@ -586,7 +614,14 @@ impl Scheduler {
         let stats = &mut self.stats.speculation;
         if let Some(d) = draft {
             let catch_up = if auto { cfg.max_positions } else { usize::MAX };
-            d.propose(jobs, &self.eos, self.shared.legal.len(), stats, catch_up)?;
+            d.propose(
+                jobs,
+                &self.eos,
+                self.shared.legal.len(),
+                stats,
+                &mut self.stats.execution,
+                catch_up,
+            )?;
         }
         let mut extra = 0;
         for job in jobs {
@@ -859,9 +894,6 @@ impl Scheduler {
         execute: impl FnOnce(&mut Batch, &mut [u32], InFlight<'_>) -> Result<(), GenerationError>,
     ) -> Result<bool, GenerationError> {
         let planning = Instant::now();
-        self.retire_cancelled();
-        self.protect_decodes()?;
-        self.admit()?;
         if self.active.is_empty() {
             if let Some(d) = draft {
                 d.reconcile(&[], &mut self.stats.speculation);
@@ -892,6 +924,11 @@ impl Scheduler {
         )?;
         if self.work.iter().any(|work| work.scores.len() > 1) {
             self.stats.speculation.verification_time += verifying.elapsed();
+        }
+        // A mixed batch would charge decode and verification time to prefill.
+        if self.work.iter().all(|w| w.n > 1 && w.scores.len() <= 1) {
+            self.residency
+                .observe(self.batch.ids.len(), verifying.elapsed());
         }
         let commit = Instant::now();
         if let Some(t) = self.batch.elapsed {
@@ -942,19 +979,25 @@ impl Scheduler {
         &mut self,
         execute: impl FnOnce(&mut Batch, &mut [u32], InFlight<'_>) -> Result<(), GenerationError>,
     ) -> Result<bool, GenerationError> {
-        self.drive_with(None, execute)
+        let start = Instant::now();
+        let prepared = self.prepare(&mut offload::Banks {
+            stages: &mut [],
+            layers: &mut [],
+        });
+        self.drive_with(start, prepared, None, execute)
     }
 
     pub fn drive_with(
         &mut self,
+        start: Instant,
+        prepared: Result<(), GenerationError>,
         draft: Option<&mut Draft<'_>>,
         execute: impl FnOnce(&mut Batch, &mut [u32], InFlight<'_>) -> Result<(), GenerationError>,
     ) -> Result<bool, GenerationError> {
         if !self.healthy {
             return Err(GenerationError::Unhealthy);
         }
-        let start = Instant::now();
-        let result = self.advance(draft, execute);
+        let result = prepared.and_then(|()| self.advance(draft, execute));
         if let Ok(busy) = result {
             let elapsed = start.elapsed();
             let mut q = self.shared.lock();
@@ -1004,7 +1047,8 @@ impl Scheduler {
         for s in q.waiting.drain(..) {
             s.finish(Err(GenerationError::Closed), &mut self.stats);
         }
-        for job in self.active.drain(..).chain(self.paused.drain(..)) {
+        for mut job in self.active.drain(..).chain(self.paused.drain(..)) {
+            job.discard(&mut self.stats.kv);
             job.sub
                 .finish(Err(GenerationError::Unhealthy), &mut self.stats);
         }

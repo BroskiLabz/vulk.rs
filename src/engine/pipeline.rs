@@ -8,7 +8,7 @@ pub(super) struct Pipeline<'gpu> {
     first: &'gpu Cuda,
     pub(super) second: &'gpu Cuda,
     graphs: Graphs,
-    tail: Qwen2<'gpu>,
+    pub(super) tail: Qwen2<'gpu>,
     link: DeviceLink,
     width: usize,
     overlap: bool,
@@ -40,6 +40,7 @@ impl<'gpu> Pipeline<'gpu> {
         tracing::info!(transfer=?link.mode(),split=b.layers.start,pages=b.pages,"pipeline ready for model load");
         let head = Qwen2::stage(first, dir, config.clone(), &a)?;
         let mut tail = Qwen2::stage(second, dir, config, &b)?;
+        stats.account_weights(&tail);
         stats.workspace_bytes += tail.workspace_bytes;
         stats.pinned_bytes += tail.pinned_bytes();
         let mut graphs = Graphs::default();
@@ -113,6 +114,8 @@ impl<'gpu> Pipeline<'gpu> {
         let mut returned = 0;
         for (i, part) in parts.iter().enumerate() {
             let n = part.ids.len();
+            head.count_projections(n, stats);
+            self.tail.count_projections(n, stats);
             let started = Instant::now();
             self.link
                 .forward(head.stage_output(n)?, self.tail.stage_input(n)?)?;

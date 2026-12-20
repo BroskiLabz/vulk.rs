@@ -1,20 +1,176 @@
 #![cfg(feature = "cuda")]
+#[path = "common/precision.rs"]
+mod precision;
 use std::{error::Error, path::PathBuf, time::Instant};
 use vulk::{
     cuda::Cuda,
     engine::{Engine, EngineConfig, ExecutionOptions, Profiling},
-    model::{Config, Message, Tokenizer, render_chat},
+    model::{Config, Message, Tokenizer, WeightPrecision},
     sampling::GenerationConfig,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 fn prompt(path: &std::path::Path) -> Result<Vec<u32>> {
     let tok = Tokenizer::load(path, &Config::load(path)?)?;
-    Ok(tok.encode(&render_chat(&[Message::User(
+    Ok(tok.encode(&tok.render_chat(&[Message::User(
         "Count from 1 to 10, separated by commas.".into(),
     )])?)?)
 }
 const EXPECTED: [u32; 12] = [16, 11, 220, 17, 11, 220, 18, 11, 220, 19, 11, 220];
+
+#[test]
+#[ignore = "opt-in T4 benchmark, all three pinned models"]
+fn phase8_precision_latency() -> Result<()> {
+    precision_latency(false)
+}
+
+#[test]
+#[ignore = "T4 comparison with the Phase 8.1 FP16 baseline"]
+fn phase9_default_latency() -> Result<()> {
+    precision_latency(true)
+}
+
+fn precision_latency(default_only: bool) -> Result<()> {
+    use WeightPrecision::*;
+    let gpu = Cuda::new(0)?;
+    for size in ["0.5B", "3B", "SmolLM2"] {
+        let dir = PathBuf::from(std::env::var("VULK_MODELS")?).join(size);
+        let ids = prompt(&dir)?;
+        for precision in precision::modes(size, [Fp16, Int8, Int4], Mixed) {
+            if default_only && precision != Fp16 {
+                continue;
+            }
+            let precision = precision::selected(size, precision)?.parse::<WeightPrecision>()?;
+            let options = ExecutionOptions {
+                precision,
+                ..ExecutionOptions::optimized()
+            };
+            let start = Instant::now();
+            let mut e = Engine::load_with(&gpu, &dir, EngineConfig::default(), options)?;
+            let load = start.elapsed();
+            let c = e.client();
+            for batch in [1, 8, 32] {
+                let mut rates = Vec::new();
+                for trial in 0..=5 {
+                    let start = Instant::now();
+                    let requests = (0..batch)
+                        .map(|_| c.submit_ids(ids.clone(), 12))
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    while e.step()? {}
+                    let elapsed = start.elapsed().as_secs_f64();
+                    for r in requests {
+                        assert_eq!(r.result.try_recv()??.request.output().len(), 12);
+                    }
+                    if trial > 0 {
+                        rates.push((batch * 12) as f64 / elapsed);
+                    }
+                }
+                rates.sort_by(f64::total_cmp);
+                println!(
+                    "precision {size} {precision} batch={batch} median={:.2} IDs/s range={:.2}..{:.2}",
+                    rates[2], rates[0], rates[4]
+                );
+            }
+            let m = e.metrics();
+            assert_eq!(m.completed, 6 * (1 + 8 + 32));
+            assert_eq!(m.failed + m.rejected + m.cancelled + m.invalid_rows, 0);
+            println!(
+                "summary {size} {precision} load={load:?} rolling p95 first={:?} ITL={:?} {:?}",
+                m.ttft.percentile(95),
+                m.itl.percentile(95),
+                m.execution
+            );
+            // Process the entire context including an unaligned last prefill chunk.
+            let req = c.submit_ids(vec![198; 4094], 2)?;
+            while e.step()? {}
+            assert!(!req.result.try_recv()??.request.output().is_empty());
+            assert_eq!(e.metrics().pages.live + e.metrics().pages.reserved, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "opt-in 3B context and capacity benchmark on T4"]
+fn phase81_context_latency() -> Result<()> {
+    use WeightPrecision::*;
+    let gpu = Cuda::new(0)?;
+    let dir = PathBuf::from(std::env::var("VULK_MODELS")?).join("3B");
+    let cfg = EngineConfig {
+        output_capacity: 256,
+        ..Default::default()
+    };
+    for mode in precision::modes("3B", [Fp16, Int8, Int4], Mixed) {
+        let precision = precision::selected("3B", mode)?.parse()?;
+        let options = ExecutionOptions {
+            precision,
+            ..ExecutionOptions::optimized()
+        };
+        let mut engine = Engine::load_with(&gpu, &dir, cfg, options)?;
+        let client = engine.client();
+        let pages = engine.metrics().pages.free;
+        // No sharing between rows. Suppress both Qwen end tokens to fix the workload.
+        for (batch, length, output) in [
+            (1, 128, 12),
+            (1, 512, 128),
+            (1, 2048, 128),
+            (1, 3840, 256),
+            (32, 2048, 128),
+        ] {
+            let config = GenerationConfig {
+                banned_tokens: vec![151643, 151645],
+                max_new_tokens: output,
+                ..Default::default()
+            };
+            let before = engine.metrics();
+            let start = Instant::now();
+            let requests = (0..batch)
+                .map(|i| {
+                    client.submit_ids_with(vec![1000 + i as u32; length], config.clone(), None)
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            // With one request the first committed ID separates prefill and decode.
+            if batch == 1 {
+                while engine.metrics().committed == before.committed {
+                    assert!(engine.step()?);
+                }
+            }
+            let first = start.elapsed();
+            while engine.step()? {}
+            let elapsed = start.elapsed();
+            for request in requests {
+                assert_eq!(request.result.try_recv()??.request.output().len(), output);
+            }
+            let m = engine.metrics();
+            assert_eq!(m.failed + m.rejected + m.invalid_rows + m.cancelled, 0);
+            assert_eq!(m.pages.live + m.pages.reserved, 0);
+            assert_eq!(m.completed - before.completed, batch as u64);
+            if batch == 1 {
+                assert_eq!(m.prefilled - before.prefilled, length as u64);
+                println!(
+                    "{precision} length={length} prefill={:.2} prompt IDs/s decode={:.2} output IDs/s",
+                    length as f64 / first.as_secs_f64(),
+                    (output - 1) as f64 / (elapsed - first).as_secs_f64()
+                );
+            }
+            println!(
+                "{precision} pages={pages} batch={batch} prompt={length} output={output} rate={:.2} IDs/s preemptions={} peak_batch={}",
+                (batch * output) as f64 / elapsed.as_secs_f64(),
+                m.preemptions - before.preemptions,
+                m.peak_batch
+            );
+        }
+        let m = engine.metrics();
+        for p in [50, 95, 99] {
+            println!(
+                "{precision} rolling p{p} first={:?} ITL={:?}",
+                m.ttft.percentile(p).ok_or("missing first token")?,
+                m.itl.percentile(p).ok_or("missing decode")?,
+            );
+        }
+    }
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires both checkpoints on T4"]

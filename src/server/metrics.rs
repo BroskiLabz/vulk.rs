@@ -107,7 +107,37 @@ pub(super) async fn report(State(a): State<Shared>) -> String {
         graph_capture_seconds = e.capture_time.as_secs_f64(),
         graph_memory_delta_bytes = e.graph_bytes,
         pinned_host_bytes = e.pinned_bytes,
+        kv_payload_bytes = m.kv.payload_bytes,
+        kv_scale_bytes = m.kv.scale_bytes,
+        kv_page_bytes = m.kv.page_bytes,
+        kv_draft_bytes = m.kv.draft_bytes,
+        kv_gpu_capacity_pages = p.free + p.live + p.idle,
+        kv_host_capacity_bytes = m.kv.host_capacity,
+        kv_host_used_bytes = m.kv.host_used,
+        kv_transfer_pinned_bytes = m.kv.pinned_bytes,
+        kv_inflight_pages = m.kv.inflight_pages,
+        kv_offloads_total = m.kv.offloads,
+        kv_restores_total = m.kv.restores,
+        kv_offload_bytes_total = m.kv.offload_bytes,
+        kv_restore_bytes_total = m.kv.restore_bytes,
+        kv_transfer_seconds_total = m.kv.transfer_time.as_secs_f64(),
+        kv_offload_failures_total = m.kv.transfer_failures,
+        kv_recompute_fallbacks_total = m.kv.fallbacks,
+        kv_overlaps_total = m.kv.overlaps,
+        kv_offloaded_requests = m.kv.saved_requests,
         workspace_bytes = e.workspace_bytes,
+        model_weight_bytes = e.weight_bytes,
+        quantization_scale_bytes = e.scale_bytes,
+        quantization_workspace_bytes = e.quantization_workspace_bytes,
+        weight_conversion_seconds_total = e.weight_conversion.as_secs_f64(),
+        quantized_projections_total = e.quantized_projections,
+        projection_fallbacks_total = e.projection_fallbacks,
+        dequantization_seconds_total = e
+            .device_ms
+            .get("dequantization")
+            .copied()
+            .unwrap_or_default()
+            / 1000.,
         previews_total = e.prepared,
         previews_reused_total = e.reused,
         previews_rebuilt_total = e.rebuilt,
@@ -150,6 +180,18 @@ pub(super) async fn report(State(a): State<Shared>) -> String {
             );
         }
     }
+    let draft = if d.draft_pages > 0 {
+        e.draft_precision.to_string()
+    } else {
+        "off".to_string()
+    };
+    let _ = writeln!(
+        output,
+        r#"vulk_model_info{{architecture="{:?}",backend="cuda",precision="{}",draft="{}"}} 1"#,
+        a.client.family(),
+        e.precision,
+        draft
+    );
     for (width, count) in d.widths.iter().enumerate() {
         let _ = writeln!(output, "vulk_draft_width_{width}_total {count}");
     }

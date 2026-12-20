@@ -31,6 +31,9 @@ fn filtered_distribution_respects_ties_and_boundaries() {
 #[test]
 fn penalties_and_errors() {
     let mut c = cfg();
+    let pick = |ids: &[u32]| reference(&c, &[0., 1.], &[1, 1], &[1], ids, 0.5);
+    assert_eq!(pick(&[1; 128]).unwrap(), pick(&[]).unwrap());
+    assert!(pick(&[2]).is_err());
     c.repetition_penalty = 2.;
     c.frequency_penalty = 0.5;
     c.presence_penalty = 0.25;
@@ -52,6 +55,29 @@ fn penalties_and_errors() {
         assert!(reference(&c, &v, &m, &[], &[], u).is_err());
     }
 }
+
+#[test]
+fn long_prompts_keep_the_generation_and_penalty_limits() {
+    let mut c = GenerationConfig {
+        max_new_tokens: 4096,
+        repetition_penalty: 2.,
+        frequency_penalty: 1.,
+        ..Default::default()
+    };
+    let mut prompt = vec![0; 32768 - 4096];
+    prompt[0] = 1;
+    let output = vec![0; 4096];
+    let pick = |prompt: &[u32], output: &[u32]| {
+        reference(&c, &[8192., 4., 3.], &[1; 3], prompt, output, 0.)
+    };
+    assert_eq!(pick(&prompt, &output).unwrap().id, 2);
+    assert!(pick(&prompt[..1], &[0; 4097]).is_err());
+    prompt.push(0);
+    assert!(pick(&prompt, &output).is_err());
+    c.max_new_tokens = 4097;
+    assert!(c.validate(&[1; 3]).is_err());
+}
+
 proptest! {
     #[test]
     fn normalized(

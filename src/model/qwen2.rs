@@ -1,6 +1,9 @@
-//! Qwen2.5 cold and cached execution. No request state is committed here.
-use super::{Checkpoint, Config, ModelError};
-use crate::cuda::{Cuda, CudaError, Timeline};
+//! Shared Qwen2.5 and SmolLM2 cold and cached execution. No request state is committed here.
+use super::{
+    Checkpoint, Config, ModelError, WeightPrecision,
+    quantization::{PackedWeight, WeightFootprint},
+};
+use crate::cuda::{Cuda, CudaError, LinearWeight, Timeline};
 use crate::engine::ExecutionOptions;
 use cudarc::driver::{CudaSlice, CudaView};
 use half::f16;
@@ -33,31 +36,107 @@ pub enum ForwardError {
     },
 }
 
-enum Projections {
+enum AttentionProjections {
     Split {
-        qkv: [Buffer; 3],
-        bias: Box<[Buffer; 3]>,
-        gate_up: [Buffer; 2],
+        qkv: Box<[LinearWeight; 3]>,
+        bias: Option<Box<[Buffer; 3]>>,
     },
     Fused {
-        qkv: Buffer,
-        bias: Buffer,
-        gate_up: Buffer,
+        qkv: LinearWeight,
+        bias: Option<Buffer>,
     },
+}
+enum GateUp {
+    Split([LinearWeight; 2]),
+    Fused(LinearWeight),
 }
 struct Layer {
     input: Buffer,
-    projections: Projections,
-    output: Buffer,
+    attention: AttentionProjections,
+    output: LinearWeight,
     post: Buffer,
-    down: Buffer,
+    gate_up: GateUp,
+    down: LinearWeight,
+}
+
+/// Limit host staging to one projection (or one concatenated group).
+struct Loader<'a> {
+    gpu: &'a Cuda,
+    checkpoint: Checkpoint,
+    precision: WeightPrecision,
+    conversion: std::time::Duration,
+}
+
+impl Loader<'_> {
+    fn read(&mut self, prefix: &str, names: &[&str]) -> Result<Vec<f16>, ForwardError> {
+        let mut host = Vec::new();
+        for &key in names {
+            let name = format!("{prefix}{key}");
+            let tensor = self
+                .checkpoint
+                .load(&name)
+                .map_err(|e| ModelError::Weights(format!("{name}: {e}")))?;
+            if host.is_empty() {
+                host = tensor;
+            } else {
+                host.try_reserve_exact(tensor.len())
+                    .map_err(|e| ModelError::Weights(e.to_string()))?;
+                host.extend_from_slice(&tensor);
+            }
+        }
+        Ok(host)
+    }
+    fn upload(&mut self, prefix: &str, names: &[&str]) -> Result<Buffer, ForwardError> {
+        let host = self.read(prefix, names)?;
+        self.gpu
+            .stream()
+            .clone_htod(&host)
+            .map_err(|e| ForwardError::Weight {
+                name: format!("{prefix}{names:?}"),
+                source: e.into(),
+            })
+    }
+    fn matrix(
+        &mut self,
+        prefix: &str,
+        names: &[&str],
+        width: usize,
+    ) -> Result<LinearWeight, ForwardError> {
+        if self.precision == WeightPrecision::Fp16 {
+            return Ok(LinearWeight::Fp16(self.upload(prefix, names)?));
+        }
+        let q = if self.precision.is_prepacked() {
+            self.checkpoint.packed_matrix(prefix, names, width)?
+        } else {
+            let host = self.read(prefix, names)?;
+            let start = std::time::Instant::now();
+            let q = PackedWeight::pack(&host, width, self.precision)?;
+            self.conversion += start.elapsed();
+            q
+        };
+        LinearWeight::packed(
+            self.gpu,
+            q.precision(),
+            q.rows(),
+            width,
+            q.bytes(),
+            q.scales(),
+        )
+        .map_err(|source| ForwardError::Weight {
+            name: format!("{prefix}{names:?}"),
+            source,
+        })
+    }
 }
 
 impl Layer {
     fn load(
-        fused: bool,
-        mut read: impl FnMut(&[&str]) -> Result<Buffer, ForwardError>,
+        loader: &mut Loader<'_>,
+        config: &Config,
+        prefix: &str,
+        layout: &Layout,
     ) -> Result<Self, ForwardError> {
+        let h = config.hidden_size();
         let [q, k, v] = [
             "self_attn.q_proj.weight",
             "self_attn.k_proj.weight",
@@ -69,25 +148,51 @@ impl Layer {
             "self_attn.v_proj.bias",
         ];
         let [gate, up] = ["mlp.gate_proj.weight", "mlp.up_proj.weight"];
-        let projections = if fused {
-            Projections::Fused {
-                qkv: read(&[q, k, v])?,
-                bias: read(&[qb, kb, vb])?,
-                gate_up: read(&[gate, up])?,
+        let attention = if layout.fused {
+            AttentionProjections::Fused {
+                qkv: loader.matrix(prefix, &[q, k, v], h)?,
+                bias: config
+                    .attention_bias()
+                    .then(|| loader.upload(prefix, &[qb, kb, vb]))
+                    .transpose()?,
             }
         } else {
-            Projections::Split {
-                qkv: [read(&[q])?, read(&[k])?, read(&[v])?],
-                bias: Box::new([read(&[qb])?, read(&[kb])?, read(&[vb])?]),
-                gate_up: [read(&[gate])?, read(&[up])?],
+            AttentionProjections::Split {
+                qkv: Box::new([
+                    loader.matrix(prefix, &[q], h)?,
+                    loader.matrix(prefix, &[k], h)?,
+                    loader.matrix(prefix, &[v], h)?,
+                ]),
+                bias: if config.attention_bias() {
+                    Some(Box::new([
+                        loader.upload(prefix, &[qb])?,
+                        loader.upload(prefix, &[kb])?,
+                        loader.upload(prefix, &[vb])?,
+                    ]))
+                } else {
+                    None
+                },
             }
         };
+        let gate_up = if layout.fused_gate_up() {
+            GateUp::Fused(loader.matrix(prefix, &[gate, up], h)?)
+        } else {
+            GateUp::Split([
+                loader.matrix(prefix, &[gate], h)?,
+                loader.matrix(prefix, &[up], h)?,
+            ])
+        };
         Ok(Self {
-            input: read(&["input_layernorm.weight"])?,
-            projections,
-            output: read(&["self_attn.o_proj.weight"])?,
-            post: read(&["post_attention_layernorm.weight"])?,
-            down: read(&["mlp.down_proj.weight"])?,
+            input: loader.upload(prefix, &["input_layernorm.weight"])?,
+            attention,
+            output: loader.matrix(prefix, &["self_attn.o_proj.weight"], h)?,
+            post: loader.upload(prefix, &["post_attention_layernorm.weight"])?,
+            gate_up,
+            down: loader.matrix(
+                prefix,
+                &["mlp.down_proj.weight"],
+                config.intermediate_size(),
+            )?,
         })
     }
 }
@@ -144,6 +249,8 @@ pub struct Qwen2<'gpu> {
     layers: Vec<Layer>,
     workspace: Workspace,
     pub(crate) workspace_bytes: u64,
+    pub(crate) footprint: WeightFootprint,
+    pub(crate) conversion: std::time::Duration,
 }
 
 impl<'gpu> Qwen2<'gpu> {
@@ -152,13 +259,31 @@ impl<'gpu> Qwen2<'gpu> {
         Self::open(gpu, dir, Config::load(dir)?, None)
     }
 
+    pub fn load_with_precision(
+        gpu: &'gpu Cuda,
+        dir: &Path,
+        precision: WeightPrecision,
+    ) -> Result<Self, ForwardError> {
+        Self::open_with_precision(gpu, dir, Config::load(dir)?, None, precision)
+    }
+
     pub(crate) fn open(
         gpu: &'gpu Cuda,
         dir: &Path,
         config: Config,
         context: Option<usize>,
     ) -> Result<Self, ForwardError> {
-        let layout = Layout::new(&config, context)?;
+        Self::open_with_precision(gpu, dir, config, context, WeightPrecision::Fp16)
+    }
+    pub(crate) fn open_with_precision(
+        gpu: &'gpu Cuda,
+        dir: &Path,
+        config: Config,
+        context: Option<usize>,
+        precision: WeightPrecision,
+    ) -> Result<Self, ForwardError> {
+        let mut layout = Layout::new(&config, context)?;
+        layout.set_precision(&config, precision)?;
         Self::load_inner(gpu, dir, config, layout, None, None)
     }
     pub(crate) fn pooled(
@@ -172,7 +297,7 @@ impl<'gpu> Qwen2<'gpu> {
     ) -> Result<(Self, u32), ForwardError> {
         let layout = Self::pooled_layout(&config, context, options)?;
         let model = Self::load_inner(gpu, dir, config, layout, Some((capacities, pages)), None)?;
-        let count = model.workspace.cache[0].k.len()
+        let count = model.workspace.cache[0].len()
             / (crate::model::cache::BLOCK
                 * model.config.0.num_key_value_heads
                 * model.config.head_dim());
@@ -184,13 +309,14 @@ impl<'gpu> Qwen2<'gpu> {
         context: usize,
         options: ExecutionOptions,
     ) -> Result<Layout, ForwardError> {
-        let mut layout = Layout::new(config, Some(context))?;
+        let mut layout = Layout::with_kv(config, Some(context), options.kv_precision)?;
         layout.tiled = options.attention && crate::model::cache::BLOCK == 16;
         layout.fused = options.fused
             && config.0.intermediate_size
                 >= config.0.hidden_size + 2 * config.0.num_key_value_heads * config.head_dim()
             && config.0.intermediate_size <= u32::MAX as usize / (2 * workspace::STEP)
             && config.0.num_attention_heads + 2 * config.0.num_key_value_heads <= 65535;
+        layout.set_precision(config, options.precision)?;
         Ok(layout)
     }
 
@@ -203,11 +329,11 @@ impl<'gpu> Qwen2<'gpu> {
         options: ExecutionOptions,
     ) -> Result<u64, ForwardError> {
         let mut layout = Self::pooled_layout(config, context, options)?;
-        layout.scores = capacities.1;
-        layout.size_pool(config, u64::MAX, Some(pages), capacities.0)?;
-        Checkpoint::open(dir, config)?
-            .weight_bytes()
-            .checked_add(layout.bytes() + layout.sampler_bytes())
+        let workspace = layout.pool_minimum(config, capacities, Some(pages))?;
+        Checkpoint::open(dir, config)?;
+        WeightFootprint::new(config, 0..config.layers(), layout.precision, layout.fused)?
+            .resident
+            .checked_add(workspace)
             .ok_or(CudaError::Layout.into())
     }
 
@@ -219,7 +345,7 @@ impl<'gpu> Qwen2<'gpu> {
         pool: Option<((usize, usize), Option<u32>)>,
         stage: Option<&Stage>,
     ) -> Result<Self, ForwardError> {
-        let mut checkpoint = Checkpoint::open(dir, &config)?;
+        let checkpoint = Checkpoint::open_for(dir, &config, layout.precision)?;
         let stream = gpu.stream();
         // Leave room for library workspaces, allocator rounding and lazy module loads.
         let headroom = if pool.is_some() {
@@ -227,55 +353,40 @@ impl<'gpu> Qwen2<'gpu> {
         } else {
             256u64 << 20
         };
-        let (indices, weights) = match stage {
-            Some(s) => (s.layers.clone(), s.weight_bytes(&config)?),
-            None => (0..config.layers(), checkpoint.weight_bytes()),
+        let indices = stage.map_or(0..config.layers(), |s| s.layers.clone());
+        let footprint =
+            WeightFootprint::new(&config, indices.clone(), layout.precision, layout.fused)?;
+        let workspace = match pool {
+            Some((capacities, pages)) => layout.pool_minimum(&config, capacities, pages)?,
+            None => layout.bytes(),
         };
-        let required = weights
-            .checked_add(layout.bytes() + headroom)
+        let required = footprint
+            .resident
+            .checked_add(workspace + headroom)
             .ok_or(CudaError::Layout)?;
         let (free, _) = stream.context().mem_get_info().map_err(CudaError::from)?;
         if required > free as u64 {
             return Err(ForwardError::Memory { required, free });
         }
-        let mut upload = |prefix: &str, names: &[&str]| {
-            let mut host = Vec::new();
-            for &key in names {
-                let name = format!("{prefix}{key}");
-                let tensor = checkpoint
-                    .load(&name)
-                    .map_err(|e| ModelError::Weights(format!("{name}: {e}")))?;
-                if host.is_empty() {
-                    host = tensor;
-                } else {
-                    host.try_reserve_exact(tensor.len())
-                        .map_err(|e| ModelError::Weights(e.to_string()))?;
-                    host.extend_from_slice(&tensor);
-                }
-            }
-            stream.clone_htod(&host).map_err(|e| ForwardError::Weight {
-                name: format!("{prefix}{names:?}"),
-                source: e.into(),
-            })
+        let mut loader = Loader {
+            gpu,
+            checkpoint,
+            precision: layout.precision,
+            conversion: Default::default(),
         };
         let tied = if layout.with_head {
             Some((
-                upload("", &["model.embed_tokens.weight"])?,
-                upload("", &["model.norm.weight"])?,
+                loader.upload("", &["model.embed_tokens.weight"])?,
+                loader.upload("", &["model.norm.weight"])?,
             ))
         } else {
             None
         };
         let first_layer = indices.start;
         let layers = indices
-            .map(|i| {
-                Layer::load(layout.fused, |keys| {
-                    upload(&format!("model.layers.{i}."), keys)
-                })
-            })
+            .map(|i| Layer::load(&mut loader, &config, &format!("model.layers.{i}."), &layout))
             .collect::<Result<_, _>>()?;
-        if let Some(((sequences, scores), pages)) = pool {
-            layout.scores = scores;
+        if let Some(((sequences, _), pages)) = pool {
             stream.synchronize().map_err(CudaError::from)?;
             let (free, _) = stream.context().mem_get_info().map_err(CudaError::from)?;
             layout.size_pool(
@@ -306,7 +417,35 @@ impl<'gpu> Qwen2<'gpu> {
             layers,
             workspace,
             workspace_bytes,
+            footprint,
+            conversion: loader.conversion,
         })
+    }
+
+    /// Account for replayed launches too. Input width differs only for down_proj.
+    pub(crate) fn count_projections(
+        &self,
+        rows: usize,
+        stats: &mut crate::engine::ExecutionMetrics,
+    ) {
+        if self.footprint.scale_bytes == 0 {
+            return;
+        }
+        let first = &self.layers[0];
+        let fused = matches!(first.attention, AttentionProjections::Fused { .. });
+        let qkv = if fused { 1 } else { 3 };
+        let gate_up = if matches!(first.gate_up, GateUp::Fused(_)) {
+            1
+        } else {
+            2
+        };
+        let n = qkv + gate_up + 2;
+        let layers = self.layers.len() as u64;
+        let fallback = |width| u64::from(!crate::cuda::fused_supported(fused, rows, width));
+        stats.quantized_projections += n * layers;
+        stats.projection_fallbacks += ((n - 1) * fallback(self.config.hidden_size())
+            + fallback(self.config.intermediate_size()))
+            * layers;
     }
 
     pub(crate) fn pinned_bytes(&self) -> usize {
@@ -315,6 +454,14 @@ impl<'gpu> Qwen2<'gpu> {
             .as_ref()
             .map_or(0, |b| b.pinned_bytes())
     }
+    pub(crate) fn kv_page_bytes(&self) -> usize {
+        self.workspace.page_bytes
+    }
+
+    pub(crate) fn kv(&mut self) -> &mut [crate::cuda::LayerKv] {
+        &mut self.workspace.cache
+    }
+
     pub(crate) fn layers(&self) -> usize {
         self.layers.len()
     }
@@ -337,7 +484,19 @@ impl<'gpu> Qwen2<'gpu> {
         start: usize,
         score: bool,
     ) -> Result<Option<&Buffer>, ForwardError> {
-        self.execute(ids, start, score, |_, _| {})?;
+        if self.workspace.packed.is_some() {
+            let mut batch = crate::batch::Batch::new(self.workspace.layout.capacity);
+            let end = start.checked_add(ids.len()).ok_or(CudaError::Layout)?;
+            batch.push(
+                ids,
+                start,
+                0..end.div_ceil(crate::model::cache::BLOCK) as u32,
+                score,
+            )?;
+            self.dispatch(&batch, &Timeline::default(), None)?;
+        } else {
+            self.execute(ids, start, score, |_, _| {})?;
+        }
         Ok(score.then_some(&self.head.as_ref().ok_or(CudaError::Layout)?.logits))
     }
 
@@ -534,38 +693,70 @@ impl Layer {
         .map_err(check("input norm"))?;
         step.timeline.layer(gpu, "norm")?;
         trace("norm", w.norm.slice(..n));
-        let plan = match &self.projections {
-            Projections::Fused { qkv, bias, .. } => {
+        let fused = matches!(self.attention, AttentionProjections::Fused { .. });
+        let mut project = |x: CudaView<'_, f16>,
+                           weight: &LinearWeight,
+                           width,
+                           out: cudarc::driver::CudaViewMut<'_, f16>| {
+            gpu.project_into(
+                x,
+                weight,
+                width,
+                out,
+                w.scratch.as_mut(),
+                (fused, step.timeline),
+            )
+        };
+        let plan = match &self.attention {
+            AttentionProjections::Fused { qkv, bias } => {
                 let batch = w.packed.as_ref().ok_or(CudaError::Layout)?;
+                // The fused store uses a single reusable zero row for bias-free attention.
+                let bias = bias
+                    .as_ref()
+                    .or(w.zero_bias.as_ref())
+                    .ok_or(CudaError::Layout)?;
                 let len = t * bias.len();
-                gpu.linear_into(w.norm.slice(..n), qkv, h, w.gate.slice_mut(..len))
+                project(w.norm.slice(..n), qkv, h, w.gate.slice_mut(..len))
                     .map_err(check("QKV"))?;
                 step.timeline.layer(gpu, "qkv")?;
                 batch
-                    .qkv_store(
-                        gpu,
-                        w.gate.slice(..len),
-                        bias,
-                        w.q.slice_mut(..n),
-                        (&mut cache.k, &mut cache.v),
-                    )
+                    .qkv_store(gpu, w.gate.slice(..len), bias, w.q.slice_mut(..n), cache)
                     .map_err(check("QKV store"))?;
                 &batch.plan
             }
-            Projections::Split { qkv, bias, .. } => {
+            AttentionProjections::Split { qkv, bias } => {
                 let (keys, values, angles) = match &mut w.packed {
                     Some(batch) => (&mut batch.keys, &mut batch.values, &batch.angles),
-                    None => (&mut cache.k, &mut cache.v, &w.angles),
+                    None => {
+                        let crate::cuda::LayerKv::Fp16 { k, v } = cache else {
+                            return Err(CudaError::Layout.into());
+                        };
+                        (k, v, &w.angles)
+                    }
                 };
                 for (name, weight, bias, buf, rows) in [
-                    ("q", &qkv[0], &bias[0], &mut w.q, 0..n),
-                    ("k", &qkv[1], &bias[1], &mut *keys, step.kv.clone()),
-                    ("v", &qkv[2], &bias[2], &mut *values, step.kv.clone()),
+                    ("q", &qkv[0], bias.as_ref().map(|b| &b[0]), &mut w.q, 0..n),
+                    (
+                        "k",
+                        &qkv[1],
+                        bias.as_ref().map(|b| &b[1]),
+                        &mut *keys,
+                        step.kv.clone(),
+                    ),
+                    (
+                        "v",
+                        &qkv[2],
+                        bias.as_ref().map(|b| &b[2]),
+                        &mut *values,
+                        step.kv.clone(),
+                    ),
                 ] {
-                    gpu.linear_into(w.norm.slice(..n), weight, h, buf.slice_mut(rows.clone()))
+                    project(w.norm.slice(..n), weight, h, buf.slice_mut(rows.clone()))
                         .map_err(check(name))?;
-                    gpu.add(buf.slice_mut(rows.clone()), bias.as_view())
-                        .map_err(check(name))?;
+                    if let Some(bias) = bias {
+                        gpu.add(buf.slice_mut(rows.clone()), bias.as_view())
+                            .map_err(check(name))?;
+                    }
                     trace(name, buf.slice(rows));
                 }
                 let dim = config.head_dim();
@@ -584,9 +775,7 @@ impl Layer {
                     trace(name, buf.slice(rows));
                 }
                 if let Some(batch) = &w.packed {
-                    batch
-                        .scatter(gpu, &mut cache.k, &mut cache.v)
-                        .map_err(check("KV scatter"))?;
+                    batch.scatter(gpu, cache).map_err(check("KV scatter"))?;
                     &batch.plan
                 } else {
                     w.plan.as_ref().ok_or(CudaError::Layout)?
@@ -599,8 +788,7 @@ impl Layer {
                 plan,
                 step.start,
                 w.q.slice(..n),
-                &cache.k,
-                &cache.v,
+                cache,
                 context.slice_mut(..n),
             )
             .map_err(check("causal attention"))?;
@@ -612,29 +800,43 @@ impl Layer {
                 plan,
                 step.start,
                 w.q.slice(..n),
-                &cache.k,
-                &cache.v,
+                cache,
                 w.norm.slice_mut(..n),
             )
             .map_err(check("tiled attention"))?;
         }
         step.timeline.layer(gpu, "attention")?;
         trace("context", w.norm.slice(..n));
-        gpu.linear_into(w.norm.slice(..n), &self.output, h, w.q.slice_mut(..n))
-            .map_err(check("o_proj"))?;
-        match &self.projections {
-            Projections::Fused { gate_up, .. } => {
-                step.timeline.layer(gpu, "output")?;
-                gpu.residual_norm(
-                    w.hidden.slice_mut(..n),
-                    w.q.slice(..n),
-                    &self.post,
-                    p.rms_norm_eps,
-                    w.norm.slice_mut(..n),
-                )
-                .map_err(check("residual norm"))?;
-                step.timeline.layer(gpu, "post")?;
-                gpu.linear_into(w.norm.slice(..n), gate_up, h, w.up.slice_mut(..2 * m))
+        project(w.norm.slice(..n), &self.output, h, w.q.slice_mut(..n)).map_err(check("o_proj"))?;
+        if fused {
+            step.timeline.layer(gpu, "output")?;
+            gpu.residual_norm(
+                w.hidden.slice_mut(..n),
+                w.q.slice(..n),
+                &self.post,
+                p.rms_norm_eps,
+                w.norm.slice_mut(..n),
+            )
+            .map_err(check("residual norm"))?;
+        } else {
+            gpu.add(w.hidden.slice_mut(..n), w.q.slice(..n))
+                .map_err(check("attention residual"))?;
+            step.timeline.layer(gpu, "output")?;
+            trace("residual", w.hidden.slice(..n));
+
+            gpu.rms_norm(
+                w.hidden.slice(..n),
+                &self.post,
+                p.rms_norm_eps,
+                w.norm.slice_mut(..n),
+            )
+            .map_err(check("post-attention norm"))?;
+            trace("post", w.norm.slice(..n));
+        }
+        step.timeline.layer(gpu, "post")?;
+        match &self.gate_up {
+            GateUp::Fused(gate_up) => {
+                project(w.norm.slice(..n), gate_up, h, w.up.slice_mut(..2 * m))
                     .map_err(check("gate up"))?;
                 gpu.gate_up(
                     w.up.slice(..2 * m),
@@ -643,26 +845,12 @@ impl Layer {
                 )
                 .map_err(check("activation"))?;
             }
-            Projections::Split { gate_up, .. } => {
-                gpu.add(w.hidden.slice_mut(..n), w.q.slice(..n))
-                    .map_err(check("attention residual"))?;
-                step.timeline.layer(gpu, "output")?;
-                trace("residual", w.hidden.slice(..n));
-
-                gpu.rms_norm(
-                    w.hidden.slice(..n),
-                    &self.post,
-                    p.rms_norm_eps,
-                    w.norm.slice_mut(..n),
-                )
-                .map_err(check("post-attention norm"))?;
-                step.timeline.layer(gpu, "post")?;
-                trace("post", w.norm.slice(..n));
+            GateUp::Split(gate_up) => {
                 for (name, weight, buf) in [
                     ("gate", &gate_up[0], &mut w.gate),
                     ("up", &gate_up[1], &mut w.up),
                 ] {
-                    gpu.linear_into(w.norm.slice(..n), weight, h, buf.slice_mut(..m))
+                    project(w.norm.slice(..n), weight, h, buf.slice_mut(..m))
                         .map_err(check(name))?;
                     trace(name, buf.slice(..m));
                 }
@@ -672,7 +860,7 @@ impl Layer {
         }
         step.timeline.layer(gpu, "gate_up")?;
         trace("product", w.gate.slice(..m));
-        gpu.linear_into(
+        project(
             w.gate.slice(..m),
             &self.down,
             p.intermediate_size,

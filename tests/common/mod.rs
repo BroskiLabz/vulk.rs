@@ -10,6 +10,20 @@ pub fn compare(
     max_abs: f32,
     max_relative_l2: f64,
 ) -> Vec<f32> {
+    let (expected, peak, relative) = measure(data, name, actual, rows);
+    assert!(
+        peak <= max_abs && relative <= max_relative_l2,
+        "{name} max={peak} rel={relative}"
+    );
+    expected
+}
+
+pub fn measure(
+    data: &SafeTensors<'_>,
+    name: &str,
+    actual: &[f16],
+    rows: usize,
+) -> (Vec<f32>, f32, f64) {
     let t = data.tensor(name).unwrap();
     assert_eq!(t.dtype(), Dtype::F32);
     assert_eq!(t.shape(), [rows, actual.len() / rows], "{name}");
@@ -32,11 +46,11 @@ pub fn compare(
     }
     let relative = (error / energy.max(f64::MIN_POSITIVE)).sqrt();
     println!("{name} max={peak:.6} rel={relative:.7}");
-    assert!(
-        peak <= max_abs && relative <= max_relative_l2,
-        "{name} max={peak} rel={relative}"
-    );
-    expected
+    (expected, peak, relative)
+}
+
+pub fn top<T: PartialOrd>(scores: &[T]) -> usize {
+    (1..scores.len()).fold(0, |best, i| if scores[i] > scores[best] { i } else { best })
 }
 
 pub fn compare_logits(
@@ -46,9 +60,6 @@ pub fn compare_logits(
     max_abs: f32,
     max_relative_l2: f64,
 ) -> u32 {
-    fn top<T: PartialOrd>(scores: &[T]) -> usize {
-        (1..scores.len()).fold(0, |best, i| if scores[i] > scores[best] { i } else { best })
-    }
     assert_eq!(logits.len(), 151936);
     let reference = compare(data, name, logits, 1, max_abs, max_relative_l2);
     let best = top(logits);

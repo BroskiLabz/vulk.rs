@@ -1,4 +1,5 @@
 //! Request-local sampling contract. The CPU implementation is a test oracle.
+use crate::model::KvLayout;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -48,7 +49,7 @@ pub struct SamplingError(pub &'static str);
 
 impl GenerationConfig {
     pub fn validate(&self, legal: &[u8]) -> Result<(), SamplingError> {
-        if !(1..=4096).contains(&self.max_new_tokens) {
+        if !(1..=KvLayout::MAX_GENERATED).contains(&self.max_new_tokens) {
             return Err(SamplingError("invalid output length"));
         }
         if !(0.0..=2.).contains(&self.temperature)
@@ -97,14 +98,12 @@ impl GenerationConfig {
             self.top_k.unwrap_or(vocab)
         }
     }
-    #[cfg(feature = "cuda")]
     pub(crate) fn fast(&self) -> bool {
         self.temperature == 0.
             && !self.logprobs
             && self.banned_tokens.is_empty()
             && !self.penalized()
     }
-    #[cfg(feature = "cuda")]
     pub(crate) fn penalized(&self) -> bool {
         self.repetition_penalty != 1. || self.frequency_penalty != 0. || self.presence_penalty != 0.
     }
@@ -122,6 +121,11 @@ pub struct TokenLogprob {
     pub top: Vec<Alternative>,
 }
 
+pub(crate) fn history_fits(prompt: usize, generated: usize, context: usize) -> bool {
+    generated <= KvLayout::MAX_GENERATED
+        && prompt.checked_add(generated).is_some_and(|n| n <= context)
+}
+
 /// Scores are normalized after filtering. Greedy scores use unit temperature
 /// while the choice itself is always the first candidate.
 pub fn reference(
@@ -135,6 +139,7 @@ pub fn reference(
     c.validate(legal)?;
     if logits.len() != legal.len()
         || !(0.0..1.).contains(&draw)
+        || !history_fits(prompt.len(), output.len(), KvLayout::MAX_CONTEXT)
         || prompt
             .iter()
             .chain(output)
@@ -142,6 +147,13 @@ pub fn reference(
     {
         return Err(SamplingError("invalid row or random draw"));
     }
+    // Keep validation above, but avoid scanning the history for every logit.
+    let prompt = if c.repetition_penalty == 1. {
+        &[]
+    } else {
+        prompt
+    };
+    let output = if c.penalized() { output } else { &[] };
     let mut v = Vec::new();
     for (i, &x) in logits.iter().enumerate() {
         let id = i as u32;
@@ -211,10 +223,8 @@ pub fn reference(
     })
 }
 
-#[cfg(feature = "cuda")]
 pub(crate) struct Draws(Option<rand_chacha::ChaCha8Rng>);
 
-#[cfg(feature = "cuda")]
 impl Draws {
     pub fn new(c: &GenerationConfig) -> Result<Self, SamplingError> {
         use rand_core::{SeedableRng, TryRngCore};
@@ -235,6 +245,7 @@ impl Draws {
     }
     // Key unused speculative draws by the committed prefix and lane. A
     // discarded suffix cannot donate a draw to the next verification.
+    #[cfg(feature = "cuda")]
     pub fn speculative(&mut self, start: usize, offset: usize, kind: u64) -> f32 {
         self.draw(1 + start as u64 * 3 + kind, offset)
     }

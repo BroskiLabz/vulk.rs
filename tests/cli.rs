@@ -1,10 +1,6 @@
-#![cfg(feature = "cuda")]
-use std::{
-    error::Error,
-    io::Write,
-    path::PathBuf,
-    process::{Command, Stdio},
-};
+use std::{error::Error, process::Command};
+#[cfg(feature = "cuda")]
+use std::{io::Write, path::PathBuf, process::Stdio};
 
 #[test]
 fn help_without_a_device() -> Result<(), Box<dyn Error>> {
@@ -12,10 +8,11 @@ fn help_without_a_device() -> Result<(), Box<dyn Error>> {
         .arg("--help")
         .output()?;
     assert!(result.status.success());
-    assert!(String::from_utf8(result.stdout)?.contains("--prompt"));
+    assert!(String::from_utf8(result.stdout)?.contains("--backend"));
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires T4 and pinned 0.5B model"]
 fn prompt_and_repl() -> Result<(), Box<dyn Error>> {
@@ -56,5 +53,33 @@ fn prompt_and_repl() -> Result<(), Box<dyn Error>> {
     assert!(text.contains("Berlin"), "{text:?}");
     assert!(text.ends_with("The capital of France is Paris.\n"));
     assert!(!text.contains("<|"));
+    Ok(())
+}
+
+#[test]
+fn backend_and_precision_errors_precede_loading() -> Result<(), Box<dyn Error>> {
+    for invalid in [
+        "--weight-precision fp8",
+        "--weight-precision packed-int8-g32 --quant-group-size 64",
+        "--weight-precision packed-int4-g16",
+        "--weight-precision packed-fp16",
+        "--weight-precision int8 --weight-precision int4",
+        "--quant-group-size 128",
+        "--weight-precision int4 --quant-group-size 48",
+        "--weight-precision int4 --quant-group-size 128 --quant-group-size 128",
+        "--backend cpu --backend cpu",
+        "--backend tpu",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vulk"))
+            .args(["--model", "missing"])
+            .args(invalid.split_whitespace())
+            .output()?;
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr)?;
+        assert!(
+            !error.contains("I/O") && !error.contains("CUDA driver"),
+            "{error}"
+        );
+    }
     Ok(())
 }

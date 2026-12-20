@@ -47,10 +47,29 @@ impl Client {
     pub(crate) fn aggregate(&self, replicas: &[Metrics]) -> Metrics {
         let mut m = Metrics::default();
         for r in replicas {
+            m.execution.precision = r.execution.precision;
+            m.execution.draft_precision = r.execution.draft_precision;
             macro_rules! add {
                 ($($($field:ident).+),+ $(,)?) => { $(m.$($field).+ += r.$($field).+;)+ };
             }
+            m.kv.page_bytes = r.kv.page_bytes;
             add!(
+                kv.payload_bytes,
+                kv.scale_bytes,
+                kv.draft_bytes,
+                kv.host_capacity,
+                kv.host_used,
+                kv.pinned_bytes,
+                kv.inflight_pages,
+                kv.saved_requests,
+                kv.offloads,
+                kv.restores,
+                kv.offload_bytes,
+                kv.restore_bytes,
+                kv.transfer_time,
+                kv.transfer_failures,
+                kv.fallbacks,
+                kv.overlaps,
                 steps,
                 positions,
                 committed,
@@ -98,6 +117,12 @@ impl Client {
                 execution.graph_bytes,
                 execution.pinned_bytes,
                 execution.workspace_bytes,
+                execution.weight_bytes,
+                execution.scale_bytes,
+                execution.quantization_workspace_bytes,
+                execution.weight_conversion,
+                execution.quantized_projections,
+                execution.projection_fallbacks,
                 execution.prepared,
                 execution.reused,
                 execution.rebuilt,

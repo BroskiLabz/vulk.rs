@@ -2,10 +2,11 @@
 
 Rust inference engine for text generation. [Architecture](docs/architecture.md) · [Diagram](Architecture.svg)
 
-Phase 7 serves Qwen2.5 Instruct 0.5B or 3B on one or two NVIDIA T4s.
+vulk.rs supports Qwen2.5 Instruct 0.5B and 3B and SmolLM2-135M-Instruct.
+Run one request at a time on CPU or serve batches on one or two NVIDIA T4s.
 Clients can share the Rust engine or connect over HTTP. Requests share model
 weights and a paged KV pool. Each request owns its sampling and output state.
-Python is used for independent validation.
+Python is used for independent validation and optional offline calibration.
 
 ## Run the HTTP server
 
@@ -108,6 +109,93 @@ also includes any outstanding forward work on the same CUDA stream. Measure
 network receipt separately. The worker publishes snapshots at step boundaries
 approximately every 100 ms and when idle.
 
+## Context and KV storage
+
+Both binaries default to a 4,096-token window and FP16 keys and values.
+Use `--context` to request up to 32,768 tokens on Qwen2.5 or 8,192 on
+SmolLM2. The model's own position limit also applies. The maximum generated
+length stays at 4,096 tokens per request.
+
+* `--kv-precision int8` halves the code storage and adds two scale bytes
+  per key or value head. It works independently of weight precision.
+  **Keep FP16 for quality-sensitive requests.** Compressed KV is experimental.
+* The server accepts `--pages N` for a fixed pool of 16-token pages.
+  One request must fit entirely on the GPU, including its generation budget.
+* The server can save preempted private histories with `--kv-offload auto
+  --host-kv-mib 512`. Use `always` to try every eligible history. The budget
+  covers saved KV across all replicas. Each stage also uses up to 4 MiB of
+  pinned transfer storage. The default is `off`, with no host allocation for KV.
+
+See [Phase 9 configuration and validation](docs/phase-9.md) for memory
+sizes, accuracy, performance and reproduction commands.
+
+## Model and weight precision selection
+
+**Use FP16 for quality-sensitive work.** It remains the default for both
+target and draft. All quantized modes are experimental. Only the offline
+3B INT8 recipe met both numerical thresholds on both evaluation sets.
+See [Phase 8.1 measurements and setup](docs/phase-8.1.md) and the
+[original Phase 8 results](#phase-8-validation).
+
+```sh
+# A local single-request worker without a CUDA dependency.
+cargo run --locked --release -- --backend cpu --model "$VULK_MODELS/SmolLM2" \
+  --prompt "What is the capital of France?" --max-new-tokens 16
+
+# Keep the target in FP16 and compress just the speculative draft.
+bash tools/reference/cuda12.sh target/release/vulk-server \
+  --model "$VULK_MODELS/3B" --speculation model --draft-model "$VULK_MODELS/0.5B" \
+  --draft-weight-precision int8
+```
+
+Both binaries accept `--weight-precision`. The server accepts
+`--draft-weight-precision` with a draft model. These are startup settings.
+Use `int8` or `int4` for conversion at load, `packed-int8-g32` or
+`packed-int4-g32` for the calibrated weights, or `mixed-int4-int8` for
+the fixed Qwen 3B profile. Packed modes require the matching sidecar
+beside the original weights. They fail if it is missing or incompatible.
+The CLI defaults to CUDA when compiled with that feature and CPU otherwise.
+Use `--backend cpu` to select the portable worker explicitly. It maintains a
+single request's KV cache, reuses the loaded weights and workspace, and processes
+prompt tokens sequentially. The server, CUDA graphs, continuous batching,
+speculation and multi-GPU execution require CUDA.
+
+* [Config](src/model/mod.rs) selects Qwen2 or the supported, bias-free
+  SmolLM2 Llama profile. Use `Tokenizer::render_chat` for that checkpoint's
+  default system message. The standalone `render_chat` retains Qwen defaults.
+  Both use tied embeddings and checked BF16 safetensors. Other Llama variants,
+  third-party packed formats and custom chat templates are unsupported.
+* [CPU](src/cpu.rs) exposes `CpuModel::forward`. [CpuGenerator](src/generation.rs)
+  exposes the same streaming and cancellation semantics as `Generator`, plus
+  `generate_with` for seeded sampling, scores and stop strings. CUDA callers can
+  use `Qwen2::load_with_precision` or `Generator::load_with_precision`.
+  Existing constructors still use FP16. When constructing `ExecutionOptions`
+  with a struct literal, set `precision` and `draft_precision` or inherit them
+  with `..ExecutionOptions::optimized()` or `..Default::default()`.
+* [Packing](src/model/quantization.rs) converts projections at load after
+  rounding to FP16. Each output row uses independent groups of 128 columns
+  by default. Select 32 or 64 using the suffix `-g32` or `-g64` on a
+  uniform mode, or use `--quant-group-size 32|64|128` for both quantized
+  models. The mixed profile always uses groups of 32.
+  Divide the group absolute maximum by 127 or 7, store the scale in FP16,
+  round codes to nearest with ties to even and clamp symmetrically. INT4
+  puts the even column in the low nibble. Embeddings, norms, biases and KV
+  remain FP16. The original files are unchanged.
+* [CUDA projections](kernels/quantization.cu) unpack weights in registers
+  and accumulate in FP32. Optimized execution uses Turing Tensor Cores for
+  2–32 rows at widths divisible by 32 and a warp dot product for the
+  remaining 1–8 row cases at widths divisible by four. Other shapes and direct execution reconstruct
+  one projection into a reusable FP16 buffer for cuBLAS. The placement plan
+  budgets this scratch separately on each stage. Less weight memory does
+  not guarantee higher throughput.
+* `/metrics` reports model and draft precision in `vulk_model_info`.
+  `vulk_model_weight_bytes` includes `vulk_quantization_scale_bytes`.
+  `vulk_workspace_bytes` includes `vulk_quantization_workspace_bytes`.
+  Counts aggregate across loaded stages, drafts and replicas. Projection
+  and fallback counters include graph replay. Conversion time measures
+  host packing. Dequantization time only measures instrumented target
+  fallback kernels under detailed profiling. Zero can mean no timing data.
+
 ## Phase 7 multi-GPU serving
 
 Keep `--device 0` for one GPU. With two visible GPUs, choose independent
@@ -137,7 +225,7 @@ capability and the selected placement. All owners must load before readiness.
 
 The planner includes FP16 weights, temporary storage, the sampler, a mandatory
 draft, a minimum working cache and allocation margins on each GPU. By default
-it budgets for at least one full context. An explicit Rust `EngineConfig.pages`
+it budgets for at least one full context. An explicit `--pages` or Rust `EngineConfig.pages`
 sets the physical pool size and can reduce admission capacity. Automatic
 splitting maximizes common usable pages up to the active-context limit,
 then favors even layer counts. Inspect stage times with `--profile summary`
@@ -421,7 +509,8 @@ the p95 between nonempty updates sent to the local channel.
 
 ## Generate text
 
-Use a local checkpoint directory containing the files in the [manifest](tools/reference/SHA256SUMS).
+Use a local checkpoint directory containing the files in the [Qwen manifest](tools/reference/SHA256SUMS)
+or the [SmolLM2 manifest](tools/reference/quality.py).
 The [T4 setup](#reproduce-the-checks-on-a-t4) below downloads both pinned snapshots.
 Make CUDA 12.8 NVRTC, cuBLAS and the CUDA headers available to the process.
 
@@ -437,8 +526,8 @@ The single-prompt command writes only the generated text to stdout. Diagnostics
 go to stderr. Omit `--prompt` for interactive chat. Enter one turn per line,
 `/reset` to clear the conversation or `/quit` to exit. Each turn renders the full
 history and starts a fresh request. The default budget is 128 new tokens.
-Formatted prompt length plus budget must fit `--context` (default and maximum
-4,096). The worker rejects overlong input without truncating it.
+The formatted prompt and generation budget must fit `--context` (default 4,096).
+The worker rejects overlong input without truncating it.
 
 ### Single-request Rust API and cache lifetime
 
@@ -451,8 +540,9 @@ alternating user and assistant messages ending in a user turn. Pass an
 * Prefill appends up to 256 tokens per step. Only the final chunk projects logits.
   Decode consumes exactly the previous sampled ID. After a successful completion,
   valid KV length is prompt length plus committed output length minus one.
-* Each layer retains post-RoPE keys and biased values in FP16 with 16-token pages.
-  At 4,096 positions the [cache](src/model/cache.rs) uses 48 MiB for 0.5B and
+* Each layer retains post-RoPE keys and projected values in 16-token pages.
+  Use `Generator::load_with_kv` or `CpuGenerator::load_with_kv` to choose
+  the storage precision. At 4,096 positions the default FP16 [cache](src/model/cache.rs) uses 48 MiB for 0.5B and
   144 MiB for 3B. A new request resets the logical prefix to zero. Causal row
   bounds keep stale or provisional slots invisible.
 * [Device argmax](kernels/sampling.cu) masks padded IDs, rejects nonfinite scores
@@ -573,6 +663,35 @@ The script expects `0.5B/` and `3B/` under `VULK_MODELS`, with regular checkpoin
 Keep generated artifacts outside the repository. To run only the Rust model tests against
 existing snapshots, use `cargo test --locked --release --test models -- --include-ignored`.
 
+### Reproduce the Phase 8 checks
+
+For calibrated weights, use the [Phase 8.1 procedure](docs/phase-8.1.md#reproduction).
+
+In the same environment, allow another 300 MB for SmolLM2 and extra
+space for reference scores. The [runner](tools/reference/check-quantized.sh)
+verifies hashes, measures quality, compares CPU and CUDA results with
+independent references and exercises the server over loopback.
+
+```sh
+bash tools/reference/check-quantized.sh --download
+# With two T4s and all three snapshots already present
+CUDA_VISIBLE_DEVICES=0,1 VULK_DUAL=1 VULK_BENCH=1 VULK_SANITIZE=1 \
+  VULK_QUANT_SOAK=1 bash tools/reference/check-quantized.sh
+```
+
+The full two-device run includes five and a half hours of sustained profiles when
+run serially. `quality-<model>.json` in `$VULK_REFERENCE` contains the
+revision, corpus digest, prompt, token IDs and per-precision measurements.
+Check the `gate` field for quality. An experimental mode can pass all
+implementation checks while falling short of the quality target.
+
+### Reproduce the Phase 9 checks
+
+With the three pinned snapshots and the same Python environment, run
+`bash tools/reference/check-kv.sh`. See the [Phase 9 report](docs/phase-9.md#reproduction)
+for the two-device, sustained-load, benchmark and numerical checks.
+The optional INT8 KV promotion check currently fails on Qwen.
+
 ### Reproduce the two-T4 checks
 
 With the same virtual environment and snapshots, expose both GPUs and run
@@ -628,6 +747,137 @@ The absolute error limit of `2e-5` applies to the seeded FP32 attention probes o
 | --- | ---: | ---: | ---: | ---: |
 | 0.5B | 290 | 14 / 2 | 64 | 4.77e-7 |
 | 3B | 434 | 16 / 2 | 128 | 7.16e-7 |
+
+## Phase 8 validation
+
+The [quality evaluation](tools/reference/quality.py) scored every next
+token in 16 fixed passages, with 680 decisions per Qwen model and 874
+for SmolLM2. Eager Transformers used the same checkpoint before and after
+independent NumPy packing and reconstruction. These numbers measure the
+effect of weight conversion. Rust parity checks are separate. The small
+sample does not estimate performance on a production workload.
+
+| Model | FP16 perplexity | INT8 change | INT8 top-1 agreement | INT4 change | INT4 top-1 agreement |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5 0.5B | 11.915 | −0.09% | 97.50% | +35.94% | 65.59% |
+| Qwen2.5 3B | 7.412 | +0.84% | 97.79% | +116.54% | 61.18% |
+| SmolLM2 135M | 15.027 | +0.01% | 96.11% | +71.30% | 58.01% |
+
+INT8 requires at most 1% higher perplexity and at least 98% agreement.
+INT4 requires at most 5% higher perplexity and at least 90% agreement.
+INT8 met the perplexity requirement on all three models. Neither mode
+met both requirements on any model with 128-column groups.
+For example, the 0.5B INT4 model picked `7` for the follow-up question
+“And 3 + 3?” where FP16 picked `6`. The reconstructed Transformers model
+made the same error.
+
+### Correctness and stability
+
+The two-T4 Kaggle run used CUDA 12.8 and the pinned snapshots.
+The one-device regression suite passed 124 tests, and the two-device
+suite passed six. Another nine distinct checks covered CPU reference
+scores, packing, the SmolLM2 snapshot, CUDA intermediate tensors and
+single- and dual-device generation. LLVM recorded 7,290 of 7,551
+executable Rust source lines (96.54%, excluding tests). Coverage combines
+the lines reached by each binary using profiles matched by build ID.
+
+The [packing test](tests/quality.rs) checks codes, scales and reconstructed
+FP16 values exactly, including odd row widths, ties and extreme values.
+Across the nine CPU comparisons on IDs `[1, 10, 42]`, the largest absolute
+logit error was 0.1221 and the largest relative L2 error was 1.16%.
+The CPU and CUDA CLIs produced identical bytes within each precision on
+the SmolLM2 capital-of-France prompt with an eight-token limit.
+
+The CUDA comparison keeps the existing logit limits of 0.35 absolute and
+3% relative L2 and requires an exact greedy ID at every step. The new
+first-layer fixture allows 0.0625 absolute and 1.2% relative L2. Final
+hidden-state limits are 0.35 and 0.6% for FP16, 0.625 and 0.75% for
+quantized weights. These intermediate limits were calibrated on the
+T4 fixtures. The original FP16 regression limits are unchanged. All 18
+greedy decisions matched the respective reference. The largest absolute
+logit error on CUDA was 0.1875, with relative L2 below 0.77%.
+
+Compute Sanitizer reported zero errors or hazards for the packed projection
+tests under memcheck, initcheck, synccheck and racecheck. Memcheck also
+reported zero errors and leaks across the SmolLM2 generation matrix.
+
+| Workload | Minutes | Completed | Cancelled | Committed IDs |
+| --- | ---: | ---: | ---: | ---: |
+| SmolLM2 INT8 | 30 | 123,201 | 9,126 | 1,716,841 |
+| Qwen 3B INT8 | 30 | 7,452 | 552 | 104,880 |
+| Qwen 3B INT4 | 60 | 15,854 | 1,174 | 223,128 |
+| INT4 with CUDA graphs | 30 | 7,965 | 590 | 112,100 |
+| INT4 with INT8 draft | 30 | 11,421 | 846 | 160,740 |
+| INT4 with six KV pages | 30 | 2,982 | 426 | 42,600 |
+| INT4 with two replicas | 30 | 11,448 | 848 | 161,120 |
+| INT4 with two pipeline stages | 30 | 8,559 | 634 | 120,460 |
+
+All eight engine profiles finished with zero failed requests, 188,882
+completions and 14,196 deliberate cancellations. Each checked that free
+device memory remained within 64 MiB of its post-warm-up baseline and
+no live or reserved KV pages remained after draining.
+The six-page workload triggered 1,278 preemptions. The draft proposed
+115,056 IDs. The 30-minute 3B INT4 HTTP run completed 1,872 rounds of
+JSON, streaming and cancellation checks. Peak sampled server RSS was
+100 KiB above its post-warm-up baseline.
+
+### Resident memory
+
+These are model tensor payloads in MiB on a single T4. The last column
+is additional reusable scratch in the optimized CUDA configuration for
+either packed mode. The totals exclude KV, general workspace, graphs,
+driver allocations and host-side staging.
+
+| Model | FP16 | INT8 | INT4 | INT8 reduction | INT4 reduction | Reconstruction scratch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5 0.5B | 942.29 | 606.37 | 435.75 | 35.65% | 53.76% | 16.63 |
+| Qwen2.5 3B | 5,885.96 | 3,281.30 | 1,958.30 | 44.25% | 66.73% | 86.00 |
+| SmolLM2 135M | 256.57 | 157.03 | 106.41 | 38.80% | 58.53% | 3.38 |
+
+### Precision benchmarks
+
+One T4, optimized execution, one warm-up and five measured bursts per
+batch size, with 12 output IDs per request. Rates are median aggregate
+output IDs/s including prompt processing. Load time includes packing
+and engine initialization. Each configuration also passed a separate
+4,094-token prompt with a two-token generation budget.
+
+| Model | Weights | Load (s) | Batch 1 | Batch 8 | Batch 32 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen2.5 0.5B | FP16 | 4.23 | 162.19 | 1,043.08 | 2,167.05 |
+| | INT8 | 7.91 | 156.12 | 475.34 | 987.99 |
+| | INT4 | 8.34 | 172.05 | 516.23 | 1,129.09 |
+| Qwen2.5 3B | FP16 | 20.73 | 34.43 | 205.35 | 406.26 |
+| | INT8 | 55.80 | 28.43 | 72.03 | 148.09 |
+| | INT4 | 61.54 | 33.06 | 78.56 | 172.27 |
+| SmolLM2 135M | FP16 | 1.25 | 367.37 | 2,131.16 | 4,601.66 |
+| | INT8 | 2.68 | 360.55 | 1,362.03 | 2,756.60 |
+| | INT4 | 2.84 | 377.88 | 1,433.42 | 3,053.07 |
+
+At batches of 8 and 32, FP16 was faster on every model. The packed paths
+save memory at the cost of extra work during load and inference. At batch
+32 the CUDA path reconstructs projections into scratch before cuBLAS.
+
+### FP16 regression check
+
+On the same T4, the [engine benchmark](tests/execution.rs) ran in Phase 7
+(`e1eabac`), Phase 8, Phase 8, Phase 7 order. Each run used a warm-up and
+five timed trials. Comparing each revision's mean of two median rates
+across eight workloads, throughput changed by −1.60% to +0.31%.
+The largest increases in the mean of the two rolling p95s were 1.85%
+for first token and 2.65% for inter-token latency. All were within the
+3% throughput and 5% latency regression budgets.
+
+| Qwen2.5 | Execution | Active | Phase 7 IDs/s | Phase 8 IDs/s |
+| --- | --- | ---: | ---: | ---: |
+| 0.5B | Direct | 8 | 655.17 | 650.44 |
+| 0.5B | Direct | 32 | 1,861.51 | 1,834.72 |
+| 0.5B | Optimized | 8 | 799.80 | 789.28 |
+| 0.5B | Optimized | 32 | 2,205.88 | 2,170.64 |
+| 3B | Direct | 8 | 146.01 | 145.79 |
+| 3B | Direct | 32 | 368.75 | 368.02 |
+| 3B | Optimized | 8 | 156.24 | 155.74 |
+| 3B | Optimized | 32 | 403.18 | 404.42 |
 
 ## Phase 7 two-T4 validation
 

@@ -92,7 +92,7 @@ impl Graphs {
                 {
                     continue;
                 }
-                let mut b = Batch::default();
+                let mut b = Batch::new(context);
                 for i in 0..n {
                     b.push(
                         &[0],

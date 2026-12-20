@@ -70,10 +70,15 @@ impl<'gpu> Draft<'gpu> {
         let (target, target_bytes) = target;
         let config = Config::load(path)?;
         let vocab = config.vocab_size();
+        if vocab != target.vocab_size() {
+            return Err(ModelError::Config(
+                "draft tokenizer, vocabulary and EOS IDs must match target",
+            )
+            .into());
+        }
         let legal = Tokenizer::load(path, &config)?.legal_ids(vocab);
         let settings = fs::read(path.join("generation_config.json")).map_err(ModelError::Io)?;
-        if vocab != target.vocab_size()
-            || config.eos_token_id() != target.eos_token_id()
+        if config.eos_token_id() != target.eos_token_id()
             || generation::stop_ids(&settings, config.eos_token_id(), &legal)? != eos
             || fs::read(path.join("tokenizer.json")).map_err(ModelError::Io)?
                 != fs::read(dir.join("tokenizer.json")).map_err(ModelError::Io)?
@@ -102,9 +107,16 @@ impl<'gpu> Draft<'gpu> {
             }
             return Err(ForwardError::Memory { required, free }.into());
         }
-        let (model, _) =
-            Qwen2::pooled(gpu, path, config, cfg.context, (n, n), Some(pages), options)?;
-        let mut picker = Sampler::new(gpu, &legal, n)?;
+        let (model, _) = Qwen2::pooled(
+            gpu,
+            path,
+            config,
+            cfg.context,
+            (n, n),
+            Some(pages),
+            options.for_draft(),
+        )?;
+        let mut picker = Sampler::new(gpu, &legal, n, cfg.context)?;
         picker.compact(options.compact_sampling);
         Ok(Some(Self {
             gpu,
@@ -113,18 +125,20 @@ impl<'gpu> Draft<'gpu> {
             width,
             per,
             lanes: vec![Lane::default(); n],
-            batch: Batch::default(),
+            batch: Batch::new(cfg.context),
             readback: Readback::new(gpu, Sampler::words(n))?,
             q: Distributions::new(gpu, vocab, n * width)?,
         }))
     }
 
-    pub(in crate::engine) fn account(&self, stats: &mut Metrics, vocab: usize) {
+    pub(in crate::engine) fn account(&self, stats: &mut Metrics) {
         let n = self.lanes.len();
         let (scratch, pinned) = self.q.bytes();
+        stats.execution.account_weights(&self.model);
         stats.speculation.draft_pages = n * self.per;
+        stats.kv.draft_bytes = stats.speculation.draft_pages * self.model.kv_page_bytes();
         stats.execution.workspace_bytes +=
-            self.model.workspace_bytes + Sampler::bytes(vocab, n) + scratch;
+            self.model.workspace_bytes + self.picker.workspace_bytes() + scratch;
         stats.execution.pinned_bytes +=
             self.model.pinned_bytes() + self.picker.pinned_bytes() + 4 * Sampler::words(n) + pinned;
     }
@@ -147,6 +161,7 @@ impl<'gpu> Draft<'gpu> {
         eos: &[u32],
         vocab: usize,
         stats: &mut SpeculationMetrics,
+        execution: &mut ExecutionMetrics,
         mut catch_up: usize,
     ) -> Result<(), GenerationError> {
         let mut claimed = [false; LANES];
@@ -216,6 +231,7 @@ impl<'gpu> Draft<'gpu> {
                 return Ok(());
             }
             stats.draft_positions += batch.ids.len() as u64;
+            self.model.count_projections(batch.ids.len(), execution);
             let logits = self.model.dispatch(batch, &Timeline::default(), None)?;
             let n = batch.scores.len();
             let result = logits

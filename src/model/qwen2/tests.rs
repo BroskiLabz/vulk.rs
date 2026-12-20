@@ -1,3 +1,5 @@
+#[path = "../../../tests/common/precision.rs"]
+mod precision;
 use super::*;
 use safetensors::SafeTensors;
 #[path = "../../../tests/common/mod.rs"]
@@ -109,7 +111,10 @@ fn cached_replay() -> Result<(), Box<dyn Error>> {
             // Every earlier key and value, in every layer, must stay bit identical.
             let mut current = Vec::new();
             for layer in &w.cache {
-                for buf in [&layer.k, &layer.v] {
+                let crate::cuda::LayerKv::Fp16 { k, v } = layer else {
+                    panic!("expected FP16")
+                };
+                for buf in [k, v] {
                     if start != 0 {
                         let old = stream.clone_dtoh(&buf.slice(w.layout.range(0, start)?))?;
                         stream.synchronize()?;
@@ -309,7 +314,10 @@ fn packed_isolation() -> Result<(), Box<dyn Error>> {
                 }
                 let w = &model.workspace;
                 for i in [0, model.layers.len() / 2, model.layers.len() - 1] {
-                    for (kind, buf) in [("k", &w.cache[i].k), ("v", &w.cache[i].v)] {
+                    let crate::cuda::LayerKv::Fp16 { k, v } = &w.cache[i] else {
+                        panic!("expected FP16")
+                    };
+                    for (kind, buf) in [("k", k), ("v", v)] {
                         let data = stream.clone_dtoh(&buf.slice(w.layout.range(0, ids.len())?))?;
                         stream.synchronize()?;
                         common::compare(
@@ -375,7 +383,7 @@ fn stage_budget_counts_tied_head_once_and_only_local_kv() {
         first.capacities.1 += 1;
         last.capacities.1 += 1;
         assert_eq!(Qwen2::stage_required(&c, &last).unwrap() - b, 4);
-        let sampler = |n| crate::cuda::Sampler::bytes(c.vocab_size(), n);
+        let sampler = |n| crate::cuda::Sampler::bytes(c.vocab_size(), n, first.context);
         assert_eq!(
             Qwen2::stage_required(&c, &first).unwrap() - a,
             4 + 2 * c.vocab_size() as u64 + sampler(9) - sampler(8)
@@ -479,5 +487,293 @@ fn stage_forward_parity() -> Result<(), Box<dyn Error>> {
         }
         s.synchronize()?;
     }
+    Ok(())
+}
+
+#[test]
+fn mixed_fuses_qkv_without_allocating_a_double_gate_up_buffer() {
+    let c = Config::parse(include_bytes!("../../../tests/fixtures/3B.json")).unwrap();
+    let options = ExecutionOptions {
+        precision: WeightPrecision::Mixed,
+        ..ExecutionOptions::optimized()
+    };
+    let fused = Qwen2::pooled_layout(&c, 256, options).unwrap();
+    let split = Qwen2::pooled_layout(
+        &c,
+        256,
+        ExecutionOptions {
+            fused: false,
+            ..options
+        },
+    )
+    .unwrap();
+    assert!(fused.fused);
+    assert_eq!(fused.scratch, c.hidden_size() * c.intermediate_size());
+    assert_eq!(fused.bytes(), split.bytes());
+}
+
+#[test]
+#[ignore = "requires T4, pinned snapshots and Phase 8 Transformers references"]
+fn phase8_quality_layers() -> Result<(), Box<dyn Error>> {
+    quality_layers(
+        "VULK_REFERENCE",
+        &["0.5B", "3B", "SmolLM2"],
+        &["fp16", "int8", "int4"],
+    )
+}
+
+#[test]
+#[ignore = "requires T4, packed Qwen 3B and mixed Transformers references"]
+fn phase81_mixed_quality_layers() -> Result<(), Box<dyn Error>> {
+    quality_layers("VULK_MIXED_REFERENCE", &["3B"], &["mixed"])
+}
+
+fn quality_layers(
+    reference: &str,
+    sizes: &[&str],
+    precisions: &[&str],
+) -> Result<(), Box<dyn Error>> {
+    use crate::{
+        batch::Batch,
+        engine::ExecutionMetrics,
+        model::{Tokenizer, cache::BLOCK},
+    };
+    let gpu = Cuda::new(0)?;
+    let stream = gpu.stream();
+    let root = PathBuf::from(std::env::var(reference)?);
+    let models = PathBuf::from(std::env::var("VULK_MODELS")?);
+    for &size in sizes {
+        let dir = models.join(size);
+        let config = Config::load(&dir)?;
+        let tokenizer = Tokenizer::load(&dir, &config)?;
+        let q: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join(format!("quality-{size}.json")))?)?;
+        let ids: Vec<u32> = serde_json::from_value(q["input"]["ids"].clone())?;
+        assert_eq!(tokenizer.encode(q["input"]["text"].as_str().unwrap())?, ids);
+        for &precision in precisions {
+            let selected = if precision == "mixed" {
+                WeightPrecision::Mixed
+            } else {
+                precision::selected(size, precision)?.parse()?
+            };
+            let mut model = Qwen2::load_with_precision(&gpu, &dir, selected)?;
+            let bytes = fs::read(root.join(format!("quality-{size}-{precision}.safetensors")))?;
+            let data = SafeTensors::deserialize(&bytes)?;
+            println!("{size} {precision} reference parity");
+            let mut observed = Vec::new();
+            model.execute(&ids, 0, true, |name, view| {
+                let (rows, abs, rel) = match name {
+                    // Eager attention rounds scores and probabilities separately.
+                    // Scale-sensitive intermediate limits are calibrated on T4.
+                    "layer" => (ids.len(), 0.0625, 0.012),
+                    "final" if selected == WeightPrecision::Fp16 => (1, 0.35, 0.006),
+                    "final" => (1, 0.625, 0.0075),
+                    _ => return,
+                };
+                let actual = stream.clone_dtoh(&view).unwrap();
+                stream.synchronize().unwrap();
+                common::compare(&data, name, &actual, rows, abs, rel);
+                observed.push(name.to_owned());
+            })?;
+            assert_eq!(observed, ["layer", "final"]);
+            let greedy: Vec<u32> = serde_json::from_value(q["greedy"][precision].clone())?;
+            assert!((1..=8).contains(&greedy.len()));
+            let check = |i: usize, logits: &[f16]| {
+                assert_eq!(logits.len(), config.vocab_size());
+                let name = format!("step_{i}");
+                let reference = common::compare(&data, &name, logits, 1, 0.35, 0.03);
+                let top =
+                    (0..logits.len()).fold(0, |a, b| if logits[b] > logits[a] { b } else { a });
+                let want = greedy[i] as usize;
+                assert!(reference.iter().all(|&v| v <= reference[want]));
+                assert_eq!(top, want, "{size} {precision} greedy step {i}");
+            };
+            let input = [ids.as_slice(), &greedy].concat();
+            for i in 0..greedy.len() {
+                let logits = stream.clone_dtoh(model.forward(&input[..ids.len() + i])?)?;
+                stream.synchronize()?;
+                check(i, &logits);
+            }
+            drop(model);
+            println!(
+                "{size} {precision} {} greedy decisions matched",
+                greedy.len()
+            );
+            if !selected.is_prepacked() {
+                continue;
+            }
+
+            println!("{size} {selected} optimized prefill and decode");
+            let options = ExecutionOptions {
+                precision: selected,
+                ..ExecutionOptions::optimized()
+            };
+            let (mut model, _) = Qwen2::pooled(
+                &gpu,
+                &dir,
+                config.clone(),
+                input.len(),
+                (1, 1),
+                None,
+                options,
+            )?;
+            let mut stats = ExecutionMetrics::default();
+            model.count_projections(1, &mut stats);
+            let per_layer = if selected == WeightPrecision::Mixed {
+                5
+            } else {
+                4
+            };
+            assert_eq!(
+                stats.quantized_projections,
+                per_layer * config.layers() as u64
+            );
+            assert_eq!(stats.projection_fallbacks, 0);
+            let mut batch = Batch::default();
+            let mut start = 0;
+            for i in 0..greedy.len() {
+                let end = ids.len() + i;
+                batch.clear();
+                batch.push(
+                    &input[start..end],
+                    start,
+                    0..end.div_ceil(BLOCK) as u32,
+                    true,
+                )?;
+                let logits = stream.clone_dtoh(&model.packed(&batch)?.unwrap())?;
+                stream.synchronize()?;
+                check(i, &logits);
+                start = end;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires T4 and long_context.py fixtures"]
+fn phase9_long_context() -> Result<(), Box<dyn Error>> {
+    let kv_precision = std::env::var("VULK_KV_PRECISION")
+        .unwrap_or_else(|_| "fp16".to_owned())
+        .parse()?;
+    check_contexts(kv_precision, None)
+}
+
+#[test]
+#[ignore = "T4, Phase 8.1 calibrated weights and long_context.py fixtures"]
+fn phase9_combined_precision() -> Result<(), Box<dyn Error>> {
+    use crate::model::KvPrecision;
+    for weight in [
+        "fp16",
+        "packed-int8-g32",
+        "packed-int4-g32",
+        "mixed-int4-int8",
+    ] {
+        for kv in [KvPrecision::Fp16, KvPrecision::Int8] {
+            check_contexts(kv, Some(weight.parse()?))?;
+        }
+    }
+    Ok(())
+}
+
+// Compare implementations at every boundary, or measure combined drift
+// against a single, uncompressed oracle through the default window.
+fn check_contexts(
+    kv_precision: crate::model::KvPrecision,
+    combined: Option<WeightPrecision>,
+) -> Result<(), Box<dyn Error>> {
+    use crate::{batch::Batch, model::cache::BLOCK};
+    let gpu = Cuda::new(0)?;
+    let stream = gpu.stream();
+    let fixtures = PathBuf::from(std::env::var("VULK_REFERENCE")?);
+    let suffix = if combined.is_none() && kv_precision == crate::model::KvPrecision::Int8 {
+        "int8-"
+    } else {
+        ""
+    };
+    let mut checked = 0;
+    let mut misses = Vec::new();
+    for (size, capacity) in [("SmolLM2", 8192), ("0.5B", 32768), ("3B", 32768)] {
+        if combined == Some(WeightPrecision::Mixed) && size != "3B" {
+            continue;
+        }
+        if combined.is_none() && std::env::var("VULK_LONG_MODEL").is_ok_and(|s| s != size) {
+            continue;
+        }
+        let dir = PathBuf::from(std::env::var("VULK_MODELS")?).join(size);
+        checked += 1;
+        let bytes = fs::read(fixtures.join(format!("long-{suffix}{size}.safetensors")))?;
+        let data = SafeTensors::deserialize(&bytes)?;
+        let input = data.tensor("ids")?;
+        assert_eq!(input.dtype(), safetensors::Dtype::I64);
+        assert_eq!(input.shape(), [capacity]);
+        let ids = input
+            .data()
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&x| u32::try_from(i64::from_le_bytes(x)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let options = ExecutionOptions {
+            precision: combined.unwrap_or(WeightPrecision::Fp16),
+            kv_precision,
+            ..ExecutionOptions::optimized()
+        };
+        let limit = if combined.is_some() { 4096 } else { capacity };
+        let cfg = Config::load(&dir)?;
+        let pages = capacity.div_ceil(BLOCK) as u32;
+        let (mut model, count) =
+            Qwen2::pooled(&gpu, &dir, cfg, capacity, (1, 1), Some(pages), options)?;
+        assert_eq!(count, pages);
+        let mut b = Batch::new(capacity);
+        let mut start = 0;
+        println!(
+            "{size} shuffled physical pages, workspace {} bytes",
+            model.workspace_bytes
+        );
+        for boundary in [16usize, 128, 256, 4096, 8192, 16384, 32768] {
+            for end in boundary - 1..=(boundary + 1).min(limit) {
+                while start < end {
+                    let stop = (start + 128).min(end);
+                    b.clear();
+                    b.push(
+                        &ids[start..stop],
+                        start,
+                        (0..stop.div_ceil(BLOCK) as u32).map(|i| (i * 17 + 7) % pages),
+                        stop == end,
+                    )?;
+                    let time = std::time::Instant::now();
+                    let result = model.packed(&b)?;
+                    if stop == end {
+                        let logits = stream.clone_dtoh(&result.unwrap())?;
+                        stream.synchronize()?;
+                        println!(
+                            "{size} end={end} rows={} elapsed={:?}",
+                            stop - start,
+                            time.elapsed()
+                        );
+                        let (reference, peak, relative) =
+                            common::measure(&data, &format!("logits_{end}"), &logits, 1);
+                        if let Some(weight) = combined {
+                            let agree = common::top(&reference) == common::top(&logits);
+                            println!(
+                                "combined {size} {weight} {kv_precision} {end} {peak} {relative} {agree}"
+                            );
+                        } else if peak > 0.55 || relative > 0.025 {
+                            misses.push((size, end, peak, relative));
+                        }
+                    } else {
+                        assert!(result.is_none());
+                    }
+                    start = stop;
+                }
+            }
+        }
+        assert_eq!(start, limit);
+        b.clear();
+        assert!(b.push(&[1], capacity, 0..pages, true).is_err());
+    }
+    assert!(checked > 0, "unknown long-context model");
+    assert!(misses.is_empty(), "logit parity misses {misses:?}");
     Ok(())
 }

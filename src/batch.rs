@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 #[derive(Default)]
 pub(crate) struct Batch {
+    context: Option<usize>,
     pub ids: Vec<u32>,
     pub pages: Vec<u32>,
     pub rows: Vec<u32>,
@@ -18,6 +19,13 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
+    pub fn new(context: usize) -> Self {
+        Self {
+            context: Some(context.min(crate::model::KvLayout::MAX_CONTEXT)),
+            ..Self::default()
+        }
+    }
+
     // A decode-only split reads both stages' weights twice per token step.
     // Overlap independent sequences when there is prefill work to amortize it.
     pub fn can_pipeline(&self) -> bool {
@@ -45,6 +53,7 @@ impl Batch {
             ),
         ] {
             part.clear();
+            part.context = self.context;
             part.ids.extend_from_slice(&self.ids[positions.clone()]);
             part.slots.extend_from_slice(&self.slots[positions.clone()]);
             part.scores.extend(
@@ -102,7 +111,10 @@ impl Batch {
     ) -> Result<(), CudaError> {
         let end = start.checked_add(input.len()).ok_or(CudaError::Layout)?;
         if input.is_empty()
-            || end > crate::model::KvLayout::MAX_CONTEXT
+            || end
+                > self
+                    .context
+                    .unwrap_or(crate::model::KvLayout::DEFAULT_CONTEXT)
             || self.ids.len() + input.len() > 256
         {
             return Err(CudaError::Layout);
@@ -139,6 +151,18 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn configured_limit_survives_clear_and_split() {
+        let mut b = Batch::new(4097);
+        b.push(&[1], 4096, 0..257, true).unwrap();
+        b.push(&[2], 0, [257], true).unwrap();
+        let mut halves = Default::default();
+        b.split(&mut halves).unwrap();
+        for part in std::iter::once(&mut b).chain(&mut halves) {
+            part.clear();
+            assert!(part.push(&[1], 4097, 0..257, true).is_err());
+        }
+    }
     #[test]
     fn microbatches_rebase_only_local_offsets() {
         let mut batch = Batch::default();

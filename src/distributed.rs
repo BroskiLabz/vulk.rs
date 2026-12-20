@@ -3,7 +3,7 @@ use crate::{
     cuda::{Cuda, CudaError, Topology, TransferMode},
     engine::{Client, Engine, EngineConfig, ExecutionOptions, SpeculationConfig},
     generation::GenerationError,
-    model::{Config, Qwen2, Stage, cache::BLOCK},
+    model::{Config, KvFootprint, Qwen2, Stage, cache::BLOCK},
 };
 use std::path::{Path, PathBuf};
 
@@ -123,7 +123,7 @@ impl PlacementPlan {
     ) -> Result<Self, GenerationError> {
         placement.check()?;
         cfg.check()?;
-        spec.check()?;
+        options.check(&spec)?;
         let config = Config::load(dir)?;
         let minimum = cfg.pages.unwrap_or(cfg.context.div_ceil(BLOCK) as u32);
         let capacities = (cfg.max_active, spec.scores(cfg));
@@ -155,7 +155,7 @@ impl PlacementPlan {
             .ok_or(CudaError::Layout)?;
         let ids = &placement.devices;
         let mode = placement.parallelism;
-        let replicas = if let Some(indices) = full(mode, &free, need) {
+        let mut replicas: Vec<_> = if let Some(indices) = full(mode, &free, need) {
             indices
                 .into_iter()
                 .map(|i| replica(vec![ids[i]], None))
@@ -191,6 +191,12 @@ impl PlacementPlan {
         } else {
             return Err(deficit(ids, &free, &vec![need; ids.len()]));
         };
+        let count = replicas.len();
+        let budget = options.offload.bytes()?;
+        for (rank, plan) in replicas.iter_mut().enumerate() {
+            plan.options.offload.host_bytes = budget / count + usize::from(rank < budget % count);
+            plan.options.offload.bytes()?;
+        }
         Ok(Self { replicas, topology })
     }
 
@@ -228,7 +234,7 @@ fn partition(
             "split must be inside {layers} layers"
         )));
     }
-    let page = (config.kv_bytes() / layers * BLOCK) as u64;
+    let page = KvFootprint::new(config, stage.options.kv_precision, 1, 1)?.bytes() as u64;
     let mut best = None;
     let mut closest = [u64::MAX; 2];
     let mut missing = u64::MAX;

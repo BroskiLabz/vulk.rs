@@ -6,12 +6,21 @@ extern "C" __global__ void square(const float *x, float *y, unsigned n) {
     if (i < n) y[i] = x[i] * x[i];
 }
 
+__device__ __forceinline__ half kv_element(const half *x, const half *, unsigned, unsigned at) {
+    return x[at];
+}
+
+__device__ __forceinline__ half kv_element(const signed char *x, const half *scales,
+                                            unsigned vector, unsigned at) {
+    return __hmul(__int2half_rn(x[at]), scales[vector]);
+}
+
 // One block per (packed query row, query head). One warp reduces each dot
 // product, with lanes covering corresponding elements of each 32-wide slice.
-template <unsigned D, unsigned Tile = 1, typename Output>
-__device__ void attend(const half *q, const half *k, const half *v, const unsigned *pages,
+template <unsigned D, unsigned Tile = 1, typename Output, typename Storage>
+__device__ void attend(const half *q, const Storage *k, const Storage *v, const unsigned *pages,
                        unsigned end, unsigned page_size, unsigned kv_heads, float inv_scale,
-                       Output *out) {
+                       Output *out, const half *ks = nullptr, const half *vs = nullptr) {
     constexpr unsigned N = D / 32;
     const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const unsigned warps = blockDim.x / 32;
@@ -31,11 +40,12 @@ __device__ void attend(const half *q, const half *k, const half *v, const unsign
             const unsigned pos = base + u * warps;
             if (pos <= end) {
                 const unsigned slot = pages[pos / page_size] * page_size + pos % page_size;
-                const unsigned at = (slot * kv_heads + kv_head) * D + lane;
+                const unsigned vec = slot * kv_heads + kv_head;
+                const unsigned at = vec * D + lane;
                 #pragma unroll
                 for (unsigned i = 0; i < N; ++i) {
-                    keys[u][i] = k[at + 32 * i];
-                    values[u][i] = v[at + 32 * i];
+                    keys[u][i] = kv_element(k, ks, vec, at + 32 * i);
+                    values[u][i] = kv_element(v, vs, vec, at + 32 * i);
                 }
             }
         }
@@ -109,4 +119,24 @@ extern "C" __global__ void paged_gqa_half(const half *q, const half *k, const ha
     const float inv_scale = rsqrtf(float(dim));
     if (dim==64) attend<64,4>(q,k,v,pages,end,16,kv_heads,inv_scale,out);
     else attend<128,4>(q,k,v,pages,end,16,kv_heads,inv_scale,out);
+}
+
+extern "C" __global__ void paged_gqa_int8(const half *q, const signed char *k, const signed char *v,
+        const half *ks, const half *vs, const unsigned *tables, const unsigned *rows,
+        unsigned page_size, unsigned kv_heads, unsigned dim, float *out) {
+    const unsigned *pages = tables + rows[2 * blockIdx.x];
+    const unsigned end = rows[2 * blockIdx.x + 1];
+    const float inv_scale = rsqrtf(float(dim));
+    if (dim == 64) attend<64,1>(q,k,v,pages,end,page_size,kv_heads,inv_scale,out,ks,vs);
+    else attend<128,1>(q,k,v,pages,end,page_size,kv_heads,inv_scale,out,ks,vs);
+}
+
+extern "C" __global__ void paged_gqa_int8_half(const half *q, const signed char *k, const signed char *v,
+        const half *ks, const half *vs, const unsigned *tables, const unsigned *rows,
+        unsigned page_size, unsigned kv_heads, unsigned dim, half *out) {
+    const unsigned *pages = tables + rows[2 * blockIdx.x];
+    const unsigned end = rows[2 * blockIdx.x + 1];
+    const float inv_scale = rsqrtf(float(dim));
+    if (dim == 64) attend<64,4>(q,k,v,pages,end,16,kv_heads,inv_scale,out,ks,vs);
+    else attend<128,4>(q,k,v,pages,end,16,kv_heads,inv_scale,out,ks,vs);
 }
