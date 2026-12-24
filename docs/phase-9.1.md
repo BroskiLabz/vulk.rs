@@ -232,6 +232,9 @@ Peak temperature was 83 °C. GPU 1 ran separate tests on the same host.
 The variation limits conclusions about small improvements. CI checks the
 archived measurements. A new performance measurement requires a GPU.
 
+The [T4 replication](phase-9.1/t4-fp16.md) reports a second five-pair
+run, latency by batch size and the cost of preemption under KV pressure.
+
 ## Quality measured in Rust
 
 The [scorer](../src/model/qwen2/tests/quality.rs) loads two models on the
