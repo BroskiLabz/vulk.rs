@@ -21,7 +21,7 @@ impl Stage {
             return Err(CudaError::Layout.into());
         }
         let mut layout = Qwen2::pooled_layout(config, self.context, self.options)?;
-        layout.layers = self.layers.len();
+        layout.layers = self.layers.clone();
         layout.with_head = prefix;
         layout.pool_minimum(config, self.capacities, Some(self.pages))?;
         Ok(layout)

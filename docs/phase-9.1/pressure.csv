@@ -1,0 +1,7 @@
+kv,policy,median_ms,replay,gap_p95_ms,offloads,restores,deadline_skips,cost_skips,transfer_failures,host_used,inflight_pages
+fp16,Off,372.216611,2560,6.563242,0,0,0,0,0,0,0
+fp16,Always,299.263164,0,14.367152,5,5,0,0,0,0,0
+fp16,Auto,302.086642,0,14.34353,5,5,0,0,0,0,0
+int8,Off,407.131129,2560,7.056972,0,0,0,0,0,0,0
+int8,Always,345.702177,0,15.742691,5,5,0,0,0,0,0
+int8,Auto,364.519824,512,23.774996,4,4,1,0,0,0,0

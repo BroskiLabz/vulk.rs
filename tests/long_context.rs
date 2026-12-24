@@ -8,7 +8,7 @@ use deployment::{GPUS, Result, answer};
 use std::{env, path::PathBuf, time::Instant};
 use vulk::{
     cuda::Cuda,
-    engine::{Engine, EngineConfig, ExecutionOptions},
+    engine::{Engine, EngineConfig, ExecutionOptions, Profiling},
     generation::{Finish, GenerationError},
     model::{Config, KvFootprint, KvLayout},
     sampling::GenerationConfig,
@@ -66,6 +66,11 @@ fn run(gpu: &Cuda, lengths: &[usize], seconds: Option<u64>, budget: Option<usize
     let dir = PathBuf::from(env::var("VULK_MODELS")?).join(&size);
     let mode = env::var("VULK_LONG_MODE").unwrap_or_else(|_| "optimized".into());
     let options = ExecutionOptions {
+        profile: if env::var("VULK_LONG_PROFILE").as_deref() == Ok("1") {
+            Profiling::Detailed
+        } else {
+            Profiling::Off
+        },
         precision: env::var("VULK_WEIGHT_PRECISION")
             .unwrap_or_else(|_| "fp16".into())
             .parse()?,
@@ -144,12 +149,29 @@ fn run(gpu: &Cuda, lengths: &[usize], seconds: Option<u64>, budget: Option<usize
             .iter()
             .map(|ids| engine.submit_ids_with(ids.clone(), settings.clone(), None))
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut first = None;
         let mut steps = 0;
         while engine.step()? {
             steps += 1;
+            // With one request, no speculation or preemption, the final prefill
+            // produces exactly the first ID. Read one snapshot at the transition.
+            if batch == 1 && seconds.is_none() && steps == prompt.div_ceil(cfg.prefill_chunk) {
+                first = Some(trial.elapsed());
+                assert_eq!(engine.metrics().committed - before.committed, 1);
+            }
             assert!(steps <= total * batch, "worker did not drain");
         }
         let elapsed = trial.elapsed();
+        if let Some(prefill) = first {
+            let decode = elapsed - prefill;
+            println!(
+                "window {}",
+                serde_json::json!({"model":size,"context":context,"weights":options.precision.to_string(),
+                "kv":options.kv_precision.to_string(),"round":rounds+1,"prompt":prompt,"prefill_ms":prefill.as_secs_f64()*1000.,
+                "decode_ms":decode.as_secs_f64()*1000.,"decode_ids_s":(OUTPUT-1) as f64/decode.as_secs_f64(),
+                "ids_s":output as f64/elapsed.as_secs_f64()})
+            );
+        }
         let responses = requests
             .into_iter()
             .map(|r| answer(r, false))
@@ -195,6 +217,12 @@ fn run(gpu: &Cuda, lengths: &[usize], seconds: Option<u64>, budget: Option<usize
             m.replayed_positions - before.replayed_positions,
             m.preemptions - before.preemptions,
             output as f64 / elapsed.as_secs_f64()
+        );
+    }
+    if options.profile == Profiling::Detailed {
+        println!(
+            "cumulative_device_ms {}",
+            serde_json::to_string(&engine.metrics().execution.device_ms)?
         );
     }
     engine.shutdown();

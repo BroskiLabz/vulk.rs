@@ -25,15 +25,20 @@ impl Banks<'_> {
         mut data: &mut [u8],
         mut copy: impl FnMut(&mut Staging, &mut [LayerKv], &mut [u8]) -> Result<(), CudaError>,
     ) -> Result<(), CudaError> {
-        let total = self.layers.iter().map(|s| s.len()).sum::<usize>();
+        let total = self
+            .stages
+            .iter()
+            .map(Staging::row_bytes)
+            .try_fold(0usize, usize::checked_add)
+            .ok_or(CudaError::Layout)?;
         if total == 0 || self.stages.len() != self.layers.len() || !data.len().is_multiple_of(total)
         {
             return Err(CudaError::Layout);
         }
-        let per = data.len() / total;
+        let rows = data.len() / total;
         let mut result = Ok(());
         for (stage, layers) in self.stages.iter_mut().zip(self.layers.iter_mut()) {
-            let (local, rest) = data.split_at_mut(per * layers.len());
+            let (local, rest) = data.split_at_mut(rows * stage.row_bytes());
             if let Err(e) = copy(stage, layers, local) {
                 result = Err(e);
                 break;
@@ -74,6 +79,16 @@ pub(super) struct Residency {
     pending: Option<Pending>,
     replay_s_per_token: f64,
     transfer_s_per_token: f64,
+    // At most two directions per power-of-two payload bucket.
+    transfers: HashMap<(bool, u32), Timings>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    Save,
+    Disabled,
+    Deadline,
+    Cost,
 }
 
 struct Pending {
@@ -100,21 +115,47 @@ impl Residency {
         }
     }
 
-    fn beneficial(&self, valid: usize, bytes: usize, deadline: Option<Duration>) -> bool {
+    fn record_transfer(&mut self, restore: bool, valid: usize, bytes: usize, elapsed: Duration) {
+        if self.policy == OffloadPolicy::Auto {
+            update(
+                &mut self.transfer_s_per_token,
+                elapsed.as_secs_f64() / valid as f64,
+            );
+            self.transfers
+                .entry((restore, bytes.ilog2()))
+                .or_default()
+                .record(elapsed);
+        }
+    }
+
+    fn cost(&self, valid: usize, bytes: usize, restore: bool) -> f64 {
+        // Bootstrap at 1 GB/s. Account for submission and a transfer in each direction.
+        let estimate = 0.00035
+            + if self.transfer_s_per_token == 0. {
+                bytes as f64 / 1e9
+            } else {
+                self.transfer_s_per_token * valid as f64
+            };
+        self.transfers
+            .get(&(restore, bytes.ilog2()))
+            .and_then(|samples| samples.percentile(95))
+            .map_or(estimate, |d| estimate.max(d.as_secs_f64()))
+    }
+
+    fn decision(&self, valid: usize, bytes: usize, deadline: Option<Duration>) -> Decision {
         match self.policy {
-            OffloadPolicy::Off => false,
-            OffloadPolicy::Always => true,
-            OffloadPolicy::Auto => {
-                // Bootstrap conservatively at 1 GB/s until a transfer has completed.
-                let copy = if self.transfer_s_per_token == 0. {
-                    bytes as f64 / 1e9
-                } else {
-                    self.transfer_s_per_token * valid as f64
-                };
-                let one_way = 0.00035 + copy;
-                deadline.is_none_or(|left| left.as_secs_f64() > one_way)
-                    && 2. * one_way <= 0.8 * self.replay_s_per_token * valid as f64
-            }
+            OffloadPolicy::Off => return Decision::Disabled,
+            OffloadPolicy::Always => return Decision::Save,
+            OffloadPolicy::Auto => {}
+        }
+        let save = self.cost(valid, bytes, false);
+        let restore = self.cost(valid, bytes, true);
+        if deadline.is_some_and(|left| left.as_secs_f64() <= save.max(restore)) {
+            Decision::Deadline
+        } else if save + restore > 0.8 * self.replay_s_per_token * valid as f64 {
+            Decision::Cost
+        } else {
+            Decision::Save
         }
     }
 }
@@ -158,16 +199,22 @@ impl Scheduler {
         Ok(())
     }
 
-    // The caller has already put the victim in the paused queue, so a fatal
-    // error is handled by the same worker shutdown path as a failed model step.
-    pub(super) fn save(&mut self, io: &mut dyn Transfer) -> Result<(), GenerationError> {
-        let deadline = self.shared.config.gap_target.and_then(|target| {
+    fn copy_budget(&self) -> Option<Duration> {
+        self.shared.config.gap_target.and_then(|target| {
             self.active
                 .iter()
                 .filter(|j| j.decode())
                 .map(|j| target.saturating_sub(j.last_visible.unwrap_or(j.sub.arrival).elapsed()))
                 .min()
-        });
+                // Leave time for the next decode after the copy.
+                .map(|left| left.saturating_sub(self.stats.itl.percentile(95).unwrap_or_default()))
+        })
+    }
+
+    // The caller has already put the victim in the paused queue, so a fatal
+    // error is handled by the same worker shutdown path as a failed model step.
+    pub(super) fn save(&mut self, io: &mut dyn Transfer) -> Result<(), GenerationError> {
+        let deadline = self.copy_budget();
         let job = self.paused.back_mut().ok_or(CudaError::Layout)?;
         let r = &job.sub.request;
         let valid = r.valid_kv();
@@ -176,12 +223,35 @@ impl Scheduler {
             .checked_mul(valid)
             .ok_or(CudaError::Layout)?;
         let mut data = Vec::new();
-        if !self.pool.private(&job.table, valid)
-            || bytes == 0
-            || bytes > m.host_capacity - m.host_used
-            || !self.residency.beneficial(valid, bytes, deadline)
-            || data.try_reserve_exact(bytes).is_err()
-        {
+        let save = if self.residency.policy == OffloadPolicy::Off {
+            false
+        } else if !self.pool.private(&job.table, valid) || bytes == 0 {
+            m.ineligible += 1;
+            false
+        } else if bytes > m.host_capacity - m.host_used {
+            m.capacity_misses += 1;
+            false
+        } else {
+            match self.residency.decision(valid, bytes, deadline) {
+                Decision::Save => match data.try_reserve_exact(bytes) {
+                    Ok(()) => true,
+                    Err(_) => {
+                        m.capacity_misses += 1;
+                        false
+                    }
+                },
+                Decision::Deadline => {
+                    m.deadline_skips += 1;
+                    false
+                }
+                Decision::Cost => {
+                    m.cost_skips += 1;
+                    false
+                }
+                Decision::Disabled => false,
+            }
+        };
+        if !save {
             self.pool.release(std::mem::take(&mut job.table));
             m.fallbacks += 1;
             return Ok(());
@@ -279,10 +349,9 @@ impl Scheduler {
         {
             return Err(CudaError::Layout.into());
         }
-        update(
-            &mut self.residency.transfer_s_per_token,
-            elapsed.as_secs_f64() / history.valid as f64,
-        );
+        self.residency
+            .record_transfer(ticket.restore, history.valid, history.data.len(), elapsed);
+        m.transfer.record(elapsed);
         if job.sub.cancelled() || self.shared.lock().abort {
             self.pool.release(std::mem::take(&mut job.table));
             job.discard(m);
@@ -306,6 +375,14 @@ impl Scheduler {
             return Ok(());
         };
         if self.residency.pending.is_some() {
+            return Ok(());
+        }
+        // Once drained the budget is unbounded, so a deferred restore always progresses.
+        if self.residency.policy == OffloadPolicy::Auto
+            && self.copy_budget().is_some_and(|slack| {
+                slack.as_secs_f64() <= self.residency.cost(history.valid, history.data.len(), true)
+            })
+        {
             return Ok(());
         }
         // Prefetch during drain only when all survivors can still finish.
@@ -433,13 +510,14 @@ mod tests {
         let gpu = Cuda::new(0)?;
         let row = 4 * 64;
         let mut first = [LayerKv::new(&gpu, KvPrecision::Fp16, BLOCK * 64, 64)?];
-        let mut second = [LayerKv::new(&gpu, KvPrecision::Fp16, BLOCK * 64, 64)?];
+        let compressed = 2 * (64 + 2);
+        let mut second = [LayerKv::new(&gpu, KvPrecision::Int8, BLOCK * 64, 64)?];
         let mut stages = [
             Staging::new(&gpu, 1, row, row)?,
-            Staging::new(&gpu, 1, row, row)?,
+            Staging::new(&gpu, 1, compressed, compressed)?,
         ];
         gpu.stream().synchronize()?;
-        let mut input = vec![33; 2 * row];
+        let mut input = vec![33; row + compressed];
         let mut started = 0;
         let result = Banks {
             stages: &mut stages,
@@ -455,7 +533,7 @@ mod tests {
         assert!(matches!(result, Err(CudaError::Transfer("second stage"))));
         assert_eq!(started, 2);
         stages[0].finish(true, &mut input[..row])?;
-        let mut restored = vec![0; 2 * row];
+        let mut restored = vec![0; row + compressed];
         let mut banks = Banks {
             stages: &mut stages,
             layers: &mut [&mut first, &mut second],
@@ -681,16 +759,41 @@ mod tests {
     }
 
     #[test]
+    fn auto_reserves_time_for_decode_and_bounds_transfer_tail_by_size() {
+        let mut r = Residency {
+            policy: OffloadPolicy::Auto,
+            ..Default::default()
+        };
+        let ms = Duration::from_millis;
+        r.observe(128, ms(40));
+        let decide = |r: &Residency, bytes, slack| r.decision(128, bytes, Some(ms(slack)));
+        assert_eq!(decide(&r, 1 << 20, 3), Decision::Save);
+        r.record_transfer(false, 128, 1 << 20, ms(5));
+        for _ in 0..10 {
+            r.record_transfer(false, 128, 1 << 20, ms(1));
+        }
+        assert_eq!(decide(&r, 1 << 20, 3), Decision::Deadline);
+        assert_eq!(decide(&r, 1 << 18, 3), Decision::Save);
+        r.record_transfer(true, 128, 1 << 20, ms(29));
+        assert_eq!(decide(&r, 1 << 20, 40), Decision::Cost);
+        r.policy = OffloadPolicy::Always;
+        assert_eq!(decide(&r, 1 << 20, 0), Decision::Save);
+    }
+
+    #[test]
     fn auto_compares_both_transfers_and_respects_deadlines() {
         let mut r = Residency {
             policy: OffloadPolicy::Auto,
             ..Default::default()
         };
-        assert!(!r.beneficial(128, 128 * 12288, None));
+        assert_eq!(r.decision(128, 128 * 12288, None), Decision::Cost);
         r.observe(128, Duration::from_millis(12));
-        assert!(r.beneficial(128, 128 * 12288, None));
-        assert!(!r.beneficial(128, 128 * 12288, Some(Duration::from_millis(1))));
+        assert_eq!(r.decision(128, 128 * 12288, None), Decision::Save);
+        assert_eq!(
+            r.decision(128, 128 * 12288, Some(Duration::from_millis(1))),
+            Decision::Deadline
+        );
         r.transfer_s_per_token = 0.00005;
-        assert!(!r.beneficial(128, 128 * 12288, None));
+        assert_eq!(r.decision(128, 128 * 12288, None), Decision::Cost);
     }
 }

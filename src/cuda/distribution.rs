@@ -16,6 +16,8 @@ pub(super) struct Kernels {
     merge: CudaFunction,
     sample: CudaFunction,
     speculative: CudaFunction,
+    #[cfg(test)]
+    quality: CudaFunction,
 }
 impl Kernels {
     pub fn load(m: &Arc<driver::CudaModule>) -> Result<Self, CudaError> {
@@ -27,7 +29,55 @@ impl Kernels {
             merge: m.load_function("merge_ranks")?,
             sample: m.load_function("sample_ranked")?,
             speculative: m.load_function("sample_speculative")?,
+            #[cfg(test)]
+            quality: m.load_function("quality_rows")?,
         })
+    }
+}
+
+#[cfg(test)]
+impl Cuda {
+    pub(crate) fn quality_rows(
+        &self,
+        a: CudaView<'_, f16>,
+        b: CudaView<'_, f16>,
+        labels: &[u32],
+        vocab: usize,
+    ) -> Result<Vec<[f64; 5]>, CudaError> {
+        let s = self.stream();
+        let n = labels.len();
+        if !(1..=128).contains(&n)
+            || !(1..=i32::MAX as usize).contains(&vocab)
+            || labels.iter().any(|&i| i as usize >= vocab)
+            || a.len() != n * vocab
+            || b.len() != a.len()
+            || !Arc::ptr_eq(s, a.stream())
+            || !Arc::ptr_eq(s, b.stream())
+        {
+            return Err(CudaError::Layout);
+        }
+        let ids = s.clone_htod(labels)?;
+        let mut out = s.alloc_zeros::<f64>(5 * n)?;
+        // SAFETY: one 256-thread block per validated pair of rows, with five outputs per label.
+        unsafe {
+            s.launch_builder(&self.distribution.quality)
+                .arg(&a)
+                .arg(&b)
+                .arg(&ids)
+                .arg(&(vocab as u32))
+                .arg(&mut out)
+                .launch(LaunchConfig {
+                    grid_dim: (n as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        let rows = s.clone_dtoh(&out)?;
+        s.synchronize()?;
+        if rows.iter().any(|x| !x.is_finite()) {
+            return Err(CudaError::InvalidLogits);
+        }
+        Ok(rows.as_chunks::<5>().0.to_vec())
     }
 }
 

@@ -186,7 +186,7 @@ impl<'gpu> Generator<'gpu> {
         kv_precision: crate::model::KvPrecision,
     ) -> Result<Self, GenerationError> {
         let (session, model) = Session::load(dir, capacity, |config| {
-            if kv_precision == crate::model::KvPrecision::Int8 {
+            if kv_precision != crate::model::KvPrecision::Fp16 {
                 let options = crate::engine::ExecutionOptions {
                     precision,
                     kv_precision,

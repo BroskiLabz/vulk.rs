@@ -1,8 +1,10 @@
 """CPU differential and integration checks for Phase 8.1 offline calibration."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import candidates
 import torch
@@ -69,12 +71,29 @@ class QuantizationTest(unittest.TestCase):
         matched = quantize(w, 4, 32, "matched", x / 2, x)[2]
         self.assertLess(loss(matched / 2), loss(corrected / 2))
 
+    def test_wide_compensation_keeps_storage_groups(self):
+        for bits in (4, 8):
+            codes, scales, restored = quantize(
+                self.w, bits, 32, "gptq", self.x, block=128, damping=0.03
+            )
+            self.assertEqual(scales.shape, (7, 5))
+            self.assertEqual(codes.shape, self.w.shape)
+            self.assertTrue(torch.isfinite(restored).all())
+            torch.testing.assert_close(
+                restored, (codes * scales.repeat_interleave(32, dim=1)[:, :135]).half()
+            )
+        for block, damping in [(48, 0.01), (128, 0), (128, float("nan"))]:
+            with self.assertRaises(ValueError):
+                quantize(self.w, 4, 32, "gptq", self.x, block=block, damping=damping)
+
     def test_mixed_promotion_budget(self):
         model = torch.nn.Sequential(torch.nn.Linear(32, 32), torch.nn.Linear(32, 8))
         profiles = {"0": {"output_error": 0.1}, "1": {"output_error": 0.09}}
         self.assertEqual(promotions(model, profiles, 4, 32, 512), ["1"])
         self.assertEqual(promotions(model, profiles, 8, 32, 239), [])
         self.assertEqual(promotions(model, profiles, 8, 32, 240), ["1"])
+        profiles["1"]["promoted_error"] = 0.12
+        self.assertEqual(promotions(model, profiles, 4, 32, 640), ["0"])
 
     @torch.inference_mode()
     def test_frozen_mixed_pack(self):
@@ -175,6 +194,63 @@ class QuantizationTest(unittest.TestCase):
                 save_pack(tensors, path, "0.5B", bits, 32, recipe, "a" * 64, "b" * 64)
                 with self.assertRaises(ValueError):
                     load_pack(model, path, "0.5B", bits, "a" * 64, "b" * 64)
+
+
+def test_recovery_selects_before_confirmation_and_cannot_overwrite_packs(
+    monkeypatch, tmp_path
+):
+    import corpus
+
+    torch.manual_seed(6)
+    cfg = Qwen2Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        tie_word_embeddings=True,
+        attn_implementation="eager",
+    )
+    model = Qwen2ForCausalLM(cfg).half().eval()
+    monkeypatch.setattr(candidates, "validate", lambda *_: "a" * 64)
+    tokenizer = SimpleNamespace(encode=lambda *a, **k: [21, 22, 23])
+    monkeypatch.setattr(
+        candidates.AutoTokenizer, "from_pretrained", lambda *a, **k: tokenizer
+    )
+    monkeypatch.setattr(
+        candidates.AutoModelForCausalLM, "from_pretrained", lambda *a, **k: model
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    path = tmp_path / "recovery-candidates-0.5B-int4.json"
+
+    def sequences(directory, tokenizer, split):
+        if split == "confirmation":
+            assert "selected" in json.loads(path.read_text())
+            return [[12, 13, 14]]
+        if split in ("heldout", "long"):
+            assert "confirmation" in json.loads(path.read_text())
+            return [[16, 17, 18]]
+        assert split in ("dev", "calibration")
+        return [[1, 2, 3], [4, 5]]
+
+    monkeypatch.setattr(corpus, "sequences", sequences)
+    args = SimpleNamespace(
+        models=tmp_path,
+        corpus=tmp_path,
+        output=tmp_path,
+        quick=False,
+        mixed=False,
+        bits=[4],
+        stage="recovery",
+        pack=False,
+    )
+    candidates.screen(args, "0.5B")
+    report = json.loads(path.read_text())
+    assert report["confirmation"]["trial"] == report["selected"]
+    assert set(report["validation"]) == {"original", "heldout", "long"}
+    assert len(report["trials"]) == 8
+    assert set(tmp_path.iterdir()) == {path}
 
 
 if __name__ == "__main__":

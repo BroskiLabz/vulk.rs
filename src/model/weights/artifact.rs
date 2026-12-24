@@ -2,7 +2,7 @@
 //! normalization weights. The BF16 checkpoint remains the source of all other tensors.
 use super::*;
 use crate::model::{
-    WeightPrecision,
+    KvPrecision, WeightPrecision,
     quantization::{PackedWeight, WeightLayout},
 };
 use sha2::{Digest, Sha256};
@@ -25,7 +25,7 @@ const PINNED: [(&str, &str, &str); 3] = [
         "8eb740e8bbe4cff95ea7b4588d17a2432deb16e8075bc5828ff7ba9be94d982a",
     ),
 ];
-const MIXED_CALIBRATION: &str = "5dd0ae470d78043b67bd3ff7aa03b53861c0a2dc755a7b17e0faed9da0a21011";
+const QWEN_CALIBRATION: &str = "5dd0ae470d78043b67bd3ff7aa03b53861c0a2dc755a7b17e0faed9da0a21011";
 
 fn hex(digest: &[u8]) -> String {
     use std::fmt::Write;
@@ -49,7 +49,7 @@ fn validate_identity(
         field("bits") == "4+8"
             && source == PINNED[1].0
             && recipe == "awq"
-            && calibration == MIXED_CALIBRATION
+            && calibration == QWEN_CALIBRATION
     } else {
         field("bits") == precision.bits().to_string()
     };
@@ -176,13 +176,135 @@ impl Artifact {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    format: String,
+    revision: String,
+    source_sha256: String,
+    calibration_sha256: String,
+    // One exponent per rotary pair, KV head and layer.
+    exponents: Vec<i8>,
+}
+
+pub(super) struct Balance {
+    exponents: Vec<i8>,
+    pairs: usize,
+    heads: usize,
+    repeats: usize,
+    hidden: usize,
+}
+
+impl Profile {
+    fn validate(self, config: &Config, source: &str) -> Result<Balance, Error> {
+        let pairs = config.head_dim() / 2;
+        let heads = config.num_key_value_heads();
+        let calibration = if source == PINNED[2].0 {
+            "1a7cc1d9705b39027a7deb62906d50a90010b9d31d77ef925531323556047618"
+        } else {
+            QWEN_CALIBRATION
+        };
+        if self.format != "vulk-kv-v1"
+            || self.source_sha256 != source
+            || !PINNED.contains(&(source, &self.revision, &hex(&config.2)))
+            || self.calibration_sha256 != calibration
+            || self.exponents.len() != config.layers() * heads * pairs
+            || self.exponents.iter().any(|e| !(-6..=6).contains(e))
+        {
+            return Err(Error::Config("invalid or incompatible balanced KV profile"));
+        }
+        Ok(Balance {
+            exponents: self.exponents,
+            pairs,
+            heads,
+            repeats: config.num_attention_heads() / heads,
+            hidden: config.hidden_size(),
+        })
+    }
+}
+
+impl Balance {
+    // Duplicating each scale across the split halves commutes with RoPE.
+    // Every grouped query gets its KV head's multiplier, the key its inverse.
+    pub(super) fn fold(&self, name: &str, tensor: &mut [f16]) -> Result<(), Error> {
+        let Some((prefix, field)) = name.split_once(".self_attn.") else {
+            return Ok(());
+        };
+        let (query, width) = match field {
+            "q_proj.weight" => (true, self.hidden),
+            "q_proj.bias" => (true, 1),
+            "k_proj.weight" => (false, self.hidden),
+            "k_proj.bias" => (false, 1),
+            _ => return Ok(()),
+        };
+        let layer = prefix
+            .strip_prefix("model.layers.")
+            .and_then(|x| x.parse::<usize>().ok())
+            .ok_or(Error::Config("invalid attention layer"))?;
+        let scales = self
+            .exponents
+            .chunks_exact(self.pairs * self.heads)
+            .nth(layer)
+            .ok_or(Error::Config("missing KV profile layer"))?;
+        let repeats = if query { self.repeats } else { 1 };
+        if tensor.len() != 2 * self.pairs * self.heads * repeats * width {
+            return Err(Error::Config("invalid balanced projection extent"));
+        }
+        for (row, values) in tensor.chunks_exact_mut(width).enumerate() {
+            let head = row / (2 * self.pairs * repeats);
+            let power = i32::from(scales[head * self.pairs + row % self.pairs]);
+            let factor = 2f32.powi(if query { power } else { -power });
+            for value in values {
+                *value = f16::from_f32(value.to_f32() * factor);
+                if !value.is_finite() {
+                    return Err(Error::Config("balanced projection overflow"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Checkpoint {
+    fn source_hash(&mut self) -> Result<String, Error> {
+        // Check the already validated, ordered shard handles, never filenames
+        // provided by a sidecar. Pipeline stages can load independent subsets.
+        let mut hasher = Sha256::new();
+        let mut chunk = vec![0; 1024 * 1024];
+        for shard in &mut self.shards {
+            shard.rewind()?;
+            loop {
+                let n = shard.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&chunk[..n]);
+            }
+        }
+        Ok(hex(&hasher.finalize()))
+    }
+
     pub(crate) fn open_for(
         dir: &Path,
         config: &Config,
         precision: WeightPrecision,
+        kv: KvPrecision,
     ) -> Result<Self, Error> {
+        kv.check_weights(precision)?;
         let mut original = Self::open(dir, config)?;
+        if kv == KvPrecision::Int8Balanced {
+            let path = dir.join("vulk-kv.json");
+            if !fs::symlink_metadata(&path)?.is_file() {
+                return Err(Error::Config("expected regular KV profile"));
+            }
+            let mut buf = Vec::new();
+            File::open(path)?.take(65537).read_to_end(&mut buf)?;
+            if buf.len() > 65536 {
+                return Err(Error::Config("oversized KV profile"));
+            }
+            let profile: Profile = serde_json::from_slice(&buf)?;
+            original.balance = Some(profile.validate(config, &original.source_hash()?)?);
+        }
         if !precision.is_prepacked() {
             return Ok(original);
         }
@@ -197,21 +319,7 @@ impl Checkpoint {
         let mut file = File::open(path)?;
         let len = file.metadata()?.len();
         let (base, meta) = header(&mut file, len)?;
-        // Check the already validated, ordered shard handles, never filenames
-        // provided by a sidecar. Pipeline stages can load independent subsets.
-        let mut hasher = Sha256::new();
-        let mut chunk = vec![0; 1024 * 1024];
-        for shard in &mut original.shards {
-            shard.rewind()?;
-            loop {
-                let n = shard.read(&mut chunk)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&chunk[..n]);
-            }
-        }
-        let source = hex(&hasher.finalize());
+        let source = original.source_hash()?;
         let metadata = meta
             .metadata()
             .as_ref()
@@ -331,6 +439,7 @@ mod tests {
         let mut checkpoint = Checkpoint {
             tensors,
             artifact: Some(artifact),
+            balance: None,
             shards: Vec::new(),
             bytes: 0,
         };
@@ -343,6 +452,74 @@ mod tests {
         drop(checkpoint);
         fs::remove_file(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn balance_folds_both_rotary_halves_and_all_grouped_queries() {
+        let cfg = Config::parse(include_bytes!("../../../tests/fixtures/0.5B.json")).unwrap();
+        let (source, revision, _) = PINNED[0];
+        let valid = || Profile {
+            format: "vulk-kv-v1".into(),
+            revision: revision.into(),
+            source_sha256: source.into(),
+            calibration_sha256: QWEN_CALIBRATION.into(),
+            exponents: vec![0; 24 * 64],
+        };
+        for field in 0..6 {
+            let mut p = valid();
+            match field {
+                0 => p.format.clear(),
+                1 => p.revision.clear(),
+                2 => p.source_sha256.clear(),
+                3 => p.calibration_sha256.clear(),
+                4 => p.exponents[0] = 7,
+                _ => p.exponents.clear(),
+            }
+            assert!(p.validate(&cfg, source).is_err());
+        }
+        let mut profile = valid();
+        profile.exponents[64] = 2;
+        profile.exponents[96] = -1;
+        let b = profile.validate(&cfg, source).unwrap();
+        for kind in ["q", "k", "v"] {
+            let query = kind == "q";
+            let heads = if query { 14 } else { 2 };
+            for field in ["weight", "bias"] {
+                let width = if field == "weight" { 896 } else { 1 };
+                let name = format!("model.layers.1.self_attn.{kind}_proj.{field}");
+                let mut tensor = vec![f16::ONE; heads * 64 * width];
+                b.fold(&name, &mut tensor).unwrap();
+                for (head, chunk) in tensor.chunks_exact(64 * width).enumerate() {
+                    let first = head < heads / 2;
+                    let factor = match kind {
+                        "q" => {
+                            if first {
+                                4.
+                            } else {
+                                0.5
+                            }
+                        }
+                        "k" => {
+                            if first {
+                                0.25
+                            } else {
+                                2.
+                            }
+                        }
+                        _ => 1.,
+                    };
+                    for (i, &value) in chunk.iter().enumerate() {
+                        assert_eq!(
+                            value.to_f32(),
+                            if i / width % 32 == 0 { factor } else { 1. }
+                        );
+                    }
+                }
+            }
+        }
+        let name = "model.layers.1.self_attn.q_proj.bias";
+        assert!(b.fold(name, &mut [f16::ONE; 1]).is_err());
+        assert!(b.fold(name, &mut [f16::MAX; 896]).is_err());
     }
 
     #[test]
@@ -380,7 +557,7 @@ mod tests {
         metadata.insert("bits".into(), "4+8".into());
         metadata.insert("calibration_sha256".into(), "0".repeat(64));
         assert!(validate_identity(&metadata, WeightPrecision::Mixed, source, &config).is_err());
-        metadata.insert("calibration_sha256".into(), MIXED_CALIBRATION.into());
+        metadata.insert("calibration_sha256".into(), QWEN_CALIBRATION.into());
         assert!(validate_identity(&metadata, WeightPrecision::Mixed, source, &config).unwrap());
         let other = json
             .replace("heads\": 16", "heads\": 32")

@@ -13,9 +13,9 @@ pub(super) struct Layout {
     pub tiled: bool,
     capacity: usize,
     hidden: usize,
-    kv: KvLayout,
-    layer_page: KvFootprint,
-    pub layers: usize,
+    pub kv: KvLayout,
+    page: KvFootprint,
+    pub layers: std::ops::Range<usize>,
     pub with_head: bool,
     mlp: usize,
     angles: usize,
@@ -61,8 +61,8 @@ impl Layout {
             capacity,
             hidden: elements(capacity, p.hidden_size)?,
             kv,
-            layer_page: KvFootprint::new(config, precision, 1, 1)?,
-            layers,
+            page: KvFootprint::new(config, precision, layers, 1)?,
+            layers: 0..layers,
             with_head: true,
             mlp: elements(capacity, p.intermediate_size)?,
             angles: elements(limit, config.head_dim())?,
@@ -107,8 +107,8 @@ impl Layout {
         limit: Option<u32>,
         sequences: usize,
     ) -> Result<(), ForwardError> {
-        let page_bytes =
-            KvFootprint::new(config, self.kv.precision(), self.layers, 1)?.bytes() as u64;
+        self.page = KvFootprint::for_layers(config, self.kv.precision(), self.layers.clone(), 1)?;
+        let page_bytes = self.page.bytes() as u64;
         self.scores = self.scores.max(sequences);
         if sequences == 0 || self.scores > STEP || self.vocab > u32::MAX as usize / self.scores {
             return Err(CudaError::Layout.into());
@@ -191,7 +191,7 @@ impl Layout {
         } else {
             self.capacity
         };
-        let kv = (self.layer_page.bytes() * self.layers * self.pages) as u64;
+        let kv = (self.page.bytes() * self.pages) as u64;
         2 * halfs + 4 * metadata as u64 + packed as u64 + kv
     }
 }
@@ -269,12 +269,14 @@ impl Workspace {
             norm: s.alloc_zeros(layout.hidden)?,
             q: s.alloc_zeros(layout.hidden)?,
             layout: layout.kv,
-            page_bytes: layout.layer_page.bytes() * layout.layers,
-            cache: (0..layout.layers)
-                .map(|_| {
+            page_bytes: layout.page.bytes(),
+            cache: layout
+                .layers
+                .clone()
+                .map(|i| {
                     LayerKv::new(
                         gpu,
-                        layout.kv.precision(),
+                        layout.kv.precision().for_layer(i),
                         layout.elements(),
                         config.head_dim(),
                     )

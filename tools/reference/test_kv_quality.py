@@ -170,3 +170,89 @@ def test_unchanged_gates():
         failed = dict(score)
         failed[key] += change
         assert kv.gate(score, failed, [{"degradation_pp": 0}]) == "miss"
+
+
+def test_development_group_and_key_value_ablation():
+    x = torch.zeros(1, 1, 1, 64).half()
+    x[..., 0], x[..., -1] = 127, 0.125
+    dense = kv.Int8Cache("cpu")
+    assert dense.update(x, x, 0)[0][..., -1].item() == 0
+    fine = kv.Int8Cache("cpu", group=32)
+    assert fine.update(x, x, 0)[0][..., -1].item() == pytest.approx(0.125, abs=0.001)
+    for component, index in (("key", 0), ("value", 1)):
+        pair = kv.Int8Cache("cpu", component=component).update(x, x, 0)
+        assert torch.equal(pair[1 - index], x)
+        assert not torch.equal(pair[index], x)
+    assert torch.equal(kv.Int8Cache("cpu", keep=(0,)).update(x, x, 0)[0], x)
+    with pytest.raises(ValueError):
+        kv.Int8Cache("cpu", group=17).update(x, x, 0)
+
+
+def test_trace_uses_progressive_cache_and_removes_hooks(tmp_path):
+    from runtime_quality import trace
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    model = (
+        Qwen2ForCausalLM(
+            Qwen2Config(
+                vocab_size=128,
+                hidden_size=64,
+                num_hidden_layers=2,
+                num_attention_heads=2,
+                num_key_value_heads=1,
+                intermediate_size=128,
+                attn_implementation="eager",
+            )
+        )
+        .half()
+        .eval()
+    )
+    path = tmp_path / "trace.safetensors"
+    trace(model, torch.arange(255) % 128, path)
+    rows = load_file(path)
+    assert rows["15_0_q"].shape == (1, 64)
+    assert rows["129_1_v_codes"].shape == (1, 32)
+    assert rows["255_logits"].shape == (1, 128)
+    assert not any(m._forward_hooks for m in model.modules())
+
+
+def test_candidate_uses_an_unchanged_fp16_reference(model):
+    from copy import deepcopy
+
+    ids = [list(range(32))]
+    altered = deepcopy(model)
+    with torch.no_grad():
+        altered.lm_head.weight.neg_()
+    dense = kv.score(model, ids)
+    alternate = kv.score(model, ids, candidate_model=altered)
+    assert alternate["fp16_perplexity"] == dense["fp16_perplexity"]
+    assert alternate["cosine"] < -0.99
+
+
+def test_rotary_balance_pairs_and_grouped_heads():
+    from kv_screen import divisors, fold
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    model = (
+        Qwen2ForCausalLM(
+            Qwen2Config(
+                vocab_size=64,
+                hidden_size=128,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                intermediate_size=128,
+                attn_implementation="eager",
+            )
+        )
+        .half()
+        .eval()
+    )
+    ids = torch.arange(32)[None]
+    before = model(ids).logits
+    scale = divisors(model, ids.tolist())
+    assert scale.shape == (1, 2, 1, 32)
+    assert torch.equal(scale[..., :16], scale[..., 16:])
+    powers = torch.tensor([[[1] * 16, [-1] * 16]])
+    fold(model, powers)
+    torch.testing.assert_close(before, model(ids).logits, atol=0.001, rtol=0.001)

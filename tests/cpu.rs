@@ -121,10 +121,20 @@ fn phase8_portable_smol() -> Result<(), Box<dyn Error>> {
 #[test]
 #[ignore = "requires pinned SmolLM2 model"]
 fn phase9_portable_smol_kv() -> Result<(), Box<dyn Error>> {
-    let dir = PathBuf::from(std::env::var("VULK_MODELS")?).join("SmolLM2");
+    check_kv_reset("SmolLM2", KvPrecision::Int8, 8192)
+}
+
+#[test]
+#[ignore = "requires the pinned Qwen 0.5B snapshot and balanced KV profile"]
+fn phase9_balanced_cpu() -> Result<(), Box<dyn Error>> {
+    check_kv_reset("0.5B", KvPrecision::Int8Balanced, 16)
+}
+
+fn check_kv_reset(size: &str, kv: KvPrecision, context: usize) -> Result<(), Box<dyn Error>> {
+    let dir = PathBuf::from(std::env::var("VULK_MODELS")?).join(size);
     let ids = [1, 10, 42, 102, 783];
     let reference = CpuModel::load(&dir, 16, Fp16)?.forward(&ids)?.to_vec();
-    let mut compressed = CpuModel::load_with_kv(&dir, 8192, Fp16, KvPrecision::Int8)?;
+    let mut compressed = CpuModel::load_with_kv(&dir, context, Fp16, kv)?;
     let logits = compressed.forward(&ids)?.to_vec();
     assert_eq!(logits.len(), reference.len());
     let error: f64 = logits
@@ -134,7 +144,7 @@ fn phase9_portable_smol_kv() -> Result<(), Box<dyn Error>> {
         .sum();
     let energy: f64 = reference.iter().map(|&x| f64::from(x).powi(2)).sum();
     let relative = (error / energy).sqrt();
-    println!("SmolLM2 INT8 KV relative logit L2 {relative:.7}");
+    println!("{size} {kv} KV relative logit L2 {relative:.7}");
     assert!(relative > 0. && relative < 0.05, "relative L2 {relative}");
     compressed.forward(&[1, 3])?;
     assert_eq!(compressed.forward(&ids)?, logits);

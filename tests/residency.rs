@@ -51,6 +51,10 @@ fn phase9_pressure() -> Result<()> {
     let ids = prompt.iter().cycle().take(512).copied().collect::<Vec<_>>();
     let cfg = EngineConfig {
         context: 1024,
+        gap_target: env::var("VULK_GAP_TARGET_MS")
+            .ok()
+            .map(|ms| ms.parse().map(std::time::Duration::from_millis))
+            .transpose()?,
         max_active: 2,
         pages: Some(64),
         ..Default::default()
@@ -108,9 +112,15 @@ fn phase9_pressure() -> Result<()> {
             assert_eq!(m.kv.offload_bytes, m.kv.restore_bytes);
             if policy == OffloadPolicy::Off {
                 assert_eq!(m.replayed_positions, 5 * 512);
+                assert_eq!(m.kv.capacity_misses, 0);
             } else {
                 assert!(m.kv.restores > 0);
                 assert!(m.replayed_positions <= 4 * 512);
+            }
+            if let Some(target) = cfg.gap_target
+                && policy == OffloadPolicy::Auto
+            {
+                assert!(m.visible_gap.percentile(95).unwrap() <= target);
             }
             println!(
                 "pressure {size} kv={kv} policy={policy:?} median={:?} replay={} gap95={:?} kv={:?}",
@@ -140,41 +150,44 @@ fn phase9_fixed_arrival_burst() -> Result<()> {
     };
     // Near-tied logits can change the eighth token across batch shapes.
     // Fix arrivals and compare each ticket with its synchronous counterpart.
-    let mut baseline = None;
-    for overlap in [false, true] {
-        let mut options = pressure_options(KvPrecision::Int8, OffloadPolicy::Always);
-        options.overlap = overlap;
-        let mut engine = Engine::load_with(&gpu, &dir, cfg, options)?;
-        for _ in 0..4 {
-            let requests = (0..8)
-                .map(|_| {
-                    let generation = GenerationConfig {
-                        max_new_tokens: 8,
-                        ..settings()
-                    };
-                    engine.submit_ids_with(ids.clone(), generation, None)
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            while engine.step()? {}
-            let rows = requests
-                .into_iter()
-                .map(|r| answer(r, false))
-                .collect::<Result<Vec<_>>>()?;
-            assert!(
-                rows.iter()
-                    .all(|a| a.finish == Finish::Length && a.ids.len() == 8)
-            );
-            if let Some(expected) = &baseline {
-                assert_eq!(expected, &rows);
-            } else {
-                baseline = Some(rows);
+    for kv in [KvPrecision::Fp16, KvPrecision::Int8] {
+        let mut baseline = None;
+        for (overlap, graphs) in [(false, true), (true, true), (true, false)] {
+            let mut options = pressure_options(kv, OffloadPolicy::Always);
+            options.graphs = graphs;
+            options.overlap = overlap;
+            let mut engine = Engine::load_with(&gpu, &dir, cfg, options)?;
+            for _ in 0..4 {
+                let requests = (0..8)
+                    .map(|_| {
+                        let generation = GenerationConfig {
+                            max_new_tokens: 8,
+                            ..settings()
+                        };
+                        engine.submit_ids_with(ids.clone(), generation, None)
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                while engine.step()? {}
+                let rows = requests
+                    .into_iter()
+                    .map(|r| answer(r, false))
+                    .collect::<Result<Vec<_>>>()?;
+                assert!(
+                    rows.iter()
+                        .all(|a| a.finish == Finish::Length && a.ids.len() == 8)
+                );
+                if let Some(expected) = &baseline {
+                    assert_eq!(expected, &rows);
+                } else {
+                    baseline = Some(rows);
+                }
             }
+            let m = engine.metrics();
+            assert_eq!(m.completed, 32);
+            assert_eq!(m.replayed_positions + m.kv.transfer_failures, 0);
+            assert!(m.kv.restores > 0 && m.kv.restores == m.kv.offloads);
+            assert_eq!(m.pages.free, 16);
         }
-        let m = engine.metrics();
-        assert_eq!(m.completed, 32);
-        assert_eq!(m.replayed_positions + m.kv.transfer_failures, 0);
-        assert!(m.kv.restores > 0 && m.kv.restores == m.kv.offloads);
-        assert_eq!(m.pages.free, 16);
     }
     Ok(())
 }
@@ -288,6 +301,84 @@ fn process_memory(devices: usize) -> Result<Vec<u64>> {
 }
 
 #[test]
+#[ignore = "T4 and the calibrated 0.5B balanced KV profile"]
+fn phase9_balanced_arrivals() -> Result<()> {
+    let _guard = GPUS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = PathBuf::from(env::var("VULK_MODELS")?).join("0.5B");
+    let gpu = Cuda::new(0)?;
+    let ids: Vec<_> = prompt(&dir, COUNT)?.into_iter().cycle().take(64).collect();
+    // The third token is a close call. Compare all scores within a fixed schedule.
+    for (policy, pages) in [(OffloadPolicy::Off, 32), (OffloadPolicy::Always, 16)] {
+        let cfg = EngineConfig {
+            context: 1024,
+            max_active: 4,
+            pages: Some(pages),
+            prefill_chunk: 64,
+            ..Default::default()
+        };
+        let mut opts = pressure_options(KvPrecision::Int8Balanced, policy);
+        opts.graphs = false;
+        opts.overlap = false;
+        let mut engine = Engine::load_with(&gpu, &dir, cfg, opts)?;
+        for count in 1..=4 {
+            let mut expected = None;
+            for _ in 0..3 {
+                let pending = (0..count)
+                    .map(|_| {
+                        engine.submit_ids_with(
+                            ids.clone(),
+                            GenerationConfig {
+                                logprobs: true,
+                                top_logprobs: 2,
+                                ..settings()
+                            },
+                            None,
+                        )
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                while engine.step()? {}
+                let mut rows = Vec::new();
+                for response in pending {
+                    let g = response.result.try_recv()??;
+                    assert_eq!(g.finish, Finish::Length);
+                    assert_eq!(g.request.output().len(), 12);
+                    assert_eq!(g.logprobs.len(), 12);
+                    if expected.is_none() && rows.is_empty() {
+                        println!(
+                            "balanced {policy:?} batch={count} slot={} first={:?} third={:?}",
+                            rows.len(),
+                            &g.request.output()[..3],
+                            g.logprobs[2].top
+                        );
+                    }
+                    rows.push((
+                        g.request.output().to_vec(),
+                        response.text.try_iter().collect::<String>(),
+                        g.logprobs,
+                    ));
+                }
+                if let Some(previous) = &expected {
+                    assert_eq!(&rows, previous);
+                } else {
+                    expected = Some(rows);
+                }
+            }
+        }
+        let m = engine.metrics();
+        assert_eq!(m.completed, 30);
+        assert_eq!(
+            m.failed + m.rejected + m.replayed_positions + m.kv.transfer_failures,
+            0
+        );
+        assert_eq!(m.pages.free, pages as usize);
+        assert_eq!(m.kv.restores > 0, policy == OffloadPolicy::Always);
+        assert_eq!(m.kv.restores, m.kv.offloads);
+        assert_eq!(m.kv.host_used + m.kv.inflight_pages, 0);
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "T4, VULK_RESIDENCY_MODE and optional VULK_DUAL_SECONDS"]
 fn phase9_residency_soak() -> Result<()> {
     let _guard = GPUS.lock().unwrap_or_else(|e| e.into_inner());
@@ -333,7 +424,12 @@ fn phase9_residency_soak() -> Result<()> {
         precision: env::var("VULK_WEIGHT_PRECISION")
             .unwrap_or_else(|_| "fp16".into())
             .parse::<WeightPrecision>()?,
-        ..pressure_options(KvPrecision::Int8, policy)
+        ..pressure_options(
+            env::var("VULK_KV_PRECISION")
+                .unwrap_or_else(|_| "int8".into())
+                .parse()?,
+            policy,
+        )
     };
     if mode == Parallelism::Data {
         // A per-replica split in whole MiB loses half a MiB on each device.
@@ -353,7 +449,17 @@ fn phase9_residency_soak() -> Result<()> {
     };
     let worker = launch(&dir, placement, cfg, options, spec)?;
     let router = worker.client();
-    let prompt = prompt(&dir, COUNT)?;
+    // The balanced cross-schedule oracle matches the HTTP pressure test.
+    // phase9_balanced_arrivals retains the original near-tie input.
+    let balanced = options.kv_precision == KvPrecision::Int8Balanced;
+    let prompt = if balanced {
+        let tokens = Tokenizer::load(&dir, &Config::load(&dir)?)?
+            .encode(&(" 1, 2, 3, 4,".repeat(5) + " 1, "))?;
+        assert_eq!(tokens.len(), 64);
+        tokens
+    } else {
+        prompt(&dir, COUNT)?
+    };
     let input = prompt
         .iter()
         .cycle()
@@ -374,6 +480,9 @@ fn phase9_residency_soak() -> Result<()> {
         for request in requests {
             let answer = answer(request, false)?;
             assert_eq!(answer.finish, Finish::Length);
+            if balanced {
+                assert!(answer.text.starts_with("2, 3, 4,"), "{answer:?}");
+            }
             if let Some(reference) = &expected {
                 assert_eq!(reference, &answer);
             } else {

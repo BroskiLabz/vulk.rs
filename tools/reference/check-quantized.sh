@@ -30,7 +30,7 @@ PYTHON
 }
 source tools/reference/cuda12.sh
 tests=(cargo test --locked --release --all-features)
-"${tests[@]}" --test quality --test cpu --test model_families -- --include-ignored --test-threads=1 --nocapture
+"${tests[@]}" --test quality --test cpu --test model_families -- --include-ignored --skip phase9_balanced_cpu --test-threads=1 --nocapture
 "${tests[@]}" --lib -- --ignored quantized_projections phase8_quality_layers --test-threads=1 --nocapture
 "${tests[@]}" --test quantized_generation phase8_generation_single -- --ignored --nocapture
 cargo build --locked --release --all-features --bin vulk-server

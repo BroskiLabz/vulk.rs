@@ -52,6 +52,7 @@ impl DeviceBatch {
                 heads: layout.heads as u32,
                 groups: layout.kv_heads as u32,
                 active: 0,
+                prefill: false,
                 split: false,
                 cache,
             },
@@ -106,6 +107,16 @@ impl DeviceBatch {
         }
         p.active = n;
         p.split = b.split_attention();
+        // Multi-sequence batches and all graph buckets use the independent-row path.
+        p.prefill = n >= 64
+            && dim == 64
+            && b.sequences == 1
+            && b.rows
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .enumerate()
+                .all(|(i, r)| r[0] == b.rows[0] && r[1] as usize == b.rows[1] as usize + i);
         self.scored = b.scores.len();
         self.max_score = b.scores.iter().copied().max().unwrap_or(0) as usize;
         let stream = gpu.stream();
@@ -260,7 +271,7 @@ fn physical_writes_and_batched_sampler() -> Result<(), CudaError> {
 fn int8_kv_matches_cpu_and_reconstructed_attention() -> Result<(), Box<dyn std::error::Error>> {
     let gpu = Cuda::new(0)?;
     let s = gpu.stream();
-    for dim in [64, 128] {
+    for (dim, n) in [(64, 17), (128, 17), (64, 64)] {
         let layout = Attention {
             dim,
             heads: 4,
@@ -270,17 +281,23 @@ fn int8_kv_matches_cpu_and_reconstructed_attention() -> Result<(), Box<dyn std::
             rows: &[],
         };
         let width = 2 * dim;
-        let n = 17;
-        let len = 3 * BLOCK * width;
-        let mut device = DeviceBatch::new(&gpu, layout, 3, n, len, 1)?;
+        let len = 5 * BLOCK * width;
+        let mut device = DeviceBatch::new(&gpu, layout, 5, n, len, 1)?;
         let mut batch = Batch::default();
-        batch.push(&vec![1; n], 0, [2, 0], true)?;
+        let table = [4, 0, 2, 1];
+        batch.push(
+            &vec![1; n],
+            0,
+            table.into_iter().take(n.div_ceil(BLOCK)),
+            true,
+        )?;
         let mut table = vec![f16::ZERO; dim * n];
         for row in table.chunks_exact_mut(dim) {
             row[..dim / 2].fill(f16::ONE);
         }
         let mut ids = s.alloc_zeros(n)?;
         device.upload(&gpu, &batch, &s.clone_htod(&table)?, &mut ids)?;
+        assert_eq!(device.plan.prefill, n == 64);
         let mut keys: Vec<_> = (0..n * width)
             .map(|i| f16::from_f32((i as i32 % 257 - 128) as f32 / 19.))
             .collect();
@@ -438,6 +455,60 @@ fn phase9_compressed_attention_full_window() -> Result<(), Box<dyn std::error::E
             stream.memcpy_htod(&keys[span.clone()], &mut device.keys)?;
             stream.memcpy_htod(&values[span], &mut device.values)?;
             device.scatter(&gpu, &mut cache)?;
+        }
+        // The final 128 queries include a partial logical page and a shuffled physical table.
+        // Replaying the same causal rows independently must reproduce every half bit.
+        if dim == 64 {
+            let count = 128;
+            let heads = 14;
+            let size = count * heads * dim;
+            let queries = stream.clone_htod(
+                &(0..size)
+                    .map(|i| f16::from_f32(((i * 19) % 137) as f32 / 71.0 - 1.))
+                    .collect::<Vec<_>>(),
+            )?;
+            let mut tiled = stream.alloc_zeros::<f16>(size)?;
+            let mut baseline = None;
+            for paired in [false, true] {
+                let packed = Attention { heads, ..layout };
+                let mut dev = DeviceBatch::new(&gpu, packed, pages, 256, len, 1)?;
+                batch.clear();
+                batch.push(&[1; 128], length - count - 1, table.iter().copied(), false)?;
+                dev.upload(&gpu, &batch, &angles, &mut ids)?;
+                assert!(dev.plan.prefill);
+                dev.plan.prefill = paired;
+                let events =
+                    crate::cuda::Timeline::new(&gpu, crate::engine::Profiling::Detailed, 1)?;
+                let mut samples = Vec::new();
+                for trial in 0..10 {
+                    events.mark(&gpu, "start")?;
+                    gpu.attention_into(
+                        &dev.plan,
+                        0,
+                        queries.as_view(),
+                        &cache,
+                        tiled.as_view_mut(),
+                    )?;
+                    events.mark(&gpu, "end")?;
+                    let mut stats = crate::engine::ExecutionMetrics::default();
+                    events.collect_stage(&mut stats, "total")?;
+                    if trial > 0 {
+                        samples.push(stats.device_ms["total"]);
+                    }
+                }
+                samples.sort_by(f64::total_cmp);
+                println!(
+                    "INT8 prefill shared={paired} 128 rows over 32K median_ms={}",
+                    samples[4]
+                );
+                let result = stream.clone_dtoh(&tiled)?;
+                stream.synchronize()?;
+                if let Some(expected) = baseline.take() {
+                    assert_eq!(result, expected);
+                } else {
+                    baseline = Some(result);
+                }
+            }
         }
         let q = stream.clone_htod(&read("queries"))?;
         let expected = data.tensor("expected")?;

@@ -234,7 +234,6 @@ fn partition(
             "split must be inside {layers} layers"
         )));
     }
-    let page = KvFootprint::new(config, stage.options.kv_precision, 1, 1)?.bytes() as u64;
     let mut best = None;
     let mut closest = [u64::MAX; 2];
     let mut missing = u64::MAX;
@@ -257,7 +256,9 @@ fn partition(
                 .checked_add(Qwen2::stage_required(config, s)?)
                 .ok_or(CudaError::Layout)?;
             deficit = deficit.max(need[i].saturating_sub(free[i]));
-            let spare = free[i].saturating_sub(need[i]) / (page * s.layers.len() as u64);
+            let page =
+                KvFootprint::for_layers(config, s.options.kv_precision, s.layers.clone(), 1)?;
+            let spare = free[i].saturating_sub(need[i]) / page.bytes() as u64;
             pages = pages.min(s.pages.saturating_add(spare.min(limit as u64) as u32));
         }
         if deficit < missing {

@@ -67,6 +67,10 @@ impl Client {
                 kv.offload_bytes,
                 kv.restore_bytes,
                 kv.transfer_time,
+                kv.ineligible,
+                kv.capacity_misses,
+                kv.deadline_skips,
+                kv.cost_skips,
                 kv.transfer_failures,
                 kv.fallbacks,
                 kv.overlaps,
@@ -157,6 +161,7 @@ impl Client {
                 *m.execution.device_ms.entry(name).or_default() += ms;
             }
             for (out, input) in [
+                (&mut m.kv.transfer, &r.kv.transfer),
                 (&mut m.sampling, &r.sampling),
                 (&mut m.ttft, &r.ttft),
                 (&mut m.itl, &r.itl),

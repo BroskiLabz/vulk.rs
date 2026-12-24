@@ -64,8 +64,9 @@ pub struct ExecutionOptions {
 }
 
 impl ExecutionOptions {
-    pub(crate) fn check(self, spec: &SpeculationConfig) -> Result<(), ModelError> {
+    pub fn check(self, spec: &SpeculationConfig) -> Result<(), ModelError> {
         spec.check()?;
+        self.kv_precision.check_weights(self.precision)?;
         self.offload.bytes()?;
         if self.draft_precision != crate::model::WeightPrecision::Fp16 && spec.model().is_none() {
             return Err(ModelError::Config("quantized draft requires a draft model"));

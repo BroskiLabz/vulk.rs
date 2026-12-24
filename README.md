@@ -119,8 +119,16 @@ length stays at 4,096 tokens per request.
 * `--kv-precision int8` halves the code storage and adds two scale bytes
   per key or value head. It works independently of weight precision.
   **Keep FP16 for quality-sensitive requests.** Compressed KV is experimental.
+* `--kv-precision int8-balanced` is an experimental option for FP16 weights
+  with a matching `vulk-kv.json` calibration profile. It keeps the first
+  layer in FP16 and rescales paired Q/K channels before loading the model.
+  See [Phase 9.1](docs/phase-9.1.md) for the Qwen 0.5B results and limits.
 * The server accepts `--pages N` for a fixed pool of 16-token pages.
   One request must fit entirely on the GPU, including its generation budget.
+* `--prefill-chunk` sets the prompt positions per request per step (default
+  128). `--max-waiting-tokens` limits queued prompt tokens (default 65,536).
+  `--gap-target-ms` sets a soft streaming deadline for scheduling and
+  automatic offload. It is disabled by default. All three require positive values.
 * The server can save preempted private histories with `--kv-offload auto
   --host-kv-mib 512`. Use `always` to try every eligible history. The budget
   covers saved KV across all replicas. Each stage also uses up to 4 MiB of

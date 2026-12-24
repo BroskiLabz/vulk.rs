@@ -686,10 +686,10 @@ fn check_contexts(
     let gpu = Cuda::new(0)?;
     let stream = gpu.stream();
     let fixtures = PathBuf::from(std::env::var("VULK_REFERENCE")?);
-    let suffix = if combined.is_none() && kv_precision == crate::model::KvPrecision::Int8 {
-        "int8-"
+    let suffix = if combined.is_none() && kv_precision != crate::model::KvPrecision::Fp16 {
+        format!("{kv_precision}-")
     } else {
-        ""
+        String::new()
     };
     let mut checked = 0;
     let mut misses = Vec::new();
@@ -759,8 +759,11 @@ fn check_contexts(
                             println!(
                                 "combined {size} {weight} {kv_precision} {end} {peak} {relative} {agree}"
                             );
-                        } else if peak > 0.55 || relative > 0.025 {
-                            misses.push((size, end, peak, relative));
+                        } else {
+                            println!("boundary,{size},{kv_precision},{end},{peak},{relative}");
+                            if peak > 0.55 || relative > 0.025 {
+                                misses.push((size, end, peak, relative));
+                            }
                         }
                     } else {
                         assert!(result.is_none());
@@ -777,3 +780,5 @@ fn check_contexts(
     assert!(misses.is_empty(), "logit parity misses {misses:?}");
     Ok(())
 }
+
+mod quality;

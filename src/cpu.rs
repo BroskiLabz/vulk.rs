@@ -108,7 +108,7 @@ impl History {
     fn new(elements: usize, dim: usize, precision: KvPrecision) -> Result<Self, ModelError> {
         Ok(match precision {
             KvPrecision::Fp16 => Self::Fp16(buffer(elements)?),
-            KvPrecision::Int8 => Self::Int8 {
+            KvPrecision::Int8 | KvPrecision::Int8Balanced => Self::Int8 {
                 codes: buffer(elements)?,
                 scales: buffer(elements / dim)?,
             },
@@ -266,8 +266,16 @@ impl Layer {
             up: proj("mlp.up_proj.weight", h)?,
             down: proj("mlp.down_proj.weight", config.intermediate_size())?,
             cache: Cache {
-                keys: History::new(layout.elements(), config.head_dim(), layout.precision())?,
-                values: History::new(layout.elements(), config.head_dim(), layout.precision())?,
+                keys: History::new(
+                    layout.elements(),
+                    config.head_dim(),
+                    layout.precision().for_layer(layer),
+                )?,
+                values: History::new(
+                    layout.elements(),
+                    config.head_dim(),
+                    layout.precision().for_layer(layer),
+                )?,
                 width,
             },
         })
@@ -369,7 +377,7 @@ impl CpuModel {
         kv_precision: KvPrecision,
     ) -> Result<Self, ModelError> {
         let layout = KvLayout::with_precision(&config, capacity, kv_precision)?;
-        let mut file = Checkpoint::open_for(dir, &config, precision)?;
+        let mut file = Checkpoint::open_for(dir, &config, precision, kv_precision)?;
         let h = config.hidden_size();
         let m = config.intermediate_size();
         let table = angles(config.head_dim(), capacity, config.rope_theta())?;

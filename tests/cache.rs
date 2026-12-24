@@ -39,19 +39,31 @@ fn precision_and_stage_footprints_include_scale_storage() {
     let c = Config::parse(include_bytes!("fixtures/3B.json")).unwrap();
     let int8 = "int8".parse::<KvPrecision>().unwrap();
     assert_eq!(int8, KvPrecision::Int8);
+    let balanced = "int8-balanced".parse::<KvPrecision>().unwrap();
+    assert_eq!(balanced.to_string(), "int8-balanced");
     assert_eq!(
         "fp16".parse::<KvPrecision>().unwrap(),
         KvPrecision::default()
     );
     assert!("int4".parse::<KvPrecision>().is_err());
-    for (format, payload, scales) in [(KvPrecision::Fp16, 589824, 0), (int8, 294912, 4608)] {
+    for (format, payload, scales) in [
+        (KvPrecision::Fp16, 589824, 0),
+        (int8, 294912, 4608),
+        (balanced, 303104, 4480),
+    ] {
         let page = |layers, pages| KvFootprint::new(&c, format, layers, pages);
         let full = page(c.layers(), 1).unwrap();
         assert_eq!((full.payload(), full.scales()), (payload, scales));
         assert_eq!(
             full.bytes(),
-            page(17, 1).unwrap().bytes() + page(19, 1).unwrap().bytes()
+            page(17, 1).unwrap().bytes()
+                + KvFootprint::for_layers(&c, format, 17..36, 1)
+                    .unwrap()
+                    .bytes()
         );
+        for range in [17..17, 1..37] {
+            assert!(KvFootprint::for_layers(&c, format, range, 1).is_err());
+        }
         let long = KvLayout::with_precision(&c, 32767, format).unwrap();
         assert_eq!(long.bytes(), full.bytes() * 2048);
         for (layers, pages) in [(0, 1), (37, 1), (36, 0), (36, usize::MAX)] {

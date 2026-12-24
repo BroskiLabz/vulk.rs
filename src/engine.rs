@@ -69,7 +69,8 @@ impl Default for EngineConfig {
     }
 }
 impl EngineConfig {
-    pub(crate) fn check(self) -> Result<(), GenerationError> {
+    /// Validate the scheduling bounds before allocating a worker or loading a model.
+    pub fn check(self) -> Result<(), GenerationError> {
         if !(2..=KvLayout::MAX_CONTEXT).contains(&self.context)
             || !(1..=256).contains(&self.max_positions)
             || !(1..=self.max_positions).contains(&self.max_active)
@@ -103,6 +104,12 @@ pub struct KvMetrics {
     pub restore_bytes: u64,
     /// Host time in submission and completion, excluding concurrent inference.
     pub transfer_time: Duration,
+    /// Host time spent submitting and fencing successful transfers.
+    pub transfer: Timings,
+    pub ineligible: u64,
+    pub capacity_misses: u64,
+    pub deadline_skips: u64,
+    pub cost_skips: u64,
     pub transfer_failures: u64,
     pub fallbacks: u64,
     pub overlaps: u64,

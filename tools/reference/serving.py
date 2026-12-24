@@ -21,8 +21,10 @@ LIMITS = (1, 4, 8, 12)
 KEY = secrets.token_hex(32)
 
 
-def percentile(values):
-    return round(1000 * sorted(values)[math.ceil(len(values) * 0.95) - 1], 2)
+def percentile(values, p=95):
+    if not values or not 1 <= p <= 100:
+        raise ValueError("empty latency distribution or invalid percentile")
+    return round(1000 * sorted(values)[math.ceil(len(values) * p / 100) - 1], 2)
 
 
 class Server:
@@ -182,7 +184,7 @@ class Server:
         )
         assert not m["vulk_pages_live"] and not m["vulk_pages_reserved"]
         assert not m["vulk_kv_host_used_bytes"] and not m["vulk_kv_inflight_pages"]
-        assert (m["vulk_kv_scale_bytes"] > 0) == (self.kv == "int8")
+        assert (m["vulk_kv_scale_bytes"] > 0) == (self.kv != "fp16")
         if self.offload != "off":
             assert m["vulk_kv_restores_total"] > 0
             assert not m["vulk_kv_offload_failures_total"]
@@ -367,9 +369,16 @@ class Server:
         timing = ""
         if mode == "sse":
             gaps = [b - a for times in batches for a, b in itertools.pairwise(times)]
-            timing = f"client first p95 {percentile([v[0] for v in batches])}ms"
-            if gaps:
-                timing += f" gap p95 {percentile(gaps)}ms"
+            first = [v[0] for v in batches]
+            timing = json.dumps(
+                {
+                    "client_ms": {
+                        metric: {f"p{p}": percentile(samples, p) for p in (50, 95, 99)}
+                        for metric, samples in (("first", first), ("gap", gaps))
+                        if samples
+                    }
+                }
+            )
         print(
             self.model, mode, f"{sum(counts) / duration:.1f} IDs/s", timing, flush=True
         )
@@ -398,6 +407,10 @@ class Server:
             mode,
         ]
         args += ["--kv-precision", self.kv]
+        for flag in ("gap-target-ms", "prefill-chunk", "max-waiting-tokens"):
+            value = os.getenv("VULK_" + flag.upper().replace("-", "_"))
+            if value is not None:
+                args.extend(["--" + flag, value])
         if self.offload != "off":
             args += [
                 "--kv-offload",

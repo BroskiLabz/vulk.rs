@@ -97,6 +97,7 @@ pub struct Checkpoint {
     tensors: BTreeMap<String, Location>,
     bytes: u64,
     artifact: Option<artifact::Artifact>,
+    balance: Option<artifact::Balance>,
 }
 
 impl Checkpoint {
@@ -179,6 +180,7 @@ impl Checkpoint {
             tensors,
             bytes: total,
             artifact: None,
+            balance: None,
         })
     }
 
@@ -222,6 +224,9 @@ impl Checkpoint {
                 }
                 values.push(y)
             }
+        }
+        if let Some(profile) = &self.balance {
+            profile.fold(name, &mut values)?;
         }
         Ok(values)
     }

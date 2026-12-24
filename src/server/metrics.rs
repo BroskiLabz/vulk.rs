@@ -122,6 +122,10 @@ pub(super) async fn report(State(a): State<Shared>) -> String {
         kv_restore_bytes_total = m.kv.restore_bytes,
         kv_transfer_seconds_total = m.kv.transfer_time.as_secs_f64(),
         kv_offload_failures_total = m.kv.transfer_failures,
+        kv_ineligible_total = m.kv.ineligible,
+        kv_capacity_misses_total = m.kv.capacity_misses,
+        kv_deadline_skips_total = m.kv.deadline_skips,
+        kv_cost_skips_total = m.kv.cost_skips,
         kv_recompute_fallbacks_total = m.kv.fallbacks,
         kv_overlaps_total = m.kv.overlaps,
         kv_offloaded_requests = m.kv.saved_requests,
@@ -202,11 +206,14 @@ pub(super) async fn report(State(a): State<Shared>) -> String {
         ("ttft", &m.ttft),
         ("itl", &m.itl),
         ("visible_gap", &m.visible_gap),
+        ("kv_transfer", &m.kv.transfer),
         ("queue", &m.queue_delay),
         ("sample_readback", &m.sampling),
     ] {
-        if let Some(d) = times.percentile(95) {
-            let _ = writeln!(output, "vulk_{name}_seconds_p95 {}", d.as_secs_f64());
+        for p in [50, 95, 99] {
+            if let Some(d) = times.percentile(p) {
+                let _ = writeln!(output, "vulk_{name}_seconds_p{p} {}", d.as_secs_f64());
+            }
         }
     }
     output

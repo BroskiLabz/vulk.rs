@@ -11,6 +11,7 @@ pub(crate) use packed::DeviceBatch;
 pub(super) struct Kernels {
     qkv_store: CudaFunction,
     qkv_store_int8: CudaFunction,
+    int8_prefill: CudaFunction,
     int8_attention: CudaFunction,
     int8_half_attention: CudaFunction,
     quantize_scatter: CudaFunction,
@@ -34,6 +35,7 @@ impl Kernels {
         Ok(Self {
             qkv_store: module.load_function("qkv_store")?,
             qkv_store_int8: module.load_function("qkv_store_int8")?,
+            int8_prefill: module.load_function("paged_gqa_int8_prefill")?,
             int8_attention: module.load_function("paged_gqa_int8")?,
             int8_half_attention: module.load_function("paged_gqa_int8_half")?,
             quantize_scatter: module.load_function("quantize_scatter_kv")?,
@@ -60,6 +62,7 @@ pub(crate) struct DeviceAttention {
     rows: CudaSlice<u32>,
     cache: usize,
     active: usize,
+    prefill: bool,
     split: bool,
     dim: u32,
     heads: u32,
@@ -95,6 +98,7 @@ impl Cuda {
             rows: self.stream.clone_htod(&rows)?,
             cache,
             active: rows.len() / 2,
+            prefill: false,
             split: false,
             dim: layout.dim as u32,
             heads: layout.heads as u32,
@@ -128,10 +132,23 @@ impl Cuda {
         if !half && TypeId::of::<T>() != TypeId::of::<f32>() {
             return Err(CudaError::Layout);
         }
+        let rows_per_block = if half
+            && matches!(cache, LayerKv::Int8 { .. })
+            && plan.prefill
+            && !plan.split
+            && plan.dim == 64
+            && n / width >= 64
+            && (n / width).is_multiple_of(4)
+        {
+            4
+        } else {
+            1
+        };
         let kernel = match (cache, half) {
             (LayerKv::Fp16 { .. }, false) => &self.attention,
             (LayerKv::Fp16 { .. }, true) => &self.ops.half_attention,
             (LayerKv::Int8 { .. }, false) => &self.ops.int8_attention,
+            (LayerKv::Int8 { .. }, true) if rows_per_block == 4 => &self.ops.int8_prefill,
             (LayerKv::Int8 { .. }, true) => &self.ops.int8_half_attention,
         };
         // Each row is a pair of (table offset, inclusive absolute position).
@@ -160,7 +177,7 @@ impl Cuda {
                 .arg(&plan.groups)
                 .arg(&plan.dim)
                 .arg(&mut out)
-                .launch(grid(n / width, plan.heads, threads))?
+                .launch(grid(n / width / rows_per_block, plan.heads, threads))?
         };
         Ok(())
     }

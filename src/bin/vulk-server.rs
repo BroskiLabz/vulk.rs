@@ -21,8 +21,9 @@ const USAGE: &str =
     [--split-layer N] [--transfer auto|host|peer|nccl]
     [--weight-precision fp16|int8|int4|packed-int8|packed-int4|mixed-int4-int8] [--quant-group-size 32|64|128]
     [--draft-weight-precision fp16|int8|int4|packed-int8|packed-int4|mixed-int4-int8]
-    [--kv-precision fp16|int8] [--kv-offload off|always|auto] [--host-kv-mib N] [--pages N]
+    [--kv-precision fp16|int8|int8-balanced] [--kv-offload off|always|auto] [--host-kv-mib N] [--pages N]
     [--context N] [--max-active N] [--max-batch-tokens N] [--max-waiting N]
+    [--gap-target-ms N] [--prefill-chunk N] [--max-waiting-tokens N]
     [--execution auto|direct] [--cuda-graphs on|off] [--overlap on|off]
     [--profile off|summary|detailed]
     [--speculation off|history|model|auto] [--max-draft-tokens 1|2|4|8] [--draft-model DIR]
@@ -142,6 +143,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Box<
             "--max-active" => config.max_active = val.parse()?,
             "--max-batch-tokens" => config.max_positions = val.parse()?,
             "--max-waiting" => config.max_waiting = val.parse()?,
+            "--max-waiting-tokens" => config.max_waiting_tokens = val.parse()?,
+            "--prefill-chunk" => config.prefill_chunk = val.parse()?,
+            "--gap-target-ms" => {
+                config.gap_target = Some(std::time::Duration::from_millis(val.parse()?))
+            }
             _ => return Err(USAGE.into()),
         }
     }
@@ -195,8 +201,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Box<
     if let Some(ids) = devices {
         placement.devices = ids;
     }
+    config.check()?;
     placement.check()?;
-    speculation.check()?;
+    execution.check(&speculation)?;
     Ok(Some(Options {
         speculation,
         execution,
@@ -234,7 +241,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     {
         return Err("invalid or missing VULK_API_KEY".into());
     }
-    if opts.execution.kv_precision == KvPrecision::Int8 {
+    if opts.execution.kv_precision != KvPrecision::Fp16 {
         tracing::warn!("INT8 KV storage is experimental and can reduce output quality.");
     }
     if opts.execution.precision != WeightPrecision::Fp16
@@ -309,6 +316,7 @@ fn options_are_strict() {
         "--model m --host-kv-mib 512",
         "--model m --kv-precision fp16 --kv-precision int8",
         "--model m --kv-precision int4",
+        "--model m --kv-precision int8-balanced --weight-precision int8",
         "--model m --weight-precision int4 --weight-precision fp16",
         "--model m --weight-precision int8 --quant-group-size 48",
         "--model m --weight-precision bf16",
@@ -387,4 +395,33 @@ fn options_are_strict() {
         ),
         ("demo", 2, 0, 3)
     );
+}
+
+#[test]
+fn scheduler_options() {
+    let config = |args: &str| {
+        parse(
+            format!("--model m {args}")
+                .split_whitespace()
+                .map(String::from),
+        )
+        .map(|opts| opts.unwrap().config)
+    };
+    let defaults = config("").unwrap();
+    assert_eq!(
+        (
+            defaults.gap_target,
+            defaults.prefill_chunk,
+            defaults.max_waiting_tokens
+        ),
+        (None, 128, 65536)
+    );
+    let cfg = config("--gap-target-ms 40 --prefill-chunk 32 --max-waiting-tokens 512").unwrap();
+    assert_eq!(cfg.gap_target, Some(std::time::Duration::from_millis(40)));
+    assert_eq!((cfg.prefill_chunk, cfg.max_waiting_tokens), (32, 512));
+    for flag in ["--gap-target-ms", "--prefill-chunk", "--max-waiting-tokens"] {
+        for bad in ["0", "-1", "18446744073709551616", "abc", ""] {
+            assert!(config(&format!("{flag} {bad}")).is_err());
+        }
+    }
 }

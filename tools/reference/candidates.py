@@ -1,4 +1,4 @@
-"""Screen Phase 8.1 weight recipes on calibration and development documents only."""
+"""Select weight recipes on development documents and independently check winners."""
 
 import argparse
 import hashlib
@@ -23,11 +23,11 @@ RECIPES = ("rtn", "clip", "weighted", "awq", "gptq", "sequential", "matched")
 CALIBRATED = ("weighted", "awq", "gptq", "sequential", "matched")
 
 
-def inverse_factor(x):
+def inverse_factor(x, damping=0.01):
     # Block-diagonal GPTQ. Independent groups avoid an 11008 x 11008 Hessian.
     h = x.mT @ x / len(x[0])
     diag = h.diagonal(dim1=1, dim2=2)
-    diag.add_(0.01 * diag.mean(-1, keepdim=True).clamp_min(1e-8))
+    diag.add_(damping * diag.mean(-1, keepdim=True).clamp_min(1e-8))
     # Reversing columns before Cholesky gives the upper factor U of H^-1 = U.T @ U.
     lower = torch.linalg.cholesky(h.flip((1, 2)))
     eye = torch.eye(x.size(-1), device=x.device).expand_as(lower)
@@ -39,14 +39,21 @@ def compensate(w, scale, limit, upper):
     codes = torch.empty_like(w, dtype=torch.int8)
     for j in range(w.size(-1)):
         col = work[..., j]
-        code = (col / scale).round().clamp_(-limit, limit)
+        step = (
+            scale
+            if scale.ndim == 2
+            else scale[..., j // (w.size(-1) // scale.size(-1))]
+        )
+        code = (col / step).round().clamp_(-limit, limit)
         codes[..., j] = code
-        err = (col - (code * scale).half().float()) / upper[:, j, j]
+        err = (col - (code * step).half().float()) / upper[:, j, j]
         work[..., j + 1 :].addcmul_(err[..., None], upper[:, j, j + 1 :], value=-1)
     return codes
 
 
-def quantize(weight, bits, group, recipe, x=None, reference=None):
+def quantize(
+    weight, bits, group, recipe, x=None, reference=None, *, block=None, damping=0.01
+):
     """Reference groups in [output row, input group, column] order."""
     rows, width = weight.shape
     pad = -width % group
@@ -56,8 +63,18 @@ def quantize(weight, bits, group, recipe, x=None, reference=None):
         x = F.pad(x.float(), (0, pad)) if pad else x.float()
         importance = x.square().mean(0).view(-1, group)
     if recipe in ("gptq", "sequential", "matched"):
-        x = x.view(len(x), -1, group).transpose(0, 1)
-        upper = inverse_factor(x)
+        block = group if block is None else block
+        if (
+            block not in (32, 64, 128)
+            or block % group
+            or not 0 < damping <= 1
+            or (recipe == "matched" and block != group)
+        ):
+            raise ValueError("invalid compensation parameters")
+        extra = -x.size(1) % block
+        x = F.pad(x, (0, extra)) if extra else x
+        x = x.view(len(x), -1, block).transpose(0, 1)
+        upper = inverse_factor(x, damping)
         if recipe == "matched":
             # Ridge correction to fit FP16 outputs after upstream quantization.
             ref = F.pad(reference, (0, pad)).view(-1, w.size(1), group).transpose(0, 1)
@@ -106,7 +123,19 @@ def quantize(weight, bits, group, recipe, x=None, reference=None):
             best = torch.minimum(best, loss)
     scale = selected.float()[..., None]
     if recipe in ("gptq", "sequential", "matched"):
-        codes = compensate(w, scale[..., 0], limit, upper)
+        if block == group:
+            codes = compensate(w, scale[..., 0], limit, upper)
+        else:
+            # Couple errors across storage groups while preserving the sidecar layout.
+            work = F.pad(w.flatten(1), (0, extra)).view(rows, -1, block)
+            steps = F.pad(selected.float(), (0, extra // group), value=1.0).view(
+                rows, -1, block // group
+            )
+            codes = (
+                compensate(work, steps, limit, upper)
+                .flatten(1)[:, : w.size(1) * group]
+                .reshape_as(w)
+            )
     elif not asym:
         codes = (w / scale).round().clamp_(-limit, limit).to(torch.int8)
     restored = (codes * scale).half().reshape(rows, -1)[:, :width]
@@ -183,7 +212,17 @@ def layer_inputs(layer, modules, hidden, valid, args):
 
 @torch.inference_mode()
 def calibrate(
-    model, bits, group, recipe, sequences, tensors=None, profiles=None, promoted=()
+    model,
+    bits,
+    group,
+    recipe,
+    sequences,
+    tensors=None,
+    profiles=None,
+    promoted=(),
+    *,
+    block=None,
+    damping=0.01,
 ):
     """Replay calibration one layer at a time. Padding is to the right and excluded from statistics."""
     core = model.model
@@ -244,7 +283,14 @@ def calibrate(
                 continue
             w = module.weight
             codes, scales, restored = quantize(
-                w, b, group, recipe, inputs.get(module), references.get(module)
+                w,
+                b,
+                group,
+                recipe,
+                inputs.get(module),
+                references.get(module),
+                block=block,
+                damping=damping,
             )
             resident += (
                 w.size(0) * math.ceil(w.size(1) * b / 8)
@@ -253,6 +299,19 @@ def calibrate(
             )
             if profiles is not None:
                 profiles[key] = profile(w, restored, inputs[module])
+                if block is not None and bits == 4:
+                    _, _, finer = quantize(
+                        w,
+                        8,
+                        group,
+                        recipe,
+                        inputs[module],
+                        block=block,
+                        damping=damping,
+                    )
+                    profiles[key]["promoted_error"] = profile(w, finer, inputs[module])[
+                        "output_error"
+                    ]
             w.copy_(restored)
             if tensors is not None:
                 tensors[key + ".codes"] = pack_bytes(codes, b).cpu().contiguous()
@@ -429,10 +488,15 @@ def promotions(model, profiles, bits, group, budget):
         costs[name] = rows * (
             cols * bits // 8 - (2 * math.ceil(cols / group) if bits == 8 else 0)
         )
+
+    def benefit(name):
+        p = profiles[name]
+        return (p["output_error"] ** 2 - p.get("promoted_error", 0) ** 2) / costs[name]
+
     selected = []
-    for name in sorted(
-        costs, key=lambda n: profiles[n]["output_error"] ** 2 / costs[n], reverse=True
-    ):
+    for name in sorted(costs, key=benefit, reverse=True):
+        if benefit(name) <= 0:
+            break
         if costs[name] <= budget:
             budget -= costs[name]
             selected.append(name)
@@ -507,6 +571,8 @@ def screen(args, size):
             "trials": {},
             "isolated": {},
         }
+        if args.stage == "recovery":
+            path = path.with_name("recovery-" + path.name)
         if path.exists():
             report = json.loads(path.read_text())
             if report["run"] != run or report["bits"] != bits:
@@ -518,14 +584,22 @@ def screen(args, size):
             tmp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
             tmp.replace(path)
 
-        def trial(recipe, group, promoted=()):
+        def trial(
+            recipe, group, promoted=(), *, block=None, damping=0.01, longer=False
+        ):
             key = f"{recipe}-{group}" + ("-mixed" if promoted else "")
+            if block is not None:
+                key += f"-block{block}-damp{damping}"
+            if longer:
+                key += "-longer"
             if key in trials:
                 return
             reset()
             start = time.perf_counter()
-            profile_run = key == "rtn-128"
+            profile_run = key in ("rtn-128", "sequential-32-block128-damp0.01")
             cal = calibration if profile_run or recipe in CALIBRATED else []
+            if longer:
+                cal = long_cal
             result = calibrate(
                 model,
                 bits,
@@ -534,6 +608,8 @@ def screen(args, size):
                 cal,
                 profiles=profiles if profile_run else None,
                 promoted=promoted,
+                block=block,
+                damping=damping,
             )
             metrics = evaluate(baseline, model, dev)
             quality = metrics["relative_increase"] <= (
@@ -553,6 +629,10 @@ def screen(args, size):
                 **metrics,
             )
             trials[key] = row
+            if block is not None:
+                row.update(
+                    block=block, damping=damping, calibration_sha256=fingerprint(cal)
+                )
             checkpoint()
             print(
                 size,
@@ -567,6 +647,82 @@ def screen(args, size):
                 flush=True,
             )
 
+        if args.stage == "recovery":
+            # Compare longer prefixes at the same total calibration token budget.
+            long_cal = [
+                s[:256] for s in sequences(args.corpus, tokenizer, "calibration")[::2]
+            ]
+            for recipe in ("gptq", "sequential"):
+                for block, damping in [(32, 0.01), (128, 0.01), (128, 0.03)]:
+                    trial(recipe, 32, block=block, damping=damping)
+            trial("sequential", 32, block=128, longer=True)
+            base = trials["sequential-32-block128-damp0.01"]
+            budget = int(2 * count * (1 - target)) - base["resident_bytes"]
+            selected = promotions(model, profiles, bits, 32, budget)
+            if selected:
+                trial("sequential", 32, selected, block=128)
+            key = min(trials, key=lambda k: rank(trials[k], bits))
+            winner = trials[key]
+            if report.get("selected") != key:
+                report.pop("confirmation", None)
+                report.pop("validation", None)
+            report["selected"] = key
+            checkpoint()
+
+            def apply_winner():
+                cal = long_cal if key.endswith("-longer") else calibration
+                if fingerprint(cal) != winner["calibration_sha256"]:
+                    raise ValueError("calibration changed since development")
+                calibrate(
+                    model,
+                    bits,
+                    32,
+                    winner["recipe"],
+                    cal,
+                    promoted=winner["promoted"],
+                    block=winner["block"],
+                    damping=winner["damping"],
+                )
+
+            if "confirmation" not in report:
+                docs = sequences(args.corpus, tokenizer, "confirmation")
+                reset()
+                reference = cache_reference(model, docs)
+                apply_winner()
+                report["confirmation"] = dict(
+                    trial=key,
+                    ids_sha256=fingerprint(docs),
+                    **evaluate(reference, model, docs),
+                )
+                checkpoint()
+            from evaluation import compare, gate, hidden_cache
+            from quality import PASSAGES
+
+            if (
+                winner["memory_gate"]
+                and winner["quality_gate"]
+                and gate(report["confirmation"], bits) == "pass"
+                and "validation" not in report
+            ):
+                reset()
+                batches = {
+                    "original": [
+                        tokenizer.encode(t, add_special_tokens=False) for t in PASSAGES
+                    ],
+                    "heldout": sequences(args.corpus, tokenizer, "heldout"),
+                    "long": sequences(args.corpus, tokenizer, "long"),
+                }
+                caches = {k: hidden_cache(model, batch) for k, batch in batches.items()}
+                apply_winner()
+                report["validation"] = {
+                    k: dict(
+                        ids_sha256=fingerprint(batch),
+                        **compare(caches[k], model, batch),
+                    )
+                    for k, batch in batches.items()
+                }
+                checkpoint()
+            return
         trial("rtn", 128)
         if not args.quick and args.stage in ("all", "basic"):
             # Isolate each family and the layer with highest measured projection error.
@@ -651,7 +807,9 @@ if __name__ == "__main__":
         help="32 tokens per calibration document, skip isolated ablations, calibrated methods at group 32",
     )
     parser.add_argument(
-        "--stage", choices=("basic", "calibrated", "matched", "all"), default="all"
+        "--stage",
+        choices=("basic", "calibrated", "matched", "recovery", "all"),
+        default="all",
     )
     parser.add_argument(
         "--pack",
@@ -664,6 +822,8 @@ if __name__ == "__main__":
         help="export only the selected 3B AWQ group-32 INT4+INT8 pack",
     )
     args = parser.parse_args()
+    if args.stage == "recovery" and (args.pack or args.quick):
+        parser.error("recovery requires full calibration and cannot export packs")
     if args.mixed:
         if (
             args.model not in (None, ["3B"])

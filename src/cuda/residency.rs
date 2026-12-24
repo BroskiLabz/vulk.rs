@@ -40,6 +40,10 @@ impl Staging {
         })
     }
 
+    pub fn row_bytes(&self) -> usize {
+        self.row
+    }
+
     pub fn bytes(&self) -> usize {
         self.host.len()
     }

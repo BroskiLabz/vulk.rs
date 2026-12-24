@@ -9,6 +9,26 @@ pub enum KvPrecision {
     #[default]
     Fp16,
     Int8,
+    /// FP16 in layer zero, INT8 elsewhere, with reciprocal Q/K scaling in FP16 projections.
+    Int8Balanced,
+}
+
+impl KvPrecision {
+    pub(crate) fn for_layer(self, layer: usize) -> Self {
+        if self == Self::Int8Balanced && layer == 0 {
+            Self::Fp16
+        } else {
+            self
+        }
+    }
+
+    /// Balanced profiles fold into floating-point projections before upload.
+    pub fn check_weights(self, weights: super::WeightPrecision) -> Result<(), ModelError> {
+        if self == Self::Int8Balanced && weights != super::WeightPrecision::Fp16 {
+            return Err(ModelError::Config("balanced INT8 KV requires FP16 weights"));
+        }
+        Ok(())
+    }
 }
 
 impl std::str::FromStr for KvPrecision {
@@ -17,7 +37,10 @@ impl std::str::FromStr for KvPrecision {
         match value {
             "fp16" => Ok(Self::Fp16),
             "int8" => Ok(Self::Int8),
-            _ => Err(ModelError::Config("KV precision must be fp16 or int8")),
+            "int8-balanced" => Ok(Self::Int8Balanced),
+            _ => Err(ModelError::Config(
+                "KV precision must be fp16, int8 or int8-balanced",
+            )),
         }
     }
 }
@@ -27,6 +50,7 @@ impl std::fmt::Display for KvPrecision {
         f.write_str(match self {
             Self::Fp16 => "fp16",
             Self::Int8 => "int8",
+            Self::Int8Balanced => "int8-balanced",
         })
     }
 }
@@ -40,28 +64,51 @@ pub struct KvFootprint {
 }
 
 impl KvFootprint {
+    /// Storage for the first `layers` layers, including layer zero.
     pub fn new(
         config: &Config,
         precision: KvPrecision,
         layers: usize,
         pages: usize,
     ) -> Result<Self, ModelError> {
-        if !(1..=config.layers()).contains(&layers) || pages == 0 {
+        Self::for_layers(config, precision, 0..layers, pages)
+    }
+
+    /// Storage for a pipeline stage, using absolute layer indices.
+    pub fn for_layers(
+        config: &Config,
+        precision: KvPrecision,
+        layers: Range<usize>,
+        pages: usize,
+    ) -> Result<Self, ModelError> {
+        if layers.is_empty() || layers.end > config.layers() || pages == 0 {
             return Err(ModelError::Config("invalid KV layer or page count"));
         }
-        let (width, scale) = match precision {
-            KvPrecision::Fp16 => (2 * config.head_dim(), 0),
-            KvPrecision::Int8 => (config.head_dim(), 2),
+        let full = match precision {
+            KvPrecision::Fp16 => layers.len(),
+            KvPrecision::Int8 => 0,
+            KvPrecision::Int8Balanced => usize::from(layers.contains(&0)),
         };
-        let vectors = [2, BLOCK, config.num_key_value_heads(), layers, pages]
+        let compressed = layers.len() - full;
+        let overflow = || ModelError::Config("KV storage overflow");
+        let vectors = [2, BLOCK, config.num_key_value_heads(), pages]
             .into_iter()
             .try_fold(1usize, usize::checked_mul)
-            .filter(|n| n.checked_mul(width + scale).is_some())
-            .ok_or(ModelError::Config("KV storage overflow"))?;
-        Ok(Self {
-            payload: vectors * width,
-            scales: vectors * scale,
-        })
+            .ok_or_else(overflow)?;
+        let payload = [
+            vectors,
+            config.head_dim(),
+            layers.len().checked_add(full).ok_or_else(overflow)?,
+        ]
+        .into_iter()
+        .try_fold(1usize, usize::checked_mul)
+        .ok_or_else(overflow)?;
+        let scales = vectors
+            .checked_mul(compressed)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(overflow)?;
+        payload.checked_add(scales).ok_or_else(overflow)?;
+        Ok(Self { payload, scales })
     }
 
     pub fn payload(self) -> usize {

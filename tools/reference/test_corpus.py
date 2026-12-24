@@ -7,10 +7,10 @@ import corpus
 import pytest
 
 
-def sample_archive(duplicate=False):
+def sample_archive(duplicate=False, additional=0):
     data = BytesIO()
     with ZipFile(data, "w") as z:
-        for name, count in (("train", 128), ("valid", 20), ("test", 54)):
+        for name, count in (("train", 128), ("valid", 20 + additional), ("test", 54)):
             docs = []
             for i in range(count):
                 title = "train" if duplicate and i == 0 else name
@@ -51,3 +51,17 @@ def test_frozen_samples_must_match_the_manifest(tmp_path, monkeypatch):
     (tmp_path / "manifest.json").write_text('{"splits": {}}')
     with pytest.raises(ValueError, match="manifest"):
         corpus.sequences(tmp_path, None, "dev")
+
+
+def test_confirmation_is_independent_and_preserves_phase81_splits():
+    data = sample_archive(additional=10)
+    legacy = corpus.split_documents(data)
+    extended = corpus.split_documents(data, confirmation=True)
+    extra = extended.pop("confirmation")
+    assert len(extra) == 10
+    assert extended == legacy
+    assert not set(extra).intersection(
+        text for group in legacy.values() for text in group
+    )
+    with pytest.raises(ValueError, match="incomplete"):
+        corpus.split_documents(sample_archive(), confirmation=True)

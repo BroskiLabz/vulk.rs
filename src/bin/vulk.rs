@@ -15,7 +15,7 @@ use vulk::{
 };
 
 const USAGE: &str = "vulk --model DIR [--prompt TEXT] [--max-new-tokens N] [--context N]\n\
-    [--backend cpu|cuda] [--kv-precision fp16|int8] [--weight-precision fp16|int8|int4|packed-int8|packed-int4|mixed-int4-int8] [--quant-group-size 32|64|128]\n\
+    [--backend cpu|cuda] [--kv-precision fp16|int8|int8-balanced] [--weight-precision fp16|int8|int4|packed-int8|packed-int4|mixed-int4-int8] [--quant-group-size 32|64|128]\n\
 Without --prompt, read one user turn per line. Use /reset to clear history or /quit to exit.\n\
 Defaults: 128 new tokens, 4096 total positions, fp16, cuda if compiled and cpu otherwise.";
 
@@ -77,8 +77,10 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Bo
     if let Some(group) = group {
         precision = precision.with_group(group)?;
     }
+    let kv_precision: KvPrecision = kv.unwrap_or_default();
+    kv_precision.check_weights(precision)?;
     Ok(Some(Options {
-        kv_precision: kv.unwrap_or_default(),
+        kv_precision,
         backend: backend.unwrap_or(if cfg!(feature = "cuda") {
             Backend::Cuda
         } else {
@@ -97,7 +99,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         println!("{USAGE}");
         return Ok(());
     };
-    if opts.kv_precision == KvPrecision::Int8 {
+    if opts.kv_precision != KvPrecision::Fp16 {
         eprintln!("Warning: INT8 KV storage is experimental and can reduce output quality.");
     }
     if opts.precision != WeightPrecision::Fp16 {
@@ -226,6 +228,7 @@ mod tests {
             "",
             "--model",
             "--model m --kv-precision int4",
+            "--model m --kv-precision int8-balanced --weight-precision int8",
             "--model m --kv-precision fp16 --kv-precision int8",
             "--model m --context 32769",
             "--model m --context 8192 --max-new-tokens 4097",

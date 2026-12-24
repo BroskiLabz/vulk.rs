@@ -35,7 +35,7 @@ impl LayerKv {
                 k: s.alloc_zeros(len)?,
                 v: s.alloc_zeros(len)?,
             },
-            KvPrecision::Int8 => Self::Int8 {
+            KvPrecision::Int8 | KvPrecision::Int8Balanced => Self::Int8 {
                 k: s.alloc_zeros(len)?,
                 v: s.alloc_zeros(len)?,
                 ks: s.alloc_zeros(len / dim)?,

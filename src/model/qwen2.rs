@@ -345,7 +345,8 @@ impl<'gpu> Qwen2<'gpu> {
         pool: Option<((usize, usize), Option<u32>)>,
         stage: Option<&Stage>,
     ) -> Result<Self, ForwardError> {
-        let checkpoint = Checkpoint::open_for(dir, &config, layout.precision)?;
+        let checkpoint =
+            Checkpoint::open_for(dir, &config, layout.precision, layout.kv.precision())?;
         let stream = gpu.stream();
         // Leave room for library workspaces, allocator rounding and lazy module loads.
         let headroom = if pool.is_some() {
@@ -553,7 +554,7 @@ impl<'gpu> Qwen2<'gpu> {
         b: &crate::batch::Batch,
         timeline: &Timeline,
     ) -> Result<(), ForwardError> {
-        self.run_rows(&b.ids, 0, b.scores.len(), timeline, |_, _| {})
+        self.run_rows(&b.ids, 0, b.scores.len(), timeline, |_, _, _| {})
     }
 
     fn execute(
@@ -561,7 +562,7 @@ impl<'gpu> Qwen2<'gpu> {
         ids: &[u32],
         start: usize,
         score: bool,
-        observe: impl FnMut(&str, CudaView<'_, f16>),
+        mut observe: impl FnMut(&str, CudaView<'_, f16>),
     ) -> Result<(), ForwardError> {
         if self.workspace.packed.is_some() {
             return Err(CudaError::Layout.into());
@@ -571,7 +572,11 @@ impl<'gpu> Qwen2<'gpu> {
             start,
             usize::from(score),
             &Timeline::default(),
-            observe,
+            |i, name, row| {
+                if i == 0 && !matches!(name, "down" | "raw_q" | "raw_k" | "raw_v") {
+                    observe(name, row);
+                }
+            },
         )
     }
 
@@ -581,7 +586,7 @@ impl<'gpu> Qwen2<'gpu> {
         start: usize,
         scores: usize,
         timeline: &Timeline,
-        mut observe: impl FnMut(&str, CudaView<'_, f16>),
+        mut observe: impl FnMut(usize, &str, CudaView<'_, f16>),
     ) -> Result<(), ForwardError> {
         let prefix = self.is_prefix();
         let gpu = self.gpu;
@@ -617,12 +622,12 @@ impl<'gpu> Qwen2<'gpu> {
                 gpu.embedding(ids, &mut w.ids, &head.embedding, w.hidden.slice_mut(..n))?;
             }
             timeline.mark(gpu, "embedding")?;
-            observe("embedding", w.hidden.slice(..n));
+            observe(0, "embedding", w.hidden.slice(..n));
         }
         for (i, layer) in self.layers.iter().enumerate() {
             layer.run(gpu, &self.config, w, &span, i, &mut observe)?;
             if self.first_layer + i + 1 == self.config.layers() / 2 {
-                observe("middle", w.hidden.slice(..n));
+                observe(0, "middle", w.hidden.slice(..n));
             }
         }
         timeline.mark(gpu, "transformer")?;
@@ -636,7 +641,9 @@ impl<'gpu> Qwen2<'gpu> {
             w.hidden.slice(n - h..n)
         };
         if let Some(head) = &mut self.head {
-            head.project(gpu, &self.config, selected, &mut w.norm, observe)?;
+            head.project(gpu, &self.config, selected, &mut w.norm, |name, row| {
+                observe(0, name, row)
+            })?;
         }
         Ok(())
     }
@@ -658,7 +665,7 @@ impl Layer {
         w: &mut Workspace,
         step: &Step<'_>,
         layer: usize,
-        observe: &mut impl FnMut(&str, CudaView<'_, f16>),
+        observe: &mut impl FnMut(usize, &str, CudaView<'_, f16>),
     ) -> Result<(), ForwardError> {
         let p = &config.0;
         let t = step.tokens;
@@ -679,9 +686,7 @@ impl Layer {
             }
         };
         let mut trace = |name: &str, view: CudaView<'_, f16>| {
-            if layer == 0 {
-                observe(name, view);
-            }
+            observe(layer, name, view);
         };
 
         gpu.rms_norm(
@@ -754,6 +759,15 @@ impl Layer {
                     project(w.norm.slice(..n), weight, h, buf.slice_mut(rows.clone()))
                         .map_err(check(name))?;
                     if let Some(bias) = bias {
+                        #[cfg(test)]
+                        trace(
+                            match name {
+                                "q" => "raw_q",
+                                "k" => "raw_k",
+                                _ => "raw_v",
+                            },
+                            buf.slice(rows.clone()),
+                        );
                         gpu.add(buf.slice_mut(rows.clone()), bias.as_view())
                             .map_err(check(name))?;
                     }
@@ -867,6 +881,8 @@ impl Layer {
             w.q.slice_mut(..n),
         )
         .map_err(check("down_proj"))?;
+        #[cfg(test)]
+        trace("down", w.q.slice(..n));
         gpu.add(w.hidden.slice_mut(..n), w.q.slice(..n))
             .map_err(check("MLP residual"))?;
         step.timeline.layer(gpu, "down")?;

@@ -205,6 +205,11 @@ fn aggregate_timings_preserve_samples_and_execution_totals() {
     let (_b, y) = replica(EngineConfig::default(), 3);
     for (i, client) in [&x, &y].iter().enumerate() {
         let mut snapshot = client.0.snapshot.lock().unwrap();
+        snapshot.kv.deadline_skips = 2;
+        snapshot
+            .kv
+            .transfer
+            .record(Duration::from_millis(1 + i as u64));
         snapshot.execution.pipeline_batches = 2;
         snapshot.execution.transfer_bytes = 64;
         snapshot.execution.device_ms.insert("stage", 0.25);
@@ -221,6 +226,8 @@ fn aggregate_timings_preserve_samples_and_execution_totals() {
     assert_eq!(m.peak_batch, 5);
     assert_eq!(m.pages.free, 5);
     assert_eq!(m.speculation.widths[1], 2);
+    assert_eq!(m.kv.deadline_skips, 4);
+    assert_eq!(m.kv.transfer.percentile(95), Some(Duration::from_millis(2)));
     assert_eq!(m.execution.pipeline_batches, 4);
     assert_eq!(m.execution.transfer_bytes, 128);
     assert_eq!(m.execution.device_ms["stage"], 0.5);

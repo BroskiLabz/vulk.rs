@@ -215,26 +215,26 @@ impl Cuda {
             ],
             ..Default::default()
         };
-        let ptx = nvrtc::compile_ptx_with_opts(
-            concat!(
-                include_str!("../kernels/phase0.cu"),
-                "\n",
-                include_str!("../kernels/transformer.cu"),
-                "\n",
-                include_str!("../kernels/sampling.cu"),
-                "\n",
-                include_str!("../kernels/cache.cu"),
-                "\n",
-                include_str!("../kernels/distribution.cu"),
-                "\n",
-                include_str!("../kernels/verification.cu"),
-                "\n",
-                include_str!("../kernels/fused.cu"),
-                "\n",
-                include_str!("../kernels/quantization.cu")
-            ),
-            opts,
-        )?;
+        let source = concat!(
+            include_str!("../kernels/phase0.cu"),
+            "\n",
+            include_str!("../kernels/transformer.cu"),
+            "\n",
+            include_str!("../kernels/sampling.cu"),
+            "\n",
+            include_str!("../kernels/cache.cu"),
+            "\n",
+            include_str!("../kernels/distribution.cu"),
+            "\n",
+            include_str!("../kernels/verification.cu"),
+            "\n",
+            include_str!("../kernels/fused.cu"),
+            "\n",
+            include_str!("../kernels/quantization.cu")
+        );
+        #[cfg(test)]
+        let source = [source, "\n", include_str!("../kernels/quality.cu")].concat();
+        let ptx = nvrtc::compile_ptx_with_opts(source, opts)?;
         let module = context.load_module(ptx)?;
         Ok(Self {
             capture_owner: Default::default(),

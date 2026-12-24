@@ -24,7 +24,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def split_documents(data):
+def split_documents(data, *, confirmation=False):
     def articles(source, minimum):
         text = archive.read(f"wikitext-2-raw/wiki.{source}.raw").decode()
         # Top-level headings have a blank line after them, unlike equations.
@@ -37,14 +37,19 @@ def split_documents(data):
     with ZipFile(io.BytesIO(data)) as archive:
         test = articles("test", 880)
         long = [doc for doc in test if len(doc.split()) >= 5000][:4]
+        validation = articles("valid", 512)
         splits = {
             "calibration": articles("train", 512)[:128],
-            "dev": articles("valid", 512)[:20],
+            "dev": validation[:20],
             "heldout": [doc for doc in test if doc not in long][:50],
             "long": long,
         }
     if [len(group) for group in splits.values()] != [128, 20, 50, 4]:
         raise ValueError("incomplete WikiText-2 splits")
+    if confirmation:
+        splits["confirmation"] = validation[20:30]
+        if len(splits["confirmation"]) != 10:
+            raise ValueError("incomplete confirmation sample")
     titles = [doc.split("\n", 1)[0] for group in splits.values() for doc in group]
     if len(set(titles)) != len(titles):
         raise ValueError("overlapping WikiText-2 documents")
@@ -76,6 +81,16 @@ def manifest(directory):
 
 
 def sequences(directory, tokenizer, split):
+    if split == "confirmation":
+        # Preserve the Phase 8.1 manifest and verify the complete source archive.
+        data = verify((Path(directory) / ARCHIVE).read_bytes())
+        group = split_documents(data, confirmation=True)[split]
+        return [
+            tokenizer.encode(
+                doc, add_special_tokens=False, truncation=True, max_length=512
+            )
+            for doc in group
+        ]
     group = documents(directory)[split]
     frozen = json.loads((Path(directory) / "manifest.json").read_text())
     if frozen["splits"].get(split) != split_info(split, group):
