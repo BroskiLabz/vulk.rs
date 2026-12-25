@@ -15,10 +15,8 @@ __device__ __forceinline__ half kv_element(const signed char *x, const half *sca
     return __hmul(__int2half_rn(x[at]), scales[vector]);
 }
 
-// One online softmax update. All 32 lanes execute in the same causal order.
 template <unsigned N>
-__device__ __forceinline__ void update_attention(const float *query, const half *keys,
-        const half *values, float inv_scale, float *acc, float &maximum, float &sum) {
+__device__ __forceinline__ float attention_dot(const float *query, const half *keys) {
     float products[N];
     #pragma unroll
     for (unsigned i = 0; i < N; ++i) products[i] = query[i] * __half2float(keys[i]);
@@ -30,6 +28,14 @@ __device__ __forceinline__ void update_attention(const float *query, const half 
     #pragma unroll
     for (unsigned stride = 16; stride; stride /= 2)
         dot += __shfl_down_sync(0xffffffff, dot, stride);
+    return dot;
+}
+
+// One online softmax update. All 32 lanes execute in the same causal order.
+template <unsigned N>
+__device__ __forceinline__ void update_attention(const float *query, const half *keys,
+        const half *values, float inv_scale, float *acc, float &maximum, float &sum) {
+    const float dot = attention_dot<N>(query, keys);
     const float score = __shfl_sync(0xffffffff, dot, 0) * inv_scale;
     const float next = fmaxf(maximum, score);
     const float scale = expf(maximum - next), weight = expf(score - next);
@@ -187,4 +193,96 @@ extern "C" __global__ void paged_gqa_int8_prefill(const half *q, const signed ch
         #pragma unroll
         for (unsigned i = 0; i < 2; ++i)
             out[at + r * gridDim.y * 64 + i * 32] = acc[r][i] / sums[r];
+}
+
+// Each block owns exactly the positions of one original decode warp.
+// Keep the order of all eight reductions, even at partition boundaries.
+template <unsigned D>
+__device__ void ordered_parts(const half *q, const half *k, const half *v,
+        const unsigned *pages, unsigned end, unsigned groups, float inv_scale, float *tmp) {
+    constexpr unsigned W = D/32, T = 16;
+    const unsigned tid = threadIdx.x, lane = tid%32, warp = tid/32;
+    const unsigned head = blockIdx.y, index = (blockIdx.x * gridDim.y + head) * D;
+    const unsigned group = head / (gridDim.y / groups), part = blockIdx.z;
+    float query[W], sum = 0.f, acc = 0.f, maximum = -CUDART_INF_F;
+    #pragma unroll
+    for (unsigned i = 0; i < W; ++i) query[i] = __half2float(q[index + 32*i + lane]);
+
+    // Alternate banks so the next iteration cannot overwrite unread scores.
+    __shared__ float scores[2][T];
+    unsigned bank = 0;
+    for (unsigned base = part; base <= end; base += 8*T) {
+        half values[T], keys[T/W][W];
+        #pragma unroll
+        for (unsigned i = 0; i < T; ++i) {
+            const unsigned pos = min(base + 8*i, end);
+            const unsigned at = ((pages[pos/16]*16 + pos%16)*groups + group)*D;
+            values[i] = v[at + tid];
+        }
+        #pragma unroll
+        for (unsigned i = 0; i < T/W; ++i) {
+            const unsigned pos = min(base + 8*(warp + W*i), end);
+            const unsigned at = ((pages[pos/16]*16 + pos%16)*groups + group)*D;
+            #pragma unroll
+            for (unsigned j = 0; j < W; ++j) keys[i][j] = k[at + lane + 32*j];
+        }
+        #pragma unroll
+        for (unsigned i = 0; i < T/W; ++i) {
+            const float dot = attention_dot<W>(query, keys[i]);
+            if (lane == 0) scores[bank][warp + W*i] = dot * inv_scale;
+        }
+        __syncthreads();
+        const float score = lane < T && base + lane*8 <= end
+            ? scores[bank][lane%T] : -CUDART_INF_F;
+        float next = fmaxf(maximum, score);
+        #pragma unroll
+        for (unsigned d = 1; d < T; d *= 2)
+            next = fmaxf(next, __shfl_up_sync(0xffffffff, next, d));
+        const float prev = __shfl_up_sync(0xffffffff, next, 1);
+        const float a = expf((lane ? prev : maximum) - next), b = expf(score - next);
+        maximum = __shfl_sync(0xffffffff, next, T-1);
+        #pragma unroll
+        for (unsigned j = 0; j < T; ++j) {
+            const float scale = __shfl_sync(0xffffffff, a, j);
+            const float weight = __shfl_sync(0xffffffff, b, j);
+            acc = acc * scale + weight * __half2float(values[j]);
+            sum = sum * scale + weight;
+        }
+        bank ^= 1;
+    }
+    float *record = tmp + ((blockIdx.x * gridDim.y + head)*8 + part)*(D+2);
+    record[tid] = acc;
+    if (tid == 0) {
+        record[D] = maximum;
+        record[D+1] = sum;
+    }
+}
+
+extern "C" __global__ void paged_gqa_parts(const half *q, const half *k, const half *v,
+        const unsigned *tables, const unsigned *rows, unsigned kv_heads, unsigned dim, float *tmp) {
+    const unsigned *pages = tables + rows[2 * blockIdx.x];
+    const unsigned end = rows[2 * blockIdx.x + 1];
+    const float scale = rsqrtf(float(dim));
+    if (dim == 64) ordered_parts<64>(q,k,v,pages,end,kv_heads,scale,tmp);
+    else ordered_parts<128>(q,k,v,pages,end,kv_heads,scale,tmp);
+}
+
+extern "C" __global__ void paged_gqa_merge(const float *tmp, unsigned parts, unsigned dim, half *out) {
+    const unsigned head = blockIdx.x * gridDim.y + blockIdx.y, lane = threadIdx.x;
+    const float *base = tmp + head * parts * (dim + 2);
+    float maximum = -CUDART_INF_F;
+    #pragma unroll
+    for (unsigned p = 0; p < parts; ++p)
+        maximum = fmaxf(maximum, base[p * (dim+2) + dim]);
+    float acc[4] = {}, sum = 0.f;
+    #pragma unroll
+    for (unsigned p = 0; p < parts; ++p) {
+        const float *part = base + p * (dim + 2);
+        const float scale = expf(part[dim] - maximum);
+        sum += part[dim+1] * scale;
+        for (unsigned i = 0; i < dim; i += 32)
+            acc[i/32] += part[i + lane] * scale;
+    }
+    for (unsigned i = 0; i < dim; i += 32)
+        out[head * dim + i + lane] = __float2half_rn(acc[i/32] / sum);
 }

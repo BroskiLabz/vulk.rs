@@ -1,0 +1,17 @@
+group,check,passed
+local,default,45
+local,all features,122
+T4,initial release suite,162
+T4,graph transitions and pressure and windows,8
+T4,synthetic and full contexts,3
+T4,matched prefill,2
+T4,decode quality,2
+T4,initial HTTP and SSE suites,6
+Kaggle,Python reference tools,58
+T4,memcheck and synccheck and initcheck,3
+T4,racecheck,1
+dual T4,initial Rust integration,6
+dual T4,initial HTTP and SSE suites,6
+T4,SmolLM2 CPU and focused CUDA and execution parity,8
+dual T4,final Rust integration,6
+dual T4,final HTTP and SSE suites,6

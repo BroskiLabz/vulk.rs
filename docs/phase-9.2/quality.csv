@@ -1,0 +1,7 @@
+model,subset,n,same,vulk_correct,llama_correct
+0.5B,Easy,128,128,82,82
+0.5B,Challenge,128,127,58,58
+0.5B,prose,32,27,,
+3B,Easy,128,128,117,117
+3B,Challenge,128,128,97,97
+3B,prose,32,26,,

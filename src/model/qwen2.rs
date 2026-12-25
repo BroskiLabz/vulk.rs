@@ -449,6 +449,13 @@ impl<'gpu> Qwen2<'gpu> {
             * layers;
     }
 
+    pub(crate) fn long_attention(&self) -> bool {
+        self.workspace
+            .packed
+            .as_ref()
+            .is_some_and(|batch| batch.plan.fast)
+    }
+
     pub(crate) fn pinned_bytes(&self) -> usize {
         self.workspace
             .packed
@@ -804,6 +811,7 @@ impl Layer {
                 w.q.slice(..n),
                 cache,
                 context.slice_mut(..n),
+                None,
             )
             .map_err(check("causal attention"))?;
             // Q and the normalized input are dead. Reuse their storage for the two projections.
@@ -816,6 +824,7 @@ impl Layer {
                 w.q.slice(..n),
                 cache,
                 w.norm.slice_mut(..n),
+                Some(&mut w.gate),
             )
             .map_err(check("tiled attention"))?;
         }

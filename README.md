@@ -2,6 +2,9 @@
 
 Rust inference engine for text generation. [Architecture](docs/architecture.md) · [Diagram](Architecture.svg)
 
+[Phase 9.2](docs/phase-9.2.md) covers long-context attention and the updated T4 benchmarks.
+The [Phase 9.1 comparison with llama.cpp](docs/benchmarks/llama-cpp.md) records the earlier baseline.
+
 vulk.rs supports Qwen2.5 Instruct 0.5B and 3B and SmolLM2-135M-Instruct.
 Run one request at a time on CPU or serve batches on one or two NVIDIA T4s.
 Clients can share the Rust engine or connect over HTTP. Requests share model
@@ -125,8 +128,9 @@ length stays at 4,096 tokens per request.
   See [Phase 9.1](docs/phase-9.1.md) for the Qwen 0.5B results and limits.
 * The server accepts `--pages N` for a fixed pool of 16-token pages.
   One request must fit entirely on the GPU, including its generation budget.
-* `--prefill-chunk` sets the prompt positions per request per step (default
-  128). `--max-waiting-tokens` limits queued prompt tokens (default 65,536).
+* `--prefill-chunk` caps prompt positions per request per step. The default is
+  128. A larger chunk can change floating-point rounding in projections.
+  `--max-waiting-tokens` limits queued prompt tokens (default 65,536).
   `--gap-target-ms` sets a soft streaming deadline for scheduling and
   automatic offload. It is disabled by default. All three require positive values.
 * The server can save preempted private histories with `--kv-offload auto
@@ -396,9 +400,12 @@ or additional runtime dependency is required.
   at the checked physical slots. The post-attention residual and RMSNorm
   share a launch. Ineligible projection layouts retain split operations.
 * [Paged attention](kernels/phase0.cu) stages four history positions per warp
-  iteration, accumulates in FP32 and writes FP16 directly. Attention uses
+  iteration, accumulates in FP32 and writes FP16 directly. The general path uses
   eight warps for up to 32 packed rows when every position is at least 128.
-  The table and absolute causal bound remain specific to each row.
+  On the Qwen FP16 layouts, [long prefill](kernels/prefill.cu) shares each
+  page across up to eight adjacent queries. For up to four long decode rows,
+  eight history partitions merge in existing MLP scratch space. Each query
+  retains its page table and absolute causal bound.
 * [Sampling](src/cuda/distribution.rs) uses parallel reductions for greedy
   requests. The entire batch reads back one word per row when nobody needs
   logprobs. Otherwise the stride covers the largest requested alternatives
@@ -407,9 +414,9 @@ or additional runtime dependency is required.
 * [Graphs](src/cuda/graph.rs) cover embedding through the vocabulary projection.
   The worker warms and verifies finite, bit-identical replay logits at startup.
   Up to 12 graphs cover exact batches of 1, 2, 4, 8, 16 and 32 scored
-  decode rows, including verification spans. Each size has short and
-  split-attention variants. There
-  are no padding rows. Capture stops at a 128 MiB free-memory delta or
+  decode rows, including verification spans. Up to three additional graphs
+  cover partitioned decode at sizes 1, 2 and 4. Graphs use no padding rows.
+  Capture stops at a 128 MiB free-memory delta or
   512 MiB free-memory floor, sampled between captures. These are retention
   limits and transient allocations can be larger.
 * One engine leases a private capture stream per `Cuda`. A second engine

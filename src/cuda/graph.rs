@@ -15,9 +15,10 @@ use std::time::Instant;
 struct Shape {
     rows: usize,
     split: bool,
+    parts: u32,
 }
 impl Shape {
-    fn decode(b: &Batch) -> Option<Self> {
+    fn decode(b: &Batch, fast: bool) -> Option<Self> {
         let rows = b.ids.len();
         (rows == b.scores.len()
             // Captured kernels use packed positions and score count. Page tables,
@@ -28,12 +29,14 @@ impl Shape {
         .then(|| Self {
             rows,
             split: b.split_attention(),
+            parts: if fast { attention::partitions(b) } else { 0 },
         })
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Graphs {
+    fast: bool,
     captured: Vec<(Shape, CudaGraph)>,
     context: Option<Arc<CudaContext>>,
 }
@@ -49,7 +52,7 @@ impl Drop for Graphs {
 }
 impl Graphs {
     pub fn find(&self, b: &Batch) -> Option<&CudaGraph> {
-        let shape = Shape::decode(b)?;
+        let shape = Shape::decode(b, self.fast)?;
         self.captured
             .iter()
             .find(|(key, _)| *key == shape)
@@ -72,6 +75,7 @@ impl Graphs {
         if self.context.is_some() {
             return Err(CudaError::Layout.into());
         }
+        self.fast = model.long_attention();
         self.context = Some(s.context().clone());
         let free = || {
             s.context()
@@ -83,7 +87,10 @@ impl Graphs {
         let floor = available.saturating_sub(128 << 20).max(512 << 20);
         let off = Timeline::default();
         for n in [1, 2, 4, 8, 16, 32] {
-            for pos in [1, 128] {
+            for pos in [1, 128, 512] {
+                if pos >= 512 && (!self.fast || n > 4) {
+                    break;
+                }
                 let history = pos / crate::model::cache::BLOCK;
                 if n > max_active
                     || pos >= context
@@ -101,7 +108,7 @@ impl Graphs {
                         true,
                     )?;
                 }
-                let Some(shape) = Shape::decode(&b) else {
+                let Some(shape) = Shape::decode(&b, self.fast) else {
                     continue;
                 };
                 let warm = model.graph_probe(&b, None)?;
@@ -175,34 +182,45 @@ impl Graphs {
 
 #[test]
 fn capture_keys_require_exact_decode_shapes() {
-    let mut b = Batch::default();
-    assert!(Shape::decode(&b).is_none());
+    let mut b = Batch::new(32768);
+    assert!(Shape::decode(&b, true).is_none());
     b.push(&[1], 127, 0..8, true).unwrap();
     assert_eq!(
-        Shape::decode(&b),
+        Shape::decode(&b, true),
         Some(Shape {
             rows: 1,
-            split: false
+            split: false,
+            parts: 0,
         })
     );
     b.clear();
     for i in 0..3 {
         b.push(&[1], 128, (0..8).chain([8 + i]), true).unwrap();
-        assert_eq!(Shape::decode(&b).map(|s| s.split), (i < 2).then_some(true));
+        assert_eq!(
+            Shape::decode(&b, true).map(|s| s.split),
+            (i < 2).then_some(true)
+        );
     }
     b.clear();
     b.push(&[1], 17, 0..2, false).unwrap();
-    assert!(Shape::decode(&b).is_none());
+    assert!(Shape::decode(&b, true).is_none());
     b.clear();
     b.verify(&[1, 2], 15, [0, 1]).unwrap();
     assert_eq!(
-        Shape::decode(&b),
+        Shape::decode(&b, true),
         Some(Shape {
             rows: 2,
-            split: false
+            split: false,
+            parts: 0,
         })
     );
     b.clear();
+    for (pos, parts) in [(511, 0), (512, 8), (2048, 8), (8192, 8)] {
+        b.push(&[1], pos, 0..=(pos / 16) as u32, true).unwrap();
+        assert_eq!(Shape::decode(&b, true).unwrap().parts, parts);
+        assert_eq!(Shape::decode(&b, false).unwrap().parts, 0);
+        b.clear();
+    }
     b.push(&[1, 2], 0, [0], true).unwrap();
-    assert!(Shape::decode(&b).is_none());
+    assert!(Shape::decode(&b, true).is_none());
 }

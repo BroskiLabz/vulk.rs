@@ -20,6 +20,9 @@ pub(super) struct Kernels {
     gate_up: CudaFunction,
     residual_norm: CudaFunction,
     half_attention: CudaFunction,
+    tile_attention: CudaFunction,
+    partial_attention: CudaFunction,
+    merge_attention: CudaFunction,
     embedding: CudaFunction,
     norm: CudaFunction,
     add: CudaFunction,
@@ -43,6 +46,9 @@ impl Kernels {
             reconstruct: module.load_function("reconstruct_kv")?,
             gate_up: module.load_function("gate_up")?,
             residual_norm: module.load_function("residual_norm")?,
+            tile_attention: module.load_function("paged_gqa_tile")?,
+            partial_attention: module.load_function("paged_gqa_parts")?,
+            merge_attention: module.load_function("paged_gqa_merge")?,
             half_attention: module.load_function("paged_gqa_half")?,
             embedding: module.load_function("embedding")?,
             norm: module.load_function("rms_norm")?,
@@ -63,6 +69,9 @@ pub(crate) struct DeviceAttention {
     cache: usize,
     active: usize,
     prefill: bool,
+    pub(crate) fast: bool,
+    tiles: usize,
+    parts: u32,
     split: bool,
     dim: u32,
     heads: u32,
@@ -99,6 +108,9 @@ impl Cuda {
             cache,
             active: rows.len() / 2,
             prefill: false,
+            fast: false,
+            tiles: 0,
+            parts: 0,
             split: false,
             dim: layout.dim as u32,
             heads: layout.heads as u32,
@@ -114,6 +126,7 @@ impl Cuda {
         q: CudaView<'_, f16>,
         cache: &LayerKv,
         mut out: CudaViewMut<'_, T>,
+        scratch: Option<&mut CudaSlice<f16>>,
     ) -> Result<(), CudaError> {
         cache.check(self, plan)?;
         let n = self.extent(&q)?;
@@ -131,6 +144,66 @@ impl Cuda {
         let half = TypeId::of::<T>() == TypeId::of::<f16>() && plan.block == 16;
         if !half && TypeId::of::<T>() != TypeId::of::<f32>() {
             return Err(CudaError::Layout);
+        }
+        if half
+            && start == 0
+            && (n / width) as usize == plan.active
+            && let LayerKv::Fp16 { k, v } = cache
+        {
+            if plan.tiles != 0 {
+                let tasks = plan
+                    .rows
+                    .slice(2 * plan.active..2 * plan.active + plan.tiles);
+                // SAFETY: upload built disjoint tiles from the checked absolute rows.
+                unsafe {
+                    self.stream
+                        .launch_builder(&self.ops.tile_attention)
+                        .arg(&q)
+                        .arg(k)
+                        .arg(v)
+                        .arg(&plan.pages)
+                        .arg(&plan.rows)
+                        .arg(&tasks)
+                        .arg(&plan.groups)
+                        .arg(&plan.dim)
+                        .arg(&mut out)
+                        .launch(grid(plan.tiles as u32, plan.heads, 256))?;
+                }
+                return Ok(());
+            }
+            if plan.parts != 0 {
+                let scratch = scratch.ok_or(CudaError::Layout)?;
+                self.extent(scratch)?;
+                let parts = plan.parts;
+                let len =
+                    plan.active * plan.heads as usize * parts as usize * (plan.dim as usize + 2);
+                let mut cfg = grid(n / width, plan.heads, plan.dim);
+                cfg.grid_dim.2 = parts;
+                // SAFETY: the full CUDA allocation is aligned and exclusively borrowed.
+                // The first launch initializes each FP32 record before the merge reads it.
+                unsafe {
+                    let mut tmp = scratch.transmute_mut::<f32>(len).ok_or(CudaError::Layout)?;
+                    self.stream
+                        .launch_builder(&self.ops.partial_attention)
+                        .arg(&q)
+                        .arg(k)
+                        .arg(v)
+                        .arg(&plan.pages)
+                        .arg(&plan.rows)
+                        .arg(&plan.groups)
+                        .arg(&plan.dim)
+                        .arg(&mut tmp)
+                        .launch(cfg)?;
+                    self.stream
+                        .launch_builder(&self.ops.merge_attention)
+                        .arg(&tmp.slice(..))
+                        .arg(&parts)
+                        .arg(&plan.dim)
+                        .arg(&mut out)
+                        .launch(grid(n / width, plan.heads, 32))?;
+                }
+                return Ok(());
+            }
         }
         let rows_per_block = if half
             && matches!(cache, LayerKv::Int8 { .. })
@@ -453,10 +526,10 @@ mod tests {
                 v: s.clone_htod(&data)?,
             };
             let mut out = s.alloc_zeros::<f32>(width)?;
-            gpu.attention_into(&plan, end, q.as_view(), &kv, out.as_view_mut())?;
+            gpu.attention_into(&plan, end, q.as_view(), &kv, out.as_view_mut(), None)?;
             let actual = s.clone_dtoh(&out)?;
             let mut tiled = s.alloc_zeros::<f16>(width)?;
-            gpu.attention_into(&plan, end, q.as_view(), &kv, tiled.as_view_mut())?;
+            gpu.attention_into(&plan, end, q.as_view(), &kv, tiled.as_view_mut(), None)?;
             let halves = s.clone_dtoh(&tiled)?;
             s.synchronize()?;
             assert!(actual.iter().map(|&x| f16::from_f32(x)).eq(halves));
@@ -474,7 +547,7 @@ mod tests {
             }
             for start in [end + 1, usize::MAX] {
                 assert!(
-                    gpu.attention_into(&plan, start, q.as_view(), &kv, out.as_view_mut())
+                    gpu.attention_into(&plan, start, q.as_view(), &kv, out.as_view_mut(), None)
                         .is_err()
                 );
             }

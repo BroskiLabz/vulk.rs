@@ -12,8 +12,9 @@ fi
 source tools/reference/cuda12.sh
 tests=(cargo test --locked --release --all-features)
 flags=(--ignored --nocapture --test-threads=1)
-focused=(phase91_score_reduction int8_kv_matches_cpu kv_pages_round_trip long_history_penalties failed_second_stage)
+focused=(long_attention_matches phase91_score_reduction int8_kv_matches_cpu kv_pages_round_trip long_history_penalties failed_second_stage)
 "${tests[@]}" --lib -- "${flags[@]}" "${focused[@]}"
+"${tests[@]}" --test long_context phase9_long_graph_transitions -- "${flags[@]}"
 "${tests[@]}" --test cpu phase9_portable_smol_kv -- "${flags[@]}"
 "${tests[@]}" --test residency -- "${flags[@]}" phase9_pressure phase9_private_transfer phase9_fixed_arrival
 residency() {

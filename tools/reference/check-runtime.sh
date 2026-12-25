@@ -16,6 +16,12 @@ VULK_KV_PRECISION=int8-balanced VULK_RESIDENCY_MODE=always \
     cargo test --locked --release --all-features --test residency -- "${flags[@]}" \
     phase9_balanced_arrivals phase9_residency_soak
 "${tests[@]}" phase91_score_reduction -- "${flags[@]}"
+for size in 0.5B 3B; do
+    VULK_LONG_MODEL="$size" "${tests[@]}" phase9_long_attention_quality -- "${flags[@]}" \
+        | tee "$results/attention-$size.log"
+    VULK_LONG_MODEL="$size" "${tests[@]}" phase9_long_decode_quality -- "${flags[@]}" \
+        | tee "$results/decode-$size.log"
+done
 "${tests[@]}" phase9_trace_divergence -- "${flags[@]}" | tee "$results/trace.log"
 score() {
     local log="$results/$1-$2-$3.log"

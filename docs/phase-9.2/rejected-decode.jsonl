@@ -1,0 +1,2 @@
+{"chunk":128,"kv":"fp16","metrics":{"cosine":0.9999985886546063,"fp16_perplexity":13.286063193008795,"kl":1.4037189293359021e-05,"perplexity":13.284283083443956,"relative_increase":-0.00013398322279370106,"tokens":1024,"top1":0.9990234375},"model":"0.5B","split":"long","weights":"fp16"}
+{"chunk":128,"kv":"fp16","metrics":{"cosine":0.9999987584595823,"fp16_perplexity":9.20136416029179,"kl":1.4035231112302056e-05,"perplexity":9.20182251624736,"relative_increase":4.9813913196346326e-05,"tokens":1024,"top1":0.99609375},"model":"3B","split":"long","weights":"fp16"}

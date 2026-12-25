@@ -179,7 +179,7 @@ impl Layout {
             0
         } else {
             4 * (self.sequences * self.kv.capacity.div_ceil(BLOCK)
-                + 3 * self.capacity
+                + 4 * self.capacity
                 + self.scores)
                 + 2 * self.capacity
                     * (self.angles / self.kv.capacity
@@ -229,7 +229,7 @@ impl Workspace {
             tables: &tables,
             rows: &rows,
         };
-        let (plan, packed) = if layout.sequences == 0 {
+        let (plan, mut packed) = if layout.sequences == 0 {
             (
                 Some(gpu.prepare_attention(
                     attention,
@@ -251,6 +251,20 @@ impl Workspace {
                 )?),
             )
         };
+        if let Some(batch) = &mut packed {
+            batch.plan.fast = layout.tiled
+                && layout.precision == WeightPrecision::Fp16
+                && layout.kv.precision() == KvPrecision::Fp16
+                && matches!(
+                    (
+                        p.num_attention_heads,
+                        config.head_dim(),
+                        p.num_key_value_heads
+                    ),
+                    (14, 64, 2) | (16, 128, 2)
+                )
+                && layout.mlp >= 2 * 4 * 8 * p.num_attention_heads * (config.head_dim() + 2);
+        }
         let table =
             crate::model::angles::angles(config.head_dim(), layout.kv.capacity, p.rope_theta)
                 .map_err(|_| CudaError::Layout)?;

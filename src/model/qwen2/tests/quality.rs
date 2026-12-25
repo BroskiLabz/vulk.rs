@@ -132,6 +132,47 @@ impl Stats {
 #[test]
 #[ignore = "requires T4, frozen token splits and two resident model copies"]
 fn phase9_runtime_quality() -> Result<(), Box<dyn Error>> {
+    runtime_quality(
+        std::env::var("VULK_WEIGHT_PRECISION")?.parse()?,
+        std::env::var("VULK_KV_PRECISION")?.parse()?,
+        QualityCheck::Precision,
+    )
+}
+
+#[test]
+#[ignore = "T4 comparison with the Phase 9.1 attention path on frozen token splits"]
+fn phase9_long_attention_quality() -> Result<(), Box<dyn Error>> {
+    for chunk in [128, 256] {
+        runtime_quality(
+            WeightPrecision::Fp16,
+            KvPrecision::Fp16,
+            QualityCheck::Prefill(chunk),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "T4 comparison with Phase 9.1 decode on the frozen long documents"]
+fn phase9_long_decode_quality() -> Result<(), Box<dyn Error>> {
+    runtime_quality(
+        WeightPrecision::Fp16,
+        KvPrecision::Fp16,
+        QualityCheck::Decode,
+    )
+}
+
+enum QualityCheck {
+    Precision,
+    Prefill(usize),
+    Decode,
+}
+
+fn runtime_quality(
+    weight: WeightPrecision,
+    kv: KvPrecision,
+    check: QualityCheck,
+) -> Result<(), Box<dyn Error>> {
     let size = std::env::var("VULK_LONG_MODEL")?;
     let dir = PathBuf::from(std::env::var("VULK_MODELS")?).join(&size);
     let corpus = PathBuf::from(std::env::var("VULK_REFERENCE")?).join(format!("score-{size}.json"));
@@ -141,18 +182,20 @@ fn phase9_runtime_quality() -> Result<(), Box<dyn Error>> {
         docs.keys().map(String::as_str).collect::<Vec<_>>(),
         ["dev", "heldout", "long", "original"]
     );
-    let kv: KvPrecision = std::env::var("VULK_KV_PRECISION")?.parse()?;
-    let weight: WeightPrecision = std::env::var("VULK_WEIGHT_PRECISION")?.parse()?;
     let gpu = Cuda::new(0)?;
     let cfg = Config::load(&dir)?;
     let vocab = cfg.vocab_size();
+    let step = match check {
+        QualityCheck::Prefill(chunk) => chunk,
+        QualityCheck::Decode | QualityCheck::Precision => 128,
+    };
     let load = |precision, kv_precision| {
         Qwen2::pooled(
             &gpu,
             &dir,
             cfg.clone(),
             4096,
-            (1, 128),
+            (1, step),
             Some(256),
             ExecutionOptions {
                 precision,
@@ -163,40 +206,67 @@ fn phase9_runtime_quality() -> Result<(), Box<dyn Error>> {
     };
     let (mut fp, _) = load(WeightPrecision::Fp16, KvPrecision::Fp16)?;
     let (mut candidate, _) = load(weight, kv)?;
+    let attention = !matches!(check, QualityCheck::Precision);
+    let decode = matches!(check, QualityCheck::Decode);
+    if attention {
+        assert!(candidate.long_attention());
+        fp.workspace.packed.as_mut().unwrap().plan.fast = false;
+        println!("attention chunk {step}");
+    }
+    let mut misses = vec![];
     let mut batch = Batch::new(4096);
     for (split, documents) in docs {
+        if decode && split != "long" {
+            continue;
+        }
         let mut totals = Stats::default();
         for ids in documents {
             assert!((2..=4096).contains(&ids.len()));
-            for (k, chunk) in ids[..ids.len() - 1].chunks(128).enumerate() {
-                let start = k * 128;
-                let end = start + chunk.len();
+            // Score 128 consecutive one-token steps at two history lengths.
+            let limit = if decode { 2048 + 128 } else { ids.len() - 1 };
+            assert!(limit < ids.len());
+            let mut start = 0;
+            while start < limit {
+                let single = decode && matches!(start, 512..640 | 2048..2176);
+                let end = (start + if single { 1 } else { step }).min(limit);
                 batch.clear();
-                batch.verify(
-                    chunk,
-                    start,
-                    (0..end.div_ceil(BLOCK) as u32).map(|p| (p * 17 + 7) % 256),
-                )?;
+                let pages = (0..end.div_ceil(BLOCK) as u32).map(|p| (p * 17 + 7) % 256);
+                let chunk = &ids[start..end];
+                if decode && !single {
+                    batch.push(chunk, start, pages, false)?;
+                    assert!(fp.packed(&batch)?.is_none());
+                    assert!(candidate.packed(&batch)?.is_none());
+                    start = end;
+                    continue;
+                }
+                batch.verify(chunk, start, pages)?;
+                // Hold GEMM shapes fixed to isolate attention from chunk-size drift.
                 let a = fp.packed(&batch)?.ok_or("missing FP16 logits")?;
                 let b = candidate
                     .packed(&batch)?
                     .ok_or("missing candidate logits")?;
-                for [loss, actual, same, cos, kl] in
-                    gpu.quality_rows(a, b, &ids[start + 1..=end], vocab)?
-                {
-                    totals.rows += 1;
-                    totals.loss[0] += loss;
-                    totals.loss[1] += actual;
-                    totals.same += same as usize;
-                    totals.cosine += cos;
-                    totals.kl += kl;
+                for (i, labels) in ids[start + 1..=end].chunks(128).enumerate() {
+                    let offset = i * 128 * vocab;
+                    let rows = offset..offset + labels.len() * vocab;
+                    for [loss, actual, same, cos, kl] in
+                        gpu.quality_rows(a.slice(rows.clone()), b.slice(rows), labels, vocab)?
+                    {
+                        totals.rows += 1;
+                        totals.loss[0] += loss;
+                        totals.loss[1] += actual;
+                        totals.same += same as usize;
+                        totals.cosine += cos;
+                        totals.kl += kl;
+                    }
                 }
+                start = end;
             }
         }
         assert_eq!(
             totals.rows,
             match split.as_str() {
                 "heldout" => 51150,
+                "long" if decode => 4 * 2 * 128,
                 "long" => 16380,
                 "dev" => 10220,
                 "original" =>
@@ -208,11 +278,22 @@ fn phase9_runtime_quality() -> Result<(), Box<dyn Error>> {
                 _ => return Err("unexpected split".into()),
             }
         );
+        if attention
+            && (totals.same * 1000 < totals.rows * 999
+                || totals.summary()?["relative_increase"]
+                    .as_f64()
+                    .unwrap()
+                    .abs()
+                    > 0.001)
+        {
+            misses.push(split.clone());
+        }
         println!(
             "runtime {}",
             serde_json::json!({"model":size,"weights":weight.to_string(),"kv":kv.to_string(),"split":split,"metrics":totals.summary()?})
         );
     }
+    assert!(misses.is_empty(), "attention quality misses {misses:?}");
     Ok(())
 }
 

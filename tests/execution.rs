@@ -259,7 +259,8 @@ fn execution_parity() -> Result<()> {
             }
             if options.graphs {
                 assert_eq!(x.capture_failures, 0);
-                assert_eq!(x.captures, 6);
+                // 48 pages fit the 512-token partition in addition to the two short buckets.
+                assert_eq!(x.captures, 9);
                 assert!(x.graph_bytes <= 128 << 20);
                 assert!(x.graph_replays > 0 && x.graph_fallbacks > 0)
             }

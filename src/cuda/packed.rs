@@ -41,18 +41,21 @@ impl DeviceBatch {
             input: timing::Upload::new(
                 gpu,
                 table_entries
-                    .checked_add(4 * capacity + results)
+                    .checked_add(5 * capacity + results)
                     .ok_or(CudaError::Layout)?,
             )?,
             plan: DeviceAttention {
                 pages: s.alloc_zeros(table_entries)?,
-                rows: s.alloc_zeros(2 * capacity)?,
+                rows: s.alloc_zeros(3 * capacity)?,
                 block: BLOCK as u32,
                 dim: layout.dim as u32,
                 heads: layout.heads as u32,
                 groups: layout.kv_heads as u32,
                 active: 0,
                 prefill: false,
+                fast: false,
+                tiles: 0,
+                parts: 0,
                 split: false,
                 cache,
             },
@@ -107,7 +110,21 @@ impl DeviceBatch {
         }
         p.active = n;
         p.split = b.split_attention();
-        // Multi-sequence batches and all graph buckets use the independent-row path.
+        let mut packed = [0; 3 * 256];
+        p.parts = if p.fast { attention::partitions(b) } else { 0 };
+        p.tiles = if p.fast {
+            attention::tiles(b.rows.as_chunks::<2>().0, &mut packed[2 * n..])
+        } else {
+            0
+        };
+        let rows = if p.tiles > 0 {
+            // Append the work list to the existing row upload so no extra copy is launched.
+            packed[..2 * n].copy_from_slice(&b.rows);
+            &packed[..2 * n + p.tiles]
+        } else {
+            b.rows.as_slice()
+        };
+        // The INT8 prefill kernel requires one contiguous sequence.
         p.prefill = n >= 64
             && dim == 64
             && b.sequences == 1
@@ -124,7 +141,7 @@ impl DeviceBatch {
             gpu,
             [
                 (&b.pages, &mut p.pages),
-                (&b.rows, &mut p.rows),
+                (rows, &mut p.rows),
                 (&b.slots, &mut self.slots),
                 (&b.scores, &mut self.scores),
                 (&b.ids, ids),
@@ -366,13 +383,21 @@ fn int8_kv_matches_cpu_and_reconstructed_attention() -> Result<(), Box<dyn std::
             }
             for split in [false, true] {
                 device.plan.split = split;
-                gpu.attention_into(&device.plan, 0, q.as_view(), &cache, actual.as_view_mut())?;
+                gpu.attention_into(
+                    &device.plan,
+                    0,
+                    q.as_view(),
+                    &cache,
+                    actual.as_view_mut(),
+                    None,
+                )?;
                 gpu.attention_into(
                     &device.plan,
                     0,
                     q.as_view(),
                     &restored,
                     reference.as_view_mut(),
+                    None,
                 )?;
                 let a = s.clone_dtoh(&actual)?;
                 let b = s.clone_dtoh(&reference)?;
@@ -383,8 +408,15 @@ fn int8_kv_matches_cpu_and_reconstructed_attention() -> Result<(), Box<dyn std::
         let mut short = LayerKv::new(&gpu, crate::model::KvPrecision::Int8, len - dim, dim)?;
         assert!(device.scatter(&gpu, &mut short).is_err());
         assert!(
-            gpu.attention_into(&device.plan, 0, q.as_view(), &short, actual.as_view_mut())
-                .is_err()
+            gpu.attention_into(
+                &device.plan,
+                0,
+                q.as_view(),
+                &short,
+                actual.as_view_mut(),
+                None
+            )
+            .is_err()
         );
     }
     Ok(())
@@ -488,6 +520,7 @@ fn phase9_compressed_attention_full_window() -> Result<(), Box<dyn std::error::E
                         queries.as_view(),
                         &cache,
                         tiled.as_view_mut(),
+                        None,
                     )?;
                     events.mark(&gpu, "end")?;
                     let mut stats = crate::engine::ExecutionMetrics::default();
@@ -519,8 +552,8 @@ fn phase9_compressed_attention_full_window() -> Result<(), Box<dyn std::error::E
         let mut tiled = stream.alloc_zeros::<f16>(q.len())?;
         for split in [false, true] {
             plan.split = split;
-            gpu.attention_into(&plan, 0, q.as_view(), &cache, direct.as_view_mut())?;
-            gpu.attention_into(&plan, 0, q.as_view(), &cache, tiled.as_view_mut())?;
+            gpu.attention_into(&plan, 0, q.as_view(), &cache, direct.as_view_mut(), None)?;
+            gpu.attention_into(&plan, 0, q.as_view(), &cache, tiled.as_view_mut(), None)?;
             let a = stream.clone_dtoh(&direct)?;
             let b = stream.clone_dtoh(&tiled)?;
             stream.synchronize()?;
@@ -536,6 +569,104 @@ fn phase9_compressed_attention_full_window() -> Result<(), Box<dyn std::error::E
                 peak = peak.max(error);
             }
             println!("INT8 32K dim={dim} split={split} max={peak}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn long_attention_matches_independent_rows() -> Result<(), Box<dyn std::error::Error>> {
+    let gpu = Cuda::new(0)?;
+    let s = gpu.stream();
+    for (heads, dim) in [(14, 64), (16, 128)] {
+        let layout = Attention {
+            heads,
+            dim,
+            kv_heads: 2,
+            block: BLOCK,
+            tables: &[],
+            rows: &[],
+        };
+        let width = heads * dim;
+        let pages = 1024usize;
+        let len = pages * BLOCK * 2 * dim;
+        let mut device = DeviceBatch::new(&gpu, layout, pages, 256, len, 4)?;
+        let table = s.alloc_zeros::<f16>(dim * 8193)?;
+        let mut ids = s.alloc_zeros(256)?;
+        let mut tmp = s.alloc_zeros::<f16>(2 * 4 * 8 * heads * (dim + 2))?;
+        let mut batch = Batch::new(8193);
+        for spans in [
+            &[(2048usize, 1usize), (0, 3), (253, 61), (509, 17)][..],
+            &[(257, 256)],
+            &[(512, 1), (1023, 1), (513, 1), (2048, 1)],
+            &[(2049, 1), (4095, 1)],
+            &[(8192, 1)],
+        ] {
+            batch.clear();
+            let mut offset = 0;
+            let data = |n: usize, step: usize| {
+                (0..n)
+                    .map(|i| f16::from_f32(((i * step) % 967) as f32 / 321. - 1.5))
+                    .collect::<Vec<_>>()
+            };
+            let mut values = data(len, 163);
+            for &(start, n) in spans {
+                let end = start + n;
+                let count = end.div_ceil(BLOCK);
+                let map = |i: usize| ((i * 17 + 7) % pages) as u32;
+                batch.push(&vec![1; n], start, (offset..offset + count).map(map), true)?;
+                offset += count;
+                let tail = (map(offset - 1) as usize + 1) * BLOCK;
+                values[(tail - (count * BLOCK - end)) * 2 * dim..tail * 2 * dim].fill(f16::NAN);
+            }
+            let cache = LayerKv::Fp16 {
+                k: s.clone_htod(&data(len, 211))?,
+                v: s.clone_htod(&values)?,
+            };
+            let n = width * batch.ids.len();
+            let q = s.clone_htod(&data(n, 97))?;
+            let mut out = s.alloc_zeros::<f16>(n)?;
+            let mut run = |fast| -> Result<_, CudaError> {
+                s.memcpy_htod(&vec![f16::NAN; n], &mut out)?;
+                device.plan.fast = fast;
+                device.upload(&gpu, &batch, &table, &mut ids)?;
+                assert_eq!(device.plan.tiles != 0, fast && batch.ids.len() >= 64);
+                assert_eq!(device.plan.parts != 0, fast && batch.ids.len() <= 4);
+                if device.plan.parts != 0 {
+                    assert!(
+                        gpu.attention_into(
+                            &device.plan,
+                            0,
+                            q.as_view(),
+                            &cache,
+                            out.as_view_mut(),
+                            Some(&mut s.alloc_zeros(1)?)
+                        )
+                        .is_err()
+                    );
+                }
+                gpu.attention_into(
+                    &device.plan,
+                    0,
+                    q.as_view(),
+                    &cache,
+                    out.as_view_mut(),
+                    Some(&mut tmp),
+                )?;
+                let result = s.clone_dtoh(&out)?;
+                s.synchronize()?;
+                Ok(result)
+            };
+            let expected = run(false)?;
+            let actual = run(true)?;
+            assert!(
+                expected
+                    .iter()
+                    .zip(&actual)
+                    .all(|(a, b)| a.is_finite() && a == b),
+                "attention drift for {spans:?} D={dim}"
+            );
         }
     }
     Ok(())

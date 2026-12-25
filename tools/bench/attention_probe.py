@@ -1,0 +1,197 @@
+"""Kernel-only diagnosis. Run in the context.py environment on a single idle T4."""
+
+import csv
+import ctypes as c
+import os
+import sys
+from pathlib import Path
+from statistics import median
+
+import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.nn.attention.bias import causal_lower_right
+from torch.nn.functional import scaled_dot_product_attention
+
+ptr = c.c_void_p
+driver = c.CDLL("libcuda.so.1")
+
+
+def check(code):
+    if code:
+        raise RuntimeError(f"CUDA call failed with status {code}")
+
+
+def kernel():
+    nv = c.CDLL("libnvrtc.so.12")
+    source = Path("run/kernels/phase0.cu").read_bytes()
+    tiled = Path("run/kernels/prefill.cu")
+    if tiled.is_file():
+        source += b"\n" + tiled.read_bytes()
+    program = ptr()
+    check(nv.nvrtcCreateProgram(c.byref(program), source, b"phase0.cu", 0, None, None))
+    opts = (c.c_char_p * 2)(
+        b"--gpu-architecture=compute_75",
+        ("-I" + os.environ["CUDA_INCLUDE_DIR"]).encode(),
+    )
+    check(nv.nvrtcCompileProgram(program, len(opts), opts))
+    size = c.c_size_t()
+    check(nv.nvrtcGetPTXSize(program, c.byref(size)))
+    ptx = c.create_string_buffer(size.value)
+    check(nv.nvrtcGetPTX(program, ptx))
+    check(nv.nvrtcDestroyProgram(c.byref(program)))
+    mod = ptr()
+    check(driver.cuModuleLoadData(c.byref(mod), ptx))
+
+    def lookup(name):
+        fn = ptr()
+        check(driver.cuModuleGetFunction(c.byref(fn), mod, b"paged_gqa_" + name))
+        return fn
+
+    return {
+        name: lookup(name)
+        for name in (
+            [b"half", b"tile", b"parts", b"merge"] if tiled.is_file() else [b"half"]
+        )
+    }
+
+
+def test(fn, heads, dim, n, t):
+    # One contiguous suffix of a single sequence with a non-identity page map.
+    def sample(*shape):
+        return torch.randn(shape, device="cuda", dtype=torch.float16)
+
+    q = sample(t, heads, dim)
+    k, v = sample(2, n // 16, 16, 2, dim).unbind()
+    pages = (torch.arange(n // 16, device="cuda", dtype=torch.int32) * 17 + 7) % (
+        n // 16
+    )
+    rows = torch.zeros((t, 2), device="cuda", dtype=torch.int32)
+    rows[:, 1] = torch.arange(n - t, n, device="cuda")
+    out = torch.empty_like(q)
+    stream = ptr(torch.cuda.current_stream().cuda_stream)
+
+    def launch(name, blocks, warps, args, z=1):
+        params = [
+            ptr(a.data_ptr()) if isinstance(a, torch.Tensor) else c.c_uint(a)
+            for a in args
+        ]
+        raw = (ptr * len(params))(*(c.addressof(x) for x in params))
+        check(
+            driver.cuLaunchKernel(
+                fn[name], blocks, heads, z, 32 * warps, 1, 1, 0, stream, raw, None
+            )
+        )
+        return out
+
+    args = [q, k, v, pages, rows]
+
+    def paged(w):
+        return launch(b"half", t, w, [*args, 16, 2, dim, out])
+
+    extra = []
+    if b"tile" in fn and t == 128:
+        tasks = torch.arange(0, t, 8, device="cuda", dtype=torch.int32) + (8 << 16)
+        extra.append(
+            ("tile", lambda: launch(b"tile", t // 8, 8, [*args, tasks, 2, dim, out]))
+        )
+    if b"parts" in fn and t == 1:
+        scratch = torch.empty((heads, 8, dim + 2), device="cuda", dtype=torch.float32)
+
+        def partitioned(p):
+            launch(b"parts", 1, dim // 32, [*args, 2, dim, scratch], p)
+            return launch(b"merge", 1, 1, [scratch, p, dim, out])
+
+        extra.append(("parts8", lambda: partitioned(8)))
+
+    def gather(x):
+        return (
+            x.index_select(0, pages)
+            .view(n, 2, dim)
+            .repeat_interleave(heads // 2, dim=1)
+            .transpose(0, 1)[None]
+        )
+
+    mask = causal_lower_right(t, n)
+
+    def efficient():
+        return (
+            scaled_dot_product_attention(
+                q.transpose(0, 1)[None], gather(k), gather(v), attn_mask=mask
+            )[0]
+            .transpose(0, 1)
+            .contiguous()
+        )
+
+    weights = (
+        q.transpose(0, 1).float() @ gather(k)[0].float().transpose(1, 2)
+    ) / dim**0.5
+    weights.masked_fill_(
+        torch.ones((t, n), dtype=torch.bool, device="cuda").triu(n - t + 1), -torch.inf
+    )
+    reference = (weights.softmax(-1) @ gather(v)[0].float()).transpose(0, 1)
+    for label, op in (
+        [(str(w), lambda w=w: paged(w)) for w in (1, 2, 4, 8)]
+        + [("gather_sdpa", efficient)]
+        + extra
+    ):
+        y = op().float()
+        if label == "8":
+            split = y
+        if label == "parts8":
+            assert torch.equal(y, split), (dim, n, "decode drift")
+        if label == "1":
+            single = y
+        elif label == "tile":
+            assert torch.equal(y, single), (dim, n, "prefill drift")
+        max_err = (y - reference).abs().max().item()
+        assert max_err < 0.005, (label, t, n, dim, max_err)
+        for _ in range(5):
+            op()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            for _ in range(16):
+                result = op()
+        graph.replay()
+        assert torch.equal(result.float(), y)
+        start, end = (
+            torch.cuda.Event(enable_timing=True),
+            torch.cuda.Event(enable_timing=True),
+        )
+        timings = []
+        for _ in range(9):
+            start.record()
+            graph.replay()
+            end.record()
+            end.synchronize()
+            timings.append(start.elapsed_time(end) * 1000 / 16)
+        writer.writerow(
+            [dim, heads, t, n, label, round(median(timings), 3), round(max_err, 7)]
+        )
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    assert __debug__ and torch.cuda.get_device_capability() == (7, 5)
+    torch.manual_seed(92)
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow(
+        [
+            "width",
+            "heads",
+            "queries",
+            "history_including_queries",
+            "warps_or_control",
+            "kernel_us",
+            "max_error",
+        ]
+    )
+    with (
+        torch.inference_mode(),
+        torch.cuda.stream(torch.cuda.Stream()),
+        sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION),
+    ):
+        fn = kernel()
+        for heads, dim in [(14, 64), (16, 128)]:
+            for t in [128, 1]:
+                for n in [128, 512, 2048, 4096, 8192]:
+                    test(fn, heads, dim, n, t)

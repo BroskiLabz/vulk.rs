@@ -233,3 +233,86 @@ fn run(gpu: &Cuda, lengths: &[usize], seconds: Option<u64>, budget: Option<usize
     ));
     Ok(())
 }
+
+#[test]
+#[ignore = "T4, both Qwen snapshots, direct launches versus graph transitions"]
+fn phase9_long_graph_transitions() -> Result<()> {
+    let _guard = GPUS.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Cuda::new(0)?;
+    let settings = GenerationConfig {
+        max_new_tokens: 12,
+        banned_tokens: vec![151643, 151645],
+        ..Default::default()
+    };
+    let cfg = EngineConfig {
+        context: 2112,
+        max_active: 2,
+        pages: Some(192),
+        ..Default::default()
+    };
+    for size in ["0.5B", "3B"] {
+        let path = PathBuf::from(env::var("VULK_MODELS")?).join(size);
+        let mut expected = None;
+        for graphs in [false, true] {
+            let mut engine = Engine::load_with(
+                &gpu,
+                &path,
+                cfg,
+                ExecutionOptions {
+                    graphs,
+                    ..ExecutionOptions::optimized()
+                },
+            )?;
+            let mut results = vec![];
+            for n in [509, 2045] {
+                let ids = (0..n)
+                    .map(|i| 1000 + (i * 37 + n) % 4093)
+                    .collect::<Vec<_>>();
+                let client = engine.client();
+                let run =
+                    |scope| client.submit_ids_with(ids.clone(), settings.clone(), Some(scope));
+                let cancelled = run(1)?;
+                for _ in 0..3 {
+                    assert!(engine.step()?);
+                }
+                cancelled.cancel();
+                assert!(!engine.step()?);
+                assert_eq!(cancelled.result.try_recv()??.finish, Finish::Cancelled);
+
+                // Check both crossing the 512 threshold and staying on the long graph.
+                let before = engine.metrics();
+                let isolated = run(2)?;
+                while engine.step()? {}
+                let reference = answer(isolated, false)?;
+                assert_eq!(reference.ids.len(), settings.max_new_tokens);
+                let after = engine.metrics();
+                assert_eq!(
+                    after.execution.graph_replays - before.execution.graph_replays,
+                    if graphs { 11 } else { 0 }
+                );
+                let cached = run(2)?;
+                while engine.step()? {}
+                assert!(engine.metrics().reused_positions > after.reused_positions);
+                assert_eq!(answer(cached, false)?, reference);
+
+                let long = run(3)?;
+                assert!(engine.step()?);
+                let short = client.submit_ids_with(vec![42; 17], settings.clone(), None)?;
+                while engine.step()? {}
+                assert_eq!(answer(short, false)?.ids.len(), settings.max_new_tokens);
+                assert_eq!(answer(long, false)?, reference);
+                results.push(reference);
+                let m = engine.metrics();
+                assert!(m.mixed_steps > before.mixed_steps);
+                assert_eq!(m.pages.live + m.pages.reserved, 0);
+                assert_eq!(m.failed + m.rejected, 0);
+            }
+            if let Some(reference) = &expected {
+                assert_eq!(&results, reference);
+            } else {
+                expected = Some(results);
+            }
+        }
+    }
+    Ok(())
+}

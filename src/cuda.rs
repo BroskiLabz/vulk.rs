@@ -17,6 +17,7 @@ mod transfer;
 pub(crate) use residency::Staging;
 pub use topology::{DeviceInfo, Topology};
 pub use transfer::{DeviceLink, TransferMode};
+mod attention;
 mod graph;
 pub(crate) use graph::Graphs;
 mod quantization;
@@ -218,6 +219,8 @@ impl Cuda {
         let source = concat!(
             include_str!("../kernels/phase0.cu"),
             "\n",
+            include_str!("../kernels/prefill.cu"),
+            "\n",
             include_str!("../kernels/transformer.cu"),
             "\n",
             include_str!("../kernels/sampling.cu"),
@@ -404,6 +407,7 @@ impl Cuda {
             query.as_view(),
             &LayerKv::Fp16 { k: keys, v: values },
             output.slice_mut(..q.len()),
+            None,
         )?;
         let mut result = stream.clone_dtoh(&output)?;
         stream.synchronize()?;
