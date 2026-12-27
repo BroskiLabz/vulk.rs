@@ -16,7 +16,8 @@ impl Timeline {
             Profiling::Off => 0,
             Profiling::Summary => 8,
             // Up to seven unpack operations per layer need two event boundaries each.
-            Profiling::Detailed => 8 + 22 * layers,
+            // Partitioned attention has a separate scan before the merge.
+            Profiling::Detailed => 8 + 23 * layers,
         };
         let events = (0..n)
             .map(|_| {

@@ -34,7 +34,7 @@ def metrics():
     return result
 
 
-def measure(pool, engine, prompts, length, outputs):
+def measure(pool, engine, prompts, length, outputs, *, offsets_ms=None):
     clients = len(prompts)
     vulk = engine == "vulk"
     cache = (
@@ -42,7 +42,7 @@ def measure(pool, engine, prompts, length, outputs):
     )
     cached = bench.metric(cache)
     before = metrics() if vulk else {}
-    seconds, rows = bench.burst(pool, prompts, outputs)
+    seconds, rows = bench.burst(pool, prompts, outputs, offsets_ms=offsets_ms)
     assert cached == bench.metric(cache)
     lengths = [length] * clients if isinstance(length, int) else length
     for r, expected in zip(rows, lengths, strict=True):
@@ -171,8 +171,11 @@ def main(args):
                                         1,
                                     ),
                                     round(
-                                        row["metrics"].get(
-                                            "device_attention_seconds", 0
+                                        sum(
+                                            row["metrics"].get(
+                                                f"device_{stage}_seconds", 0
+                                            )
+                                            for stage in ("attention", "kv_scan")
                                         )
                                         * 1000,
                                         1,

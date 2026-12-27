@@ -5,8 +5,8 @@ import json
 from pathlib import Path
 
 import torch
-from corpus import sequences
-from kv_quality import Int8Cache, quantize
+from corpus import extended_sequences, sequences
+from kv_quality import Int8Cache, quantize, retrieval_cases
 from long_context import prompt
 from quality import PASSAGES, REVISIONS, load_model, validate
 from safetensors.torch import save_file
@@ -99,6 +99,11 @@ def main(args):
             tok.encode(text, add_special_tokens=False) for text in PASSAGES
         ]
         (args.output / f"score-{size}.json").write_text(json.dumps(docs))
+        if args.extended and size != "SmolLM2":
+            windows = extended_sequences(args.corpus, tok)
+            (args.output / f"windows-{size}.json").write_text(json.dumps(windows))
+            retrieval = retrieval_cases(tok, docs["heldout"], 4096)
+            (args.output / f"retrieval-{size}.json").write_text(json.dumps(retrieval))
         if args.trace and size != "SmolLM2":
             model = load_model(path, "fp16")
             ids = prompt(tok, model.config.max_position_embeddings)[:255].clone()
@@ -116,6 +121,7 @@ if __name__ == "__main__":
     p.add_argument("output", type=Path)
     p.add_argument("--model", choices=REVISIONS, action="append")
     p.add_argument("--trace", action="store_true")
+    p.add_argument("--extended", action="store_true")
     args = p.parse_args()
     args.output.mkdir(exist_ok=True, parents=True)
     main(args)

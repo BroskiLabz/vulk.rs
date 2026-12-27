@@ -65,3 +65,24 @@ def test_confirmation_is_independent_and_preserves_phase81_splits():
     )
     with pytest.raises(ValueError, match="incomplete"):
         corpus.split_documents(sample_archive(), confirmation=True)
+
+
+def test_extended_sequences_are_disjoint_and_keep_a_next_token(tmp_path, monkeypatch):
+    data = sample_archive(additional=45)
+    monkeypatch.setattr(corpus, "ARCHIVE_SHA256", corpus.digest(data))
+    (tmp_path / corpus.ARCHIVE).write_bytes(data)
+
+    class Tokenizer:
+        def encode(self, text, add_special_tokens):
+            assert not add_special_tokens
+            return [int(text.split()[2])] * 1100
+
+    ids = corpus.extended_sequences(tmp_path, Tokenizer())
+    assert list(map(len, ids)) == [8192 + 129, 16384 + 129]
+    assert set(ids[0]).isdisjoint(ids[1])
+    reserved = corpus.split_documents(data, confirmation=True)
+    assert set(ids[0] + ids[1]).isdisjoint(
+        int(doc.split()[2])
+        for group in ("dev", "confirmation")
+        for doc in reserved[group]
+    )

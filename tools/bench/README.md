@@ -23,7 +23,7 @@ D=$(mktemp -d)
 echo "$D"
 mkdir "$D/run" "$D/bin" "$D/ref"
 git archive ddd407f46c8170692084ba1bcc8df84c3496d7708b64d25b9680c1c790842f9c | tar -xf - -C "$D/run"
-cp tools/bench/{compare.py,score.cpp,summarize.py} "$D/"
+cp tools/bench/{compare.py,telemetry.py,score.cpp,summarize.py} "$D/"
 cd "$D"
 unset VULK_API_KEY UV_SYSTEM_PYTHON
 export CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=2 HF_HUB_DISABLE_XET=1
@@ -334,3 +334,93 @@ When `run/kernels/prefill.cu` is present, `attention_probe.py` compiles it
 alongside `phase0.cu`. It compares shared-page prefill with the original
 single-warp kernel and partitioned decode with the original eight-warp
 kernel, requiring identical results. Decode timings include the merge.
+
+## Phase 9.2.1
+
+Build the previously released `219a0ef` in `base` and the candidate in
+`run` with the same locked release command and all features. Use the
+T4 environment, checked models, FP16 GGUFs and ARC files described above.
+The prompt, output and server flags must match the Phase 9.2 runs.
+Run the following from the private directory containing both builds.
+
+```bash
+python run/tools/reference/runtime_quality.py models ref/corpus ref --model 0.5B --model 3B --extended
+python run/tools/bench/attention_probe.py --sweep >shuffled.csv
+python run/tools/bench/attention_probe.py --sweep --contiguous >contiguous.csv
+(
+  cd run
+  for size in 0.5B 3B; do
+    export VULK_LONG_MODEL="$size"
+    for check in phase9_long_attention_quality phase9_long_decode_quality phase9_extended_decode_windows; do
+      cargo test --locked --release --all-features --lib "$check" -- --ignored --test-threads=1 --nocapture
+    done
+  done
+)
+# Reserve an idle GPU for the timed runs and stop other validation jobs.
+sha256sum base/target/release/vulk-server run/target/release/vulk-server bin/llama-server > servers.sha256
+python run/tools/bench/recovery.py run results --models 3B 0.5B
+sha256sum -c servers.sha256
+python run/tools/bench/recovery.py reduce results
+```
+
+The runner rotates three fresh servers in two blocks of four comparisons.
+It reverses each order in the second block and repeats its prompts. A
+completed invocation is saved atomically and can be resumed with the same
+command on the same device. Use a new results directory for a different
+build or seed. The reducer checks the sequence, hardware, commands, prompt
+identity, graph counters and token counts. It exits nonzero on a missed
+performance gate after writing the tables. Always retain the raw files.
+The Rust quality checks, ARC, dual-device and sanitizer runs are independent
+requirements. See [the phase report](../../docs/phase-9.2.1.md).
+
+Finish building integration tests before freezing the server paths.
+Cargo can replace the release executable when building test targets.
+Check the hashes again before subsequent HTTP quality tests.
+
+For a borderline result, repeat one balanced four-pair block on a fresh
+T4 with the same binaries. Append `--models 3B --confirm single` to both
+commands for the 3B single-client check. The confirmation uses a separate
+`results/confirm-single` directory. Report both blocks of the original run
+and the independent confirmation, even when they disagree.
+
+## Phase 9.2.2
+
+Use the Phase 9.2.1 procedure and the same fixed ceilings and floors. Keep
+the Phase 9.2 control, the frozen 9.2.1 candidate for diagnostics, and the
+new worktree in separate directories with separate Cargo target directories.
+Build all test targets before copying the release servers to their final
+paths. Check each executable's SHA-256 before and after the comparison.
+The legacy engine pair must also have distinct hashes.
+
+For the single-row diagnostic, use the same T4, models and environment
+as the quality suite. Run from the candidate directory.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+tests=(cargo test --locked --release --all-features)
+flags=(--ignored --nocapture --test-threads=1)
+"${tests[@]}" --lib phase922_decode_profile -- "${flags[@]}"
+"${tests[@]}" --test long_context phase9_long_graph_transitions -- "${flags[@]}"
+for tool in memcheck racecheck synccheck initcheck; do
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="compute-sanitizer --tool $tool --error-exitcode 97" \
+        "${tests[@]}" --lib long_attention_matches -- "${flags[@]}"
+done
+```
+
+The diagnostic overwrites the same position with the same input in both
+orders. It requires every logit to be finite and bit-identical across
+direct and graph execution. Each `decode_profile` line has an absolute
+position followed by CUDA event times in milliseconds. In detailed direct
+execution, `kv_scan` covers the partition scan and `attention` covers
+the merge or the unsplit kernel. The context report adds them before
+taking a median. A graph replay records the whole forward pass. Keep
+this diagnostic separate from HTTP timing.
+
+Use the normal `recovery.py run` and `reduce` commands above on an otherwise
+idle device. Include `telemetry.py` if copying the harness. The CPU-side
+sampler brackets each target warm-up, measured request and timed burst.
+Each sample contains elapsed seconds, device and process bytes, SM MHz,
+temperature in Celsius and GPU utilization. Parallel arrays record power
+in watts, memory MHz and the raw NVML clock event mask. An unsupported
+mask is null. The reducer checks timestamps and array lengths and rejects
+mixing traced and legacy runs. Never discard a run based on its clocks.

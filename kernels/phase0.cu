@@ -197,7 +197,7 @@ extern "C" __global__ void paged_gqa_int8_prefill(const half *q, const signed ch
 
 // Each block owns exactly the positions of one original decode warp.
 // Keep the order of all eight reductions, even at partition boundaries.
-template <unsigned D>
+template <unsigned D, bool Wide = false>
 __device__ void ordered_parts(const half *q, const half *k, const half *v,
         const unsigned *pages, unsigned end, unsigned groups, float inv_scale, float *tmp) {
     constexpr unsigned W = D/32, T = 16;
@@ -213,16 +213,37 @@ __device__ void ordered_parts(const half *q, const half *k, const half *v,
     unsigned bank = 0;
     for (unsigned base = part; base <= end; base += 8*T) {
         half values[T], keys[T/W][W];
+        // A round begins at slot 0..7. Consecutive samples eight apart
+        // share one page, including a tail clamped to the last valid key.
+        unsigned slots[T/2];
+        // Each full round visits eight pages. Single-row uploads start at
+        // offset zero. Keep the scalar path for tails and unaligned tables.
+        const bool full = Wide && end - base >= 8*(T-1);
+        const unsigned *page = pages + base/16;
+        if (full && (reinterpret_cast<size_t>(page) & 15) == 0) {
+            #pragma unroll
+            for (unsigned i = 0; i < T/2; i += 4) {
+                const uint4 ids = *reinterpret_cast<const uint4 *>(page+i);
+                slots[i] = ids.x * 16;
+                slots[i+1] = ids.y * 16;
+                slots[i+2] = ids.z * 16;
+                slots[i+3] = ids.w * 16;
+            }
+        } else {
+            #pragma unroll
+            for (unsigned i = 0; i < T/2; ++i)
+                slots[i] = pages[min(base/16 + i, end/16)] * 16;
+        }
         #pragma unroll
         for (unsigned i = 0; i < T; ++i) {
-            const unsigned pos = min(base + 8*i, end);
-            const unsigned at = ((pages[pos/16]*16 + pos%16)*groups + group)*D;
+            const unsigned pos = full ? base + 8*i : min(base + 8*i, end);
+            const unsigned at = ((slots[i/2] + pos%16)*groups + group)*D;
             values[i] = v[at + tid];
         }
         #pragma unroll
         for (unsigned i = 0; i < T/W; ++i) {
-            const unsigned pos = min(base + 8*(warp + W*i), end);
-            const unsigned at = ((pages[pos/16]*16 + pos%16)*groups + group)*D;
+            const unsigned pos = full ? base + 8*(warp + W*i) : min(base + 8*(warp + W*i), end);
+            const unsigned at = ((slots[(warp + W*i)/2] + pos%16)*groups + group)*D;
             #pragma unroll
             for (unsigned j = 0; j < W; ++j) keys[i][j] = k[at + lane + 32*j];
         }
@@ -234,19 +255,30 @@ __device__ void ordered_parts(const half *q, const half *k, const half *v,
         __syncthreads();
         const float score = lane < T && base + lane*8 <= end
             ? scores[bank][lane%T] : -CUDART_INF_F;
-        float next = fmaxf(maximum, score);
-        #pragma unroll
-        for (unsigned d = 1; d < T; d *= 2)
-            next = fmaxf(next, __shfl_up_sync(0xffffffff, next, d));
-        const float prev = __shfl_up_sync(0xffffffff, next, 1);
-        const float a = expf((lane ? prev : maximum) - next), b = expf(score - next);
-        maximum = __shfl_sync(0xffffffff, next, T-1);
-        #pragma unroll
-        for (unsigned j = 0; j < T; ++j) {
-            const float scale = __shfl_sync(0xffffffff, a, j);
-            const float weight = __shfl_sync(0xffffffff, b, j);
-            acc = acc * scale + weight * __half2float(values[j]);
-            sum = sum * scale + weight;
+        // A masked tail contributes zero. Match the explicit rounding in prefill.
+        if (__all_sync(0xffffffff, score <= maximum)) {
+            const float b = expf(score - maximum);
+            #pragma unroll
+            for (unsigned j = 0; j < T; ++j) {
+                const float weight = __shfl_sync(0xffffffff, b, j);
+                acc += __fmul_rn(weight, __half2float(values[j]));
+                sum += weight;
+            }
+        } else {
+            float next = fmaxf(maximum, score);
+            #pragma unroll
+            for (unsigned d = 1; d < T; d *= 2)
+                next = fmaxf(next, __shfl_up_sync(0xffffffff, next, d));
+            const float prev = __shfl_up_sync(0xffffffff, next, 1);
+            const float a = expf((lane ? prev : maximum) - next), b = expf(score - next);
+            maximum = __shfl_sync(0xffffffff, next, T-1);
+            #pragma unroll
+            for (unsigned j = 0; j < T; ++j) {
+                const float scale = __shfl_sync(0xffffffff, a, j);
+                const float weight = __shfl_sync(0xffffffff, b, j);
+                acc = acc * scale + weight * __half2float(values[j]);
+                sum = sum * scale + weight;
+            }
         }
         bank ^= 1;
     }
@@ -265,6 +297,11 @@ extern "C" __global__ void paged_gqa_parts(const half *q, const half *k, const h
     const float scale = rsqrtf(float(dim));
     if (dim == 64) ordered_parts<64>(q,k,v,pages,end,kv_heads,scale,tmp);
     else ordered_parts<128>(q,k,v,pages,end,kv_heads,scale,tmp);
+}
+
+extern "C" __global__ void paged_gqa_parts4(const half *q, const half *k, const half *v,
+        const unsigned *tables, const unsigned *rows, unsigned kv_heads, unsigned dim, float *tmp) {
+    ordered_parts<128, true>(q,k,v,tables+rows[0],rows[1],kv_heads,rsqrtf(float(dim)),tmp);
 }
 
 extern "C" __global__ void paged_gqa_merge(const float *tmp, unsigned parts, unsigned dim, half *out) {

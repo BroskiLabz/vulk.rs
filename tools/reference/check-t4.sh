@@ -13,12 +13,15 @@ done
 
 source tools/reference/cuda12.sh
 tests=(cargo test --locked --release --all-features)
+# Run the resident-history profile separately, without sanitizer instrumentation.
+separate=(--skip phase8_ --skip phase81_ --skip phase9_ --skip phase922_ --skip quantized_projection_profile)
 # A substring filter on dual_ also matches residual_support.
 dual=(--skip dual_return_failure --skip dual_trans --skip dual_deployment --skip dual_speculative
       --skip dual_page_pressure --skip dual_rejection --skip dual_soak --skip dual_throughput)
-"${tests[@]}" --lib --tests -- --include-ignored --skip phase8_ --skip phase81_ --skip phase9_ --skip quantized_projection_profile "${dual[@]}" --skip replay_latency --skip execution_latency --skip batching_latency --skip serving_soak --skip sampling_latency --skip speculation_latency --skip speculation_soak --test-threads=1 --nocapture
+"${tests[@]}" --lib --tests -- --include-ignored "${separate[@]}" "${dual[@]}" --skip replay_latency --skip execution_latency --skip batching_latency --skip serving_soak --skip sampling_latency --skip speculation_latency --skip speculation_soak --test-threads=1 --nocapture
 cargo build --locked --release --all-features --bin vulk-server
 if [[ ${VULK_BENCH:-0} == 1 ]]; then
+    "${tests[@]}" --lib phase922_decode_profile -- --ignored --nocapture --test-threads=1
     VULK_EXECUTION=direct VULK_HTTP_SOAK_SECONDS=0 python tools/reference/serving.py
 fi
 VULK_EXECUTION=auto VULK_SPECULATION=off python tools/reference/serving.py
@@ -47,7 +50,7 @@ fi
 if [[ ${VULK_SANITIZE:-0} == 1 ]]; then
     for tool in memcheck racecheck synccheck initcheck; do
         opts="--tool $tool --error-exitcode 97"
-        skip=(--skip phase8_ --skip phase81_ --skip phase9_ --skip quantized_projection_profile --skip dual_return_failure --skip replay_latency --skip sampled_frequency)
+        skip=("${separate[@]}" --skip dual_return_failure --skip replay_latency --skip sampled_frequency)
         if [[ $tool == memcheck ]]; then opts+=" --leak-check full"; fi
         # Check all project kernels that access shared memory. Avoid instrumenting
         # billions of internal cuBLAS operations in the race detector.

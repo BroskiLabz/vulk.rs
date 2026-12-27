@@ -74,7 +74,8 @@ def summarize(runs):
             ) * (1000 if key.endswith("_seconds") else 1)
     if mode in ("events", "direct"):
         for name, stages in (
-            ("attention", ["attention"]),
+            # New detailed profiles separate the ordered KV scan from its merge.
+            ("attention", ["attention", "kv_scan"]),
             ("projection_groups", ["qkv", "output", "gate_up", "down"]),
             ("graph", ["graph"]),
         ):

@@ -1,0 +1,5 @@
+6520d9cfc0cb9feca42b6d1ba07a06fa226e9fb4eadde8cb1f55b2ddc92275a1  run/target/release/vulk-server
+dacdafefc48582f7a5a510e8f73ad214b68d39ec1cfb50c09d8e0a4563feac25  base/target/release/vulk-server
+b74e638ca620d479f669c81833d50a03336caf27cd4184b02abce903cd20e950  921/target/release/vulk-server
+b01bd1dd86e985d4225ffa56e0f88abfec80545313e2a0b42c0938a5748d5746  standard/target/release/vulk-server
+9848b61bdd3865b1f6c2f39f972566d9c6d02af0af8b401c70136838e03a63f6  bin/llama-server

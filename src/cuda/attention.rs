@@ -32,6 +32,33 @@ pub(super) fn partitions(b: &Batch) -> u32 {
     }
 }
 
+// Only the two profiled Qwen 3B MLP shapes on T4. Keep decode, verification
+// and ordinary short prompts on their existing cuBLAS algorithm.
+pub(super) fn mlp_algorithm(
+    rows: i32,
+    width: i32,
+    output: i32,
+) -> Option<cudarc::cublas::sys::cublasGemmAlgo_t> {
+    use cudarc::cublas::sys::cublasGemmAlgo_t::*;
+    match (rows, width, output) {
+        (128, 2048, 22016) => Some(CUBLAS_GEMM_ALGO14_TENSOR_OP),
+        (128, 11008, 2048) => Some(CUBLAS_GEMM_ALGO7_TENSOR_OP),
+        _ => None,
+    }
+}
+
+// Only direct prefill can depend on an exact history length. For decode
+// the eight-part shape is fixed at graph capture and shared across histories.
+pub(super) fn wide(t4: bool, shape: (u32, u32, u32), batch: &Batch, parts: u32) -> bool {
+    t4 && shape == (16, 2, 128)
+        && batch.sequences == 1
+        && match batch.ids.len() {
+            1 => parts == 8,
+            128 => batch.rows[1] >= 2048,
+            _ => false,
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,5 +108,49 @@ mod tests {
         b.clear();
         b.push(&[1], 1024, 0..65, false).unwrap();
         assert_eq!(partitions(&b), 0);
+        b.clear();
+        for row in 0..5 {
+            let page = row * 33;
+            b.push(&[42], 512, page..page + 33, true).unwrap();
+            assert_eq!(partitions(&b), if row < 4 { 8 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn t4_mlp_selection_excludes_decode_and_unrelated_shapes() {
+        assert!(mlp_algorithm(128, 2048, 22016).is_some());
+        assert!(mlp_algorithm(128, 11008, 2048).is_some());
+        for (rows, width, output) in [
+            (1, 2048, 22016),
+            (127, 11008, 2048),
+            (128, 2048, 2048),
+            (128, 896, 9728),
+            (256, 2048, 22016),
+        ] {
+            assert!(mlp_algorithm(rows, width, output).is_none());
+        }
+    }
+    #[test]
+    fn t4_wide_attention_requires_one_long_sequence() {
+        let mut b = Batch::new(8192);
+        let shape = (16, 2, 128);
+        for (start, n, eligible) in [
+            (0, 128, false),
+            (1920, 128, false),
+            (2048, 128, true),
+            (2048, 127, false),
+            (511, 1, false),
+            (512, 1, true),
+            (4096, 1, true),
+        ] {
+            b.clear();
+            b.push(&vec![1; n], start, 0..(start + n).div_ceil(16) as u32, true)
+                .unwrap();
+            assert_eq!(wide(true, shape, &b, partitions(&b)), eligible);
+            assert!(!wide(false, shape, &b, partitions(&b)));
+            assert!(!wide(true, (14, 2, 64), &b, partitions(&b)));
+        }
+        b.push(&[1], 1024, 300..365, true).unwrap();
+        assert!(!wide(true, shape, &b, partitions(&b)));
     }
 }

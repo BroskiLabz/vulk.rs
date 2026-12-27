@@ -30,9 +30,9 @@ jobs:
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
           grep -Ev '^(--|torch==|nvidia-)' tools/reference/requirements.txt > "$RUNNER_TEMP/reference.txt"
           python -m pip install -r "$RUNNER_TEMP/reference.txt" pytest ruff
-      - run: ruff check tools/reference && ruff format --check tools/reference
+      - run: ruff check tools/reference tools/bench && ruff format --check tools/reference tools/bench
       - run: shellcheck tools/reference/*.sh
-      - run: python -m pytest -q tools/reference
+      - run: python -m pytest -q tools/reference tools/bench
         env:
           OMP_NUM_THREADS: 2
       - run: python tools/reference/compare_results.py boundaries docs/phase-9/boundaries.csv

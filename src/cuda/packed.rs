@@ -52,6 +52,7 @@ impl DeviceBatch {
                 heads: layout.heads as u32,
                 groups: layout.kv_heads as u32,
                 active: 0,
+                wide: false,
                 prefill: false,
                 fast: false,
                 tiles: 0,
@@ -117,6 +118,7 @@ impl DeviceBatch {
         } else {
             0
         };
+        p.wide = p.fast && attention::wide(gpu.t4, (p.heads, p.groups, p.dim), b, p.parts);
         let rows = if p.tiles > 0 {
             // Append the work list to the existing row upload so no extra copy is launched.
             packed[..2 * n].copy_from_slice(&b.rows);
@@ -598,9 +600,19 @@ fn long_attention_matches_independent_rows() -> Result<(), Box<dyn std::error::E
         let mut batch = Batch::new(8193);
         for spans in [
             &[(2048usize, 1usize), (0, 3), (253, 61), (509, 17)][..],
+            &[(256, 63)],
+            &[(256, 64)],
+            &[(3968, 127)],
+            &[(3840, 128)],
             &[(257, 256)],
             &[(512, 1), (1023, 1), (513, 1), (2048, 1)],
+            &[(3968, 1), (3983, 1), (3998, 1)],
             &[(2049, 1), (4095, 1)],
+            &[(2048, 128)],
+            &[(2048, 1)],
+            &[(3968, 1)],
+            &[(3983, 1)],
+            &[(4095, 1)],
             &[(8192, 1)],
         ] {
             batch.clear();
@@ -611,6 +623,7 @@ fn long_attention_matches_independent_rows() -> Result<(), Box<dyn std::error::E
                     .collect::<Vec<_>>()
             };
             let mut values = data(len, 163);
+            let mut keys = data(len, 211);
             for &(start, n) in spans {
                 let end = start + n;
                 let count = end.div_ceil(BLOCK);
@@ -618,10 +631,12 @@ fn long_attention_matches_independent_rows() -> Result<(), Box<dyn std::error::E
                 batch.push(&vec![1; n], start, (offset..offset + count).map(map), true)?;
                 offset += count;
                 let tail = (map(offset - 1) as usize + 1) * BLOCK;
-                values[(tail - (count * BLOCK - end)) * 2 * dim..tail * 2 * dim].fill(f16::NAN);
+                let unused = (tail - (count * BLOCK - end)) * 2 * dim..tail * 2 * dim;
+                keys[unused.clone()].fill(f16::NAN);
+                values[unused].fill(f16::NAN);
             }
             let cache = LayerKv::Fp16 {
-                k: s.clone_htod(&data(len, 211))?,
+                k: s.clone_htod(&keys)?,
                 v: s.clone_htod(&values)?,
             };
             let n = width * batch.ids.len();
@@ -641,7 +656,7 @@ fn long_attention_matches_independent_rows() -> Result<(), Box<dyn std::error::E
                             q.as_view(),
                             &cache,
                             out.as_view_mut(),
-                            Some(&mut s.alloc_zeros(1)?)
+                            Some((&mut s.alloc_zeros(1)?, &Timeline::default()))
                         )
                         .is_err()
                     );
@@ -652,7 +667,7 @@ fn long_attention_matches_independent_rows() -> Result<(), Box<dyn std::error::E
                     q.as_view(),
                     &cache,
                     out.as_view_mut(),
-                    Some(&mut tmp),
+                    Some((&mut tmp, &Timeline::default())),
                 )?;
                 let result = s.clone_dtoh(&out)?;
                 s.synchronize()?;
