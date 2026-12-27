@@ -414,9 +414,12 @@ def reduce(root, seed, models, confirm=None):
                 1.47175 if r["model"] == "0.5B" else 5.328292
             ):
                 failures.append(r)
-        elif r["input"] == 128 and (r["model"] == "0.5B" or r["clients"] > 1):
-            if min(r["ratio"], r["candidate_first"], r["reference_first"]) <= 1:
-                failures.append(r)
+        elif (
+            r["input"] == 128
+            and (r["model"] == "0.5B" or r["clients"] > 1)
+            and min(r["ratio"], r["candidate_first"], r["reference_first"]) <= 1
+        ):
+            failures.append(r)
     if failures:
         raise SystemExit(f"{len(failures)} profiles need review, see {root}")
 
