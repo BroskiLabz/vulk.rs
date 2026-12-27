@@ -1,0 +1,561 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="4957" viewBox="0 0 1600 4957" role="img" aria-labelledby="title desc" font-family="EngineInter, Arial, sans-serif">
+<title id="title">vulk.rs | Inference architecture and execution cycle</title>
+<desc id="desc">A source-based map of local CPU and CUDA generation, server startup, replica placement and the continuous batching loop. Follow the numbered arrows from a prompt to a committed response. A second column explains memory, optional execution modes and safeguards. A five-step example shows how two requests share GPU work. The last section covers metrics, validation and shutdown.</desc>
+<metadata><font-license xmlns="urn:font-license">Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+This license is copied below, and is also available with a FAQ at:
+https://scripts.sil.org/OFL
+
+
+-----------------------------------------------------------
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded, 
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and derivatives,
+however, cannot be released under any other type of license. The
+requirement for fonts to remain under this license does not apply
+to any document created using the fonts or their derivatives.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the collection of Font Software components as
+distributed by the Copyright Holder(s).
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to a
+new environment.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION &amp; CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Font Software, to use, study, copy, merge, embed, modify,
+redistribute, and sell modified and unmodified copies of the Font
+Software, subject to the following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.
+</font-license></metadata><defs><style>@font-face{font-family:EngineInter;font-style:normal;font-weight:400;src:url('data:font/woff;base64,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') format('woff')}@font-face{font-family:EngineInter;font-style:normal;font-weight:700;src:url('data:font/woff;base64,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') format('woff')}</style>
+<marker id="arrow122739" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L12 6L0 12L3 6Z" fill="#122739"/></marker>
+<marker id="arrow1555a1" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L12 6L0 12L3 6Z" fill="#1555a1"/></marker>
+<marker id="arrow046a61" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L12 6L0 12L3 6Z" fill="#046a61"/></marker>
+<marker id="arrow6542a4" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L12 6L0 12L3 6Z" fill="#6542a4"/></marker>
+<marker id="arrow94450d" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L12 6L0 12L3 6Z" fill="#94450d"/></marker>
+<marker id="arrow506878" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L12 6L0 12L3 6Z" fill="#506878"/></marker>
+<marker id="arrow75e4c6" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L12 6L0 12L3 6Z" fill="#75e4c6"/></marker>
+<marker id="arrowffffff" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L12 6L0 12L3 6Z" fill="#ffffff"/></marker>
+</defs>
+<rect x="0" y="0" width="1600" height="4957" rx="0" fill="#f5f7f9" stroke="none" stroke-width="1.7"/>
+<g id="overview"><title>System boundary and supported models</title>
+<rect x="0" y="0" width="1600" height="218" rx="0" fill="#10263b" stroke="none" stroke-width="1.7"/>
+<text x="60" y="48" fill="#75e4c6" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">VULK.RS    /    RUST INFERENCE ENGINE</text>
+<text x="57" y="119" fill="#ffffff" font-size="54" font-weight="700" letter-spacing="-2" text-anchor="start">Inference architecture and execution</text>
+<text x="60" y="170" fill="#d4e6f2" font-size="23" font-weight="400" letter-spacing="0" text-anchor="start">Qwen2.5 Instruct 0.5B and 3B   •   SmolLM2 135M Instruct   •   CPU or one to two NVIDIA T4 GPUs</text>
+<rect x="1235" y="41" width="20" height="20" rx="4" fill="#75e4c6" stroke="none" stroke-width="1.7"/>
+<rect x="1260" y="41" width="20" height="20" rx="4" fill="#75e4c6" stroke="none" stroke-width="1.7"/>
+<rect x="1285" y="41" width="20" height="20" rx="4" fill="#75e4c6" stroke="none" stroke-width="1.7"/>
+<rect x="1310" y="41" width="20" height="20" rx="4" fill="#75e4c6" stroke="none" stroke-width="1.7"/>
+<path d="M1340 51 C1392 51 1392 117 1437 117" fill="none" stroke="#7098b5" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="1260" y="74" width="20" height="20" rx="4" fill="#9bc7ff" stroke="none" stroke-width="1.7"/>
+<rect x="1285" y="74" width="20" height="20" rx="4" fill="#9bc7ff" stroke="none" stroke-width="1.7"/>
+<rect x="1310" y="74" width="20" height="20" rx="4" fill="#9bc7ff" stroke="none" stroke-width="1.7"/>
+<path d="M1340 84 C1392 84 1392 117 1437 117" fill="none" stroke="#7098b5" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="1210" y="107" width="20" height="20" rx="4" fill="#d5bafa" stroke="none" stroke-width="1.7"/>
+<rect x="1235" y="107" width="20" height="20" rx="4" fill="#d5bafa" stroke="none" stroke-width="1.7"/>
+<rect x="1260" y="107" width="20" height="20" rx="4" fill="#d5bafa" stroke="none" stroke-width="1.7"/>
+<rect x="1285" y="107" width="20" height="20" rx="4" fill="#d5bafa" stroke="none" stroke-width="1.7"/>
+<rect x="1310" y="107" width="20" height="20" rx="4" fill="#d5bafa" stroke="none" stroke-width="1.7"/>
+<path d="M1340 117 C1392 117 1392 117 1437 117" fill="none" stroke="#7098b5" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="1285" y="140" width="20" height="20" rx="4" fill="#ffc78d" stroke="none" stroke-width="1.7"/>
+<rect x="1310" y="140" width="20" height="20" rx="4" fill="#ffc78d" stroke="none" stroke-width="1.7"/>
+<path d="M1340 150 C1392 150 1392 117 1437 117" fill="none" stroke="#7098b5" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="1235" y="173" width="20" height="20" rx="4" fill="#75e4c6" stroke="none" stroke-width="1.7"/>
+<rect x="1260" y="173" width="20" height="20" rx="4" fill="#75e4c6" stroke="none" stroke-width="1.7"/>
+<rect x="1285" y="173" width="20" height="20" rx="4" fill="#75e4c6" stroke="none" stroke-width="1.7"/>
+<rect x="1310" y="173" width="20" height="20" rx="4" fill="#75e4c6" stroke="none" stroke-width="1.7"/>
+<path d="M1340 183 C1392 183 1392 117 1437 117" fill="none" stroke="#7098b5" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="1440" y="82" width="16" height="70" rx="4" fill="#75e4c6" stroke="none" stroke-width="1.7"/>
+<rect x="1461" y="82" width="16" height="70" rx="4" fill="#9bc7ff" stroke="none" stroke-width="1.7"/>
+<rect x="1482" y="82" width="16" height="70" rx="4" fill="#d5bafa" stroke="none" stroke-width="1.7"/>
+<rect x="1503" y="82" width="16" height="70" rx="4" fill="#ffc78d" stroke="none" stroke-width="1.7"/>
+<rect x="1524" y="82" width="16" height="70" rx="4" fill="#75e4c6" stroke="none" stroke-width="1.7"/>
+</g>
+<g id="local"><title>Local command and library path</title>
+<rect x="60" y="247" width="1480" height="142" rx="16" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<text x="88" y="285" fill="#6542a4" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">LOCAL PATH</text>
+<text x="88" y="324" fill="#122739" font-size="25" font-weight="400" letter-spacing="0" text-anchor="start" font-family="Menlo, Consolas, monospace">vulk</text>
+<text x="88" y="358" fill="#506878" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">One request at a time</text>
+<path d="M344 267V369" fill="none" stroke="#cfdae1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="375" y="288" fill="#122739" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">Chat template + tokenizer</text>
+<text x="375" y="323" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">Encode messages into token IDs.</text>
+<text x="375" y="353" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">Keep the session in this process.</text>
+<path d="M698 318L744 318" fill="none" stroke="#6542a4" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow6542a4)"/>
+<text x="767" y="288" fill="#122739" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">CPU or CUDA generator</text>
+<text x="767" y="323" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">CPU steps through individual tokens.</text>
+<text x="767" y="353" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">CUDA appends chunks and decodes.</text>
+<path d="M1150 318L1195 318" fill="none" stroke="#6542a4" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow6542a4)"/>
+<text x="1217" y="288" fill="#122739" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">Commit and emit</text>
+<text x="1217" y="323" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">Send text to stdout or a caller.</text>
+<text x="1217" y="353" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">Repeat until the request ends.</text>
+</g>
+<g id="startup"><title>Server startup and GPU placement</title>
+<text x="60" y="456" fill="#122739" font-size="36" font-weight="700" letter-spacing="-0.9" text-anchor="start">Server startup</text>
+<text x="1540" y="453" fill="#506878" font-size="18" font-weight="400" letter-spacing="0" text-anchor="end" font-family="Menlo, Consolas, monospace">vulk-server  /  PlacementPlan → Deployment</text>
+<rect x="60" y="487" width="468" height="198" rx="15" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<text x="82" y="522" fill="#1555a1" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">01   /   CONFIGURATION</text>
+<text x="82" y="561" fill="#122739" font-size="26" font-weight="700" letter-spacing="0" text-anchor="start">Validate the checkpoint</text>
+<text x="82" y="598" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Read model config and context limits.</text>
+<text x="82" y="627" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Estimate memory for SafeTensors weights,</text>
+<text x="82" y="656" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">workspace and the key/value cache.</text>
+<path d="M533 584L560 584" fill="none" stroke="#1555a1" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow1555a1)"/>
+<rect x="566" y="487" width="468" height="198" rx="15" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<text x="588" y="522" fill="#1555a1" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">02   /   PLACEMENT</text>
+<text x="588" y="561" fill="#122739" font-size="26" font-weight="700" letter-spacing="0" text-anchor="start">Select a GPU layout</text>
+<text x="588" y="598" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Inspect device memory and connectivity.</text>
+<text x="588" y="627" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Auto prefers full replicas, then tries a</text>
+<text x="588" y="656" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">two-stage split when the model needs it.</text>
+<path d="M1039 584L1066 584" fill="none" stroke="#1555a1" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow1555a1)"/>
+<rect x="1072" y="487" width="468" height="198" rx="15" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<text x="1094" y="522" fill="#1555a1" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">03   /   INITIALIZATION</text>
+<text x="1094" y="561" fill="#122739" font-size="26" font-weight="700" letter-spacing="0" text-anchor="start">Start each replica owner</text>
+<text x="1094" y="598" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Validate the tokenizer and tensor shapes.</text>
+<text x="1094" y="627" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Load weights, allocate caches and capture</text>
+<text x="1094" y="656" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">eligible graphs. Publish the ready client.</text>
+<rect x="60" y="705" width="1480" height="133" rx="16" fill="#10263b" stroke="none" stroke-width="1.7"/>
+<text x="85" y="745" fill="#75e4c6" font-size="24" font-weight="700" letter-spacing="0" text-anchor="start">Single GPU</text>
+<text x="85" y="780" fill="#e5f0fa" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">A single owner drives one</text>
+<text x="85" y="809" fill="#e5f0fa" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">model on one GPU.</text>
+<text x="453" y="745" fill="#75e4c6" font-size="24" font-weight="700" letter-spacing="0" text-anchor="start">Data parallel</text>
+<text x="453" y="780" fill="#e5f0fa" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Route each request to a full replica.</text>
+<text x="453" y="809" fill="#e5f0fa" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Each has a separate queue and cache.</text>
+<text x="936" y="745" fill="#75e4c6" font-size="24" font-weight="700" letter-spacing="0" text-anchor="start">Two-stage pipeline</text>
+<text x="936" y="780" fill="#e5f0fa" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">GPU 0 sends hidden states to GPU 1. Selected rows</text>
+<text x="936" y="809" fill="#e5f0fa" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">return to GPU 0 for output projection and sampling.</text>
+<path d="M422 729V815M905 729V815" fill="none" stroke="#405a6d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g id="architecture"><title>Data flow inside one replica</title>
+<text x="60" y="910" fill="#122739" font-size="36" font-weight="700" letter-spacing="-0.9" text-anchor="start">Inside one serving replica</text>
+<text x="1540" y="907" fill="#506878" font-size="18" font-weight="400" letter-spacing="0" text-anchor="end" font-family="Menlo, Consolas, monospace">src/engine.rs  /  Engine::step runs stages 3–8</text>
+<rect x="60" y="944" width="1480" height="320" rx="18" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<rect x="84" y="968" width="306" height="225" rx="15" fill="#efe9fc" stroke="none" stroke-width="1.7"/>
+<text x="102" y="1009" fill="#6542a4" font-size="22" font-weight="700" letter-spacing="0" text-anchor="start">HTTP or Rust caller</text>
+<rect x="540" y="968" width="392" height="225" rx="15" fill="#e5f0ff" stroke="none" stroke-width="1.7"/>
+<text x="558" y="1009" fill="#1555a1" font-size="22" font-weight="700" letter-spacing="0" text-anchor="start">CPU   /   replica owner</text>
+<rect x="1160" y="968" width="356" height="225" rx="15" fill="#d9f4ec" stroke="none" stroke-width="1.7"/>
+<text x="1178" y="1009" fill="#046a61" font-size="22" font-weight="700" letter-spacing="0" text-anchor="start">GPU   /   CUDA stream</text>
+<path d="M102 1026H372M558 1026H914M1178 1026H1498" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="108" cy="1055" r="4.5" fill="#6542a4"/>
+<text x="123" y="1062" fill="#122739" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">Axum + Tokio or Client</text>
+<circle cx="108" cy="1105" r="4.5" fill="#6542a4"/>
+<text x="123" y="1112" fill="#122739" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">Tokenize a prompt</text>
+<circle cx="108" cy="1155" r="4.5" fill="#6542a4"/>
+<text x="123" y="1162" fill="#122739" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">Receive committed text</text>
+<circle cx="564" cy="1055" r="4.5" fill="#1555a1"/>
+<text x="579" y="1062" fill="#122739" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">Queue and scheduler</text>
+<circle cx="564" cy="1105" r="4.5" fill="#1555a1"/>
+<text x="579" y="1112" fill="#122739" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">Request state and page tables</text>
+<circle cx="564" cy="1155" r="4.5" fill="#1555a1"/>
+<text x="579" y="1162" fill="#122739" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">Check results and commit</text>
+<circle cx="1184" cy="1055" r="4.5" fill="#046a61"/>
+<text x="1199" y="1062" fill="#122739" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">Weights and workspace</text>
+<circle cx="1184" cy="1105" r="4.5" fill="#046a61"/>
+<text x="1199" y="1112" fill="#122739" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">Transformer and KV cache</text>
+<circle cx="1184" cy="1155" r="4.5" fill="#046a61"/>
+<text x="1199" y="1162" fill="#122739" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">Vocabulary head and sampler</text>
+<text x="465.0" y="1042" fill="#6542a4" font-size="17" font-weight="700" letter-spacing="0" text-anchor="middle">Submit</text>
+<path d="M398 1057L531 1057" fill="none" stroke="#6542a4" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow6542a4)"/>
+<path d="M531 1129L398 1129" fill="none" stroke="#6542a4" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow6542a4)"/>
+<text x="465.0" y="1161" fill="#6542a4" font-size="17" font-weight="700" letter-spacing="0" text-anchor="middle">Text</text>
+<text x="1046.0" y="1042" fill="#046a61" font-size="17" font-weight="700" letter-spacing="0" text-anchor="middle">IDs + batch metadata</text>
+<path d="M940 1057L1151 1057" fill="none" stroke="#046a61" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow046a61)"/>
+<path d="M1151 1129L940 1129" fill="none" stroke="#046a61" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow046a61)"/>
+<text x="1046.0" y="1161" fill="#046a61" font-size="17" font-weight="700" letter-spacing="0" text-anchor="middle">IDs + optional scores</text>
+<text x="91" y="1236" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">KV means keys and values. Each layer keeps these vectors for earlier tokens so the next query can reuse them.</text>
+</g>
+<g transform="translate(0 430)">
+<g id="cycle"><title>Serving path and repeated engine step</title>
+<text x="60" y="906" fill="#122739" font-size="36" font-weight="700" letter-spacing="-0.9" text-anchor="start">The serving cycle</text>
+<text x="1540" y="903" fill="#506878" font-size="18" font-weight="400" letter-spacing="0" text-anchor="end" font-family="Menlo, Consolas, monospace">Engine::run  /  one owner thread per replica</text>
+<text x="152" y="956" fill="#506878" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">REQUEST AND EXECUTION FLOW</text>
+<text x="1012" y="956" fill="#506878" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">STATE, LIMITS AND OPTIONAL PATHS</text>
+<path d="M98 1056L98 1208" fill="none" stroke="#506878" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow506878)"/>
+<path d="M98 1270L98 1415" fill="none" stroke="#506878" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow506878)"/>
+<path d="M98 1477L98 1642" fill="none" stroke="#506878" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow506878)"/>
+<path d="M98 1704L98 1913" fill="none" stroke="#506878" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow506878)"/>
+<path d="M98 1975L98 2150" fill="none" stroke="#506878" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow506878)"/>
+<path d="M98 2212L98 2533" fill="none" stroke="#506878" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow506878)"/>
+<path d="M98 2595L98 2761" fill="none" stroke="#506878" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow506878)"/>
+<g id="step-1"><title>Accept and tokenize a request</title>
+<rect x="150" y="981" width="834" height="193" rx="16" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<rect x="150" y="999" width="6" height="157" rx="3" fill="#1555a1" stroke="none" stroke-width="1.7"/>
+<circle cx="98" cy="1026" r="25" fill="#1555a1"/>
+<text x="98" y="1033" fill="#ffffff" font-size="21" font-weight="700" letter-spacing="0" text-anchor="middle">1</text>
+<path d="M123 1026H149" fill="none" stroke="#1555a1" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="182" y="1028" fill="#122739" font-size="27" font-weight="700" letter-spacing="0" text-anchor="start">Accept and tokenize a request</text>
+<text x="182" y="1061" fill="#1555a1" font-size="18" font-weight="400" letter-spacing="0" text-anchor="start" font-family="Menlo, Consolas, monospace">server/mod.rs  ·  api::Input::prepare  ·  Client::submit_text</text>
+<text x="182" y="1097" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">Axum checks configured bearer keys and caps request bodies at 1 MiB.</text>
+<text x="182" y="1126" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">Chat uses the model’s template. Plain requests pass raw text to the tokenizer.</text>
+<text x="182" y="1155" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">Rust callers can submit messages, raw text or token IDs through Client.</text>
+</g>
+<rect x="1012" y="981" width="528" height="193" rx="16" fill="#e5f0ff" stroke="none" stroke-width="1.7"/>
+<text x="1037" y="1021" fill="#1555a1" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">HTTP entry points</text>
+<text x="1037" y="1057" fill="#122739" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start" font-family="Menlo, Consolas, monospace">POST  /v1/chat/completions</text>
+<text x="1037" y="1086" fill="#122739" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start" font-family="Menlo, Consolas, monospace">POST  /v1/completions</text>
+<text x="1037" y="1123" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Set VULK_API_KEY to listen beyond localhost.</text>
+<text x="1037" y="1153" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Use an upstream TLS terminator.</text>
+<g id="step-2"><title>Route to a bounded queue</title>
+<rect x="150" y="1195" width="834" height="186" rx="16" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<rect x="150" y="1213" width="6" height="150" rx="3" fill="#1555a1" stroke="none" stroke-width="1.7"/>
+<circle cx="98" cy="1240" r="25" fill="#1555a1"/>
+<text x="98" y="1247" fill="#ffffff" font-size="21" font-weight="700" letter-spacing="0" text-anchor="middle">2</text>
+<path d="M123 1240H149" fill="none" stroke="#1555a1" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="182" y="1242" fill="#122739" font-size="27" font-weight="700" letter-spacing="0" text-anchor="start">Route to a bounded queue</text>
+<text x="182" y="1275" fill="#1555a1" font-size="18" font-weight="400" letter-spacing="0" text-anchor="start" font-family="Menlo, Consolas, monospace">engine/router.rs  ·  Routes::dispatch  ·  Client::enqueue</text>
+<text x="182" y="1311" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">Validate token and sampling limits. Adaptive routing estimates queue work</text>
+<text x="182" y="1340" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">or wait time across eligible replicas. Round-robin and least-loaded routing</text>
+<text x="182" y="1369" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">are alternatives. A queued request waits for cache space.</text>
+</g>
+<rect x="1012" y="1195" width="528" height="186" rx="16" fill="#e5f0ff" stroke="none" stroke-width="1.7"/>
+<text x="1037" y="1235" fill="#1555a1" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">Default limits per replica</text>
+<text x="1037" y="1269" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">32 active jobs and 128 waiting jobs.</text>
+<text x="1037" y="1297" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">At most 65,536 prompt tokens may wait.</text>
+<text x="1037" y="1325" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">The context holds 4,096 tokens per request.</text>
+<text x="1037" y="1353" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">A full queue returns HTTP 429.</text>
+<g id="step-3"><title>Prepare the next step</title>
+<rect x="150" y="1402" width="834" height="206" rx="16" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<rect x="150" y="1420" width="6" height="170" rx="3" fill="#1555a1" stroke="none" stroke-width="1.7"/>
+<circle cx="98" cy="1447" r="25" fill="#1555a1"/>
+<text x="98" y="1454" fill="#ffffff" font-size="21" font-weight="700" letter-spacing="0" text-anchor="middle">3</text>
+<path d="M123 1447H149" fill="none" stroke="#1555a1" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="182" y="1449" fill="#122739" font-size="27" font-weight="700" letter-spacing="0" text-anchor="start">Prepare the next step</text>
+<text x="182" y="1482" fill="#1555a1" font-size="18" font-weight="400" letter-spacing="0" text-anchor="start" font-family="Menlo, Consolas, monospace">engine/offload.rs  ·  Scheduler::prepare → protect_decodes → admit</text>
+<text x="182" y="1518" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">Settle cache transfers and retire cancelled jobs. Reserve space for ongoing</text>
+<text x="182" y="1547" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">decodes before resuming paused requests or admitting new prompts.</text>
+<text x="182" y="1576" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">If no work remains, the owner sleeps until a request or shutdown wakes it.</text>
+</g>
+<rect x="1012" y="1402" width="528" height="206" rx="16" fill="#fff1dc" stroke="none" stroke-width="1.7"/>
+<text x="1037" y="1442" fill="#94450d" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">When cache space runs low</text>
+<text x="1037" y="1476" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Pause a job and rebuild its history later.</text>
+<text x="1037" y="1504" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Optional offload saves valid cache rows in</text>
+<text x="1037" y="1532" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">host memory for restoration. It defaults to off.</text>
+<text x="1037" y="1560" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Auto weighs copy cost against available time.</text>
+<g id="step-4"><title>Pack token positions into one batch</title>
+<rect x="150" y="1629" width="834" height="250" rx="16" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<rect x="150" y="1647" width="6" height="214" rx="3" fill="#1555a1" stroke="none" stroke-width="1.7"/>
+<circle cx="98" cy="1674" r="25" fill="#1555a1"/>
+<text x="98" y="1681" fill="#ffffff" font-size="21" font-weight="700" letter-spacing="0" text-anchor="middle">4</text>
+<path d="M123 1674H149" fill="none" stroke="#1555a1" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="182" y="1676" fill="#122739" font-size="27" font-weight="700" letter-spacing="0" text-anchor="start">Pack token positions into one batch</text>
+<text x="182" y="1709" fill="#1555a1" font-size="18" font-weight="400" letter-spacing="0" text-anchor="start" font-family="Menlo, Consolas, monospace">engine/scheduler.rs  ·  Scheduler::plan → Job::pack → Batch::push</text>
+<text x="182" y="1745" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">Decode consumes the latest sampled token. Prefill processes a chunk of</text>
+<text x="182" y="1774" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">the prompt. A replay rebuilds lost history. The scheduler prioritizes them</text>
+<text x="182" y="1803" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">in the order below and issues a step ticket for each participating job.</text>
+</g>
+<rect x="182.0" y="1820" width="230.66666666666666" height="40" rx="9" fill="#e5f0ff" stroke="none" stroke-width="1.7"/>
+<text x="297.3333333333333" y="1846.12" fill="#1555a1" font-size="18" font-weight="700" letter-spacing="0" text-anchor="middle">Decode first</text>
+<rect x="449.66666666666663" y="1820" width="230.66666666666666" height="40" rx="9" fill="#e5f0ff" stroke="none" stroke-width="1.7"/>
+<text x="565.0" y="1846.12" fill="#1555a1" font-size="18" font-weight="700" letter-spacing="0" text-anchor="middle">Replay history</text>
+<path d="M418.66666666666663 1840.0L442.66666666666663 1840.0" fill="none" stroke="#1555a1" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow1555a1)"/>
+<rect x="717.3333333333333" y="1820" width="230.66666666666666" height="40" rx="9" fill="#e5f0ff" stroke="none" stroke-width="1.7"/>
+<text x="832.6666666666666" y="1846.12" fill="#1555a1" font-size="18" font-weight="700" letter-spacing="0" text-anchor="middle">Fill with prefill</text>
+<path d="M686.3333333333333 1840.0L710.3333333333333 1840.0" fill="none" stroke="#1555a1" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow1555a1)"/>
+<rect x="1012" y="1629" width="528" height="250" rx="16" fill="#e5f0ff" stroke="none" stroke-width="1.7"/>
+<text x="1037" y="1669" fill="#1555a1" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">Two budgets shape each batch</text>
+<text x="1037" y="1703" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">A step allows up to 256 positions by default.</text>
+<text x="1037" y="1731" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Each prompt contributes up to 128. A time</text>
+<text x="1037" y="1759" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">target can further limit prefill to keep replies</text>
+<text x="1037" y="1787" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">flowing. The batch carries IDs, positions, page</text>
+<text x="1037" y="1815" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">tables, cache write slots and rows to score.</text>
+<g id="step-5"><title>Upload the batch and choose a launch</title>
+<rect x="150" y="1900" width="834" height="216" rx="16" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<rect x="150" y="1918" width="6" height="180" rx="3" fill="#046a61" stroke="none" stroke-width="1.7"/>
+<circle cx="98" cy="1945" r="25" fill="#046a61"/>
+<text x="98" y="1952" fill="#ffffff" font-size="21" font-weight="700" letter-spacing="0" text-anchor="middle">5</text>
+<path d="M123 1945H149" fill="none" stroke="#046a61" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="182" y="1947" fill="#122739" font-size="27" font-weight="700" letter-spacing="0" text-anchor="start">Upload the batch and choose a launch</text>
+<text x="182" y="1980" fill="#046a61" font-size="18" font-weight="400" letter-spacing="0" text-anchor="start" font-family="Menlo, Consolas, monospace">cuda/packed.rs  ·  DeviceBatch::upload  ·  Qwen2::dispatch</text>
+<text x="182" y="2016" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">Refresh token IDs, page mappings and the attention plan. A CUDA graph</text>
+<text x="182" y="2045" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">records a fixed sequence of GPU operations for a compatible batch shape.</text>
+</g>
+<rect x="182" y="2063" width="372" height="33" rx="9" fill="#d9f4ec" stroke="none" stroke-width="1.7"/>
+<text x="368.0" y="2085.62" fill="#046a61" font-size="18" font-weight="700" letter-spacing="0" text-anchor="middle">Graph found   →   Replay</text>
+<rect x="567" y="2063" width="381" height="33" rx="9" fill="#d9f4ec" stroke="none" stroke-width="1.7"/>
+<text x="757.5" y="2085.62" fill="#046a61" font-size="18" font-weight="700" letter-spacing="0" text-anchor="middle">No match   →   Direct launch</text>
+<rect x="1012" y="1900" width="528" height="216" rx="16" fill="#d9f4ec" stroke="none" stroke-width="1.7"/>
+<text x="1037" y="1940" fill="#046a61" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">Resident weights and caches</text>
+<text x="1037" y="1974" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Weights, workspace and layer caches persist.</text>
+<text x="1037" y="2002" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">FP16 is standard. Experimental options include</text>
+<text x="1037" y="2030" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">INT4, INT8 or mixed weights and INT8 cache</text>
+<text x="1037" y="2058" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">modes. Balanced INT8 cache requires FP16</text>
+<text x="1037" y="2086" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">weights and keeps layer zero in FP16.</text>
+<g id="step-6"><title>Run the transformer on every input row</title>
+<rect x="150" y="2137" width="834" height="362" rx="16" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<rect x="150" y="2155" width="6" height="326" rx="3" fill="#046a61" stroke="none" stroke-width="1.7"/>
+<circle cx="98" cy="2182" r="25" fill="#046a61"/>
+<text x="98" y="2189" fill="#ffffff" font-size="21" font-weight="700" letter-spacing="0" text-anchor="middle">6</text>
+<path d="M123 2182H149" fill="none" stroke="#046a61" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="182" y="2184" fill="#122739" font-size="27" font-weight="700" letter-spacing="0" text-anchor="start">Run the transformer on every input row</text>
+<text x="182" y="2217" fill="#046a61" font-size="18" font-weight="400" letter-spacing="0" text-anchor="start" font-family="Menlo, Consolas, monospace">model/qwen2.rs  ·  Qwen2::run_rows → Layer::run → TiedHead::project</text>
+<text x="182" y="2253" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">Look up token embeddings. Pass each hidden vector through every layer.</text>
+</g>
+<rect x="182" y="2280" width="770" height="133" rx="12" fill="#edf9f5" stroke="none" stroke-width="1.7"/>
+<text x="202" y="2310" fill="#046a61" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">REPEAT FOR EACH TRANSFORMER LAYER</text>
+<text x="202" y="2350" fill="#122739" font-size="20" font-weight="700" letter-spacing="0" text-anchor="start">RMSNorm  →  Q, K, V projections  →  Rotary positions  →  KV write</text>
+<text x="202" y="2385" fill="#122739" font-size="19" font-weight="700" letter-spacing="0" text-anchor="start">Causal attention  →  Projection + residual  →  Norm  →  SwiGLU MLP + residual</text>
+<text x="182" y="2450" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">Gather only rows that need predictions. Final normalization and the output</text>
+<text x="182" y="2480" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">projection produce vocabulary scores. Skip this work if no rows need it.</text>
+<rect x="1012" y="2137" width="528" height="362" rx="16" fill="#d9f4ec" stroke="none" stroke-width="1.7"/>
+<text x="1037" y="2177" fill="#046a61" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">How paged attention reads history</text>
+<text x="1037" y="2214" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Each logical page holds 16 token positions.</text>
+<text x="1037" y="2244" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Every layer stores its own keys and values.</text>
+<text x="1037" y="2294" fill="#122739" font-size="19" font-weight="700" letter-spacing="0" text-anchor="start">Logical page</text>
+<rect x="1200" y="2266" width="93" height="40" rx="9" fill="#ffffff" stroke="none" stroke-width="1.7"/>
+<text x="1246.5" y="2292.8" fill="#046a61" font-size="20" font-weight="700" letter-spacing="0" text-anchor="middle">0</text>
+<path d="M1246 2309L1246 2331" fill="none" stroke="#046a61" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow046a61)"/>
+<rect x="1306" y="2266" width="93" height="40" rx="9" fill="#ffffff" stroke="none" stroke-width="1.7"/>
+<text x="1352.5" y="2292.8" fill="#046a61" font-size="20" font-weight="700" letter-spacing="0" text-anchor="middle">1</text>
+<path d="M1352 2309L1352 2331" fill="none" stroke="#046a61" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow046a61)"/>
+<rect x="1412" y="2266" width="93" height="40" rx="9" fill="#046a61" stroke="none" stroke-width="1.7"/>
+<text x="1458.5" y="2292.8" fill="#ffffff" font-size="20" font-weight="700" letter-spacing="0" text-anchor="middle">2</text>
+<path d="M1458 2309L1458 2331" fill="none" stroke="#046a61" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow046a61)"/>
+<text x="1037" y="2364" fill="#122739" font-size="19" font-weight="700" letter-spacing="0" text-anchor="start">GPU page</text>
+<rect x="1200" y="2336" width="93" height="40" rx="9" fill="#ffffff" stroke="none" stroke-width="1.7"/>
+<text x="1246.5" y="2362.8" fill="#046a61" font-size="20" font-weight="700" letter-spacing="0" text-anchor="middle">7</text>
+<rect x="1306" y="2336" width="93" height="40" rx="9" fill="#ffffff" stroke="none" stroke-width="1.7"/>
+<text x="1352.5" y="2362.8" fill="#046a61" font-size="20" font-weight="700" letter-spacing="0" text-anchor="middle">2</text>
+<rect x="1412" y="2336" width="93" height="40" rx="9" fill="#046a61" stroke="none" stroke-width="1.7"/>
+<text x="1458.5" y="2362.8" fill="#ffffff" font-size="20" font-weight="700" letter-spacing="0" text-anchor="middle">11</text>
+<text x="1037" y="2414" fill="#046a61" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start" font-family="Menlo, Consolas, monospace">Position 35  →  page 2, offset 3</text>
+<text x="1037" y="2445" fill="#046a61" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start" font-family="Menlo, Consolas, monospace">GPU slot = 11 × 16 + 3 = 179</text>
+<text x="1037" y="2480" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Each query reads only its own causal history.</text>
+<g id="step-7"><title>Sample on the GPU and read back results</title>
+<rect x="150" y="2520" width="834" height="207" rx="16" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<rect x="150" y="2538" width="6" height="171" rx="3" fill="#046a61" stroke="none" stroke-width="1.7"/>
+<circle cx="98" cy="2565" r="25" fill="#046a61"/>
+<text x="98" y="2572" fill="#ffffff" font-size="21" font-weight="700" letter-spacing="0" text-anchor="middle">7</text>
+<path d="M123 2565H149" fill="none" stroke="#046a61" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="182" y="2567" fill="#122739" font-size="27" font-weight="700" letter-spacing="0" text-anchor="start">Sample on the GPU and read back results</text>
+<text x="182" y="2600" fill="#046a61" font-size="18" font-weight="400" letter-spacing="0" text-anchor="start" font-family="Menlo, Consolas, monospace">cuda/distribution.rs  ·  Sampler::enqueue → Readback::wait</text>
+<text x="182" y="2636" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">Apply token masks, penalties and sampling settings. Choose the highest</text>
+<text x="182" y="2665" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">score or sample with temperature, top-k and top-p. Return IDs and optional</text>
+<text x="182" y="2694" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">log probabilities. Keep pages pinned until all GPU work finishes.</text>
+</g>
+<rect x="1012" y="2520" width="528" height="207" rx="16" fill="#d9f4ec" stroke="none" stroke-width="1.7"/>
+<text x="1037" y="2560" fill="#046a61" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">Overlap without guessing tokens</text>
+<text x="1037" y="2594" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">During readback the CPU can prepare the</text>
+<text x="1037" y="2622" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">next batch’s metadata. Reuse it only if job IDs,</text>
+<text x="1037" y="2650" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">positions and page generations still match.</text>
+<text x="1037" y="2678" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Fill in token IDs after sampling finishes.</text>
+<g id="step-8"><title>Commit first, then publish text</title>
+<rect x="150" y="2748" width="834" height="199" rx="16" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<rect x="150" y="2766" width="6" height="163" rx="3" fill="#6542a4" stroke="none" stroke-width="1.7"/>
+<circle cx="98" cy="2793" r="25" fill="#6542a4"/>
+<text x="98" y="2800" fill="#ffffff" font-size="21" font-weight="700" letter-spacing="0" text-anchor="middle">8</text>
+<path d="M123 2793H149" fill="none" stroke="#6542a4" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="182" y="2795" fill="#122739" font-size="27" font-weight="700" letter-spacing="0" text-anchor="start">Commit first, then publish text</text>
+<text x="182" y="2828" fill="#6542a4" font-size="18" font-weight="400" letter-spacing="0" text-anchor="start" font-family="Menlo, Consolas, monospace">engine/scheduler.rs  ·  Scheduler::commit → Request::commit</text>
+<text x="182" y="2864" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">Decode valid IDs into text and hold back possible stop-string prefixes.</text>
+<text x="182" y="2893" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">Check cancellation and output capacity. Only a matching step ticket can</text>
+<text x="182" y="2922" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">advance the cache and release text. The latest token is the next input.</text>
+</g>
+<rect x="1012" y="2748" width="528" height="199" rx="16" fill="#efe9fc" stroke="none" stroke-width="1.7"/>
+<text x="1037" y="2788" fill="#6542a4" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">Optional speculative decoding</text>
+<text x="1037" y="2822" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">History or a draft model proposes tokens.</text>
+<text x="1037" y="2850" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">The target verifies them in one pass. Keep</text>
+<text x="1037" y="2878" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">accepted tokens and any correction or bonus.</text>
+<text x="1037" y="2906" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Trim unused pages. This mode defaults to off.</text>
+<path d="M98 2823L98 2991" fill="none" stroke="#6542a4" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow6542a4)"/>
+<path d="M98 2992L132 3026L98 3060L64 3026Z" fill="none" stroke="#6542a4" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="98" y="3034" fill="#6542a4" font-size="24" font-weight="700" letter-spacing="0" text-anchor="middle">?</text>
+<path d="M64 3026H44 Q22 3026 22 3004V1469 Q22 1447 44 1447H65" fill="none" stroke="#6542a4" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow6542a4)"/>
+<g transform="translate(23 2235) rotate(-90)">
+<rect x="-183" y="-18" width="366" height="36" rx="10" fill="#efe9fc" stroke="none" stroke-width="1.7"/>
+<text x="0" y="6" fill="#6542a4" font-size="17" font-weight="700" letter-spacing="0" text-anchor="middle">MORE WORK   /   NEXT ENGINE STEP</text>
+</g>
+<path d="M135 3026L172 3026" fill="none" stroke="#6542a4" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow6542a4)"/>
+<rect x="178" y="2973" width="806" height="153" rx="16" fill="#efe9fc" stroke="none" stroke-width="1.7"/>
+<text x="202" y="3013" fill="#6542a4" font-size="25" font-weight="700" letter-spacing="0" text-anchor="start">Finished? Release the request’s pages</text>
+<text x="202" y="3051" fill="#2d4656" font-size="20.5" font-weight="400" letter-spacing="0" text-anchor="start">An end token, stop string or length limit completes the request. Return the</text>
+<text x="202" y="3081" fill="#2d4656" font-size="20.5" font-weight="400" letter-spacing="0" text-anchor="start">final result. Cancellation also releases ownership. A complete prompt page</text>
+<text x="202" y="3111" fill="#2d4656" font-size="20.5" font-weight="400" letter-spacing="0" text-anchor="start">in a trusted scope may stay cached for another request.</text>
+<rect x="1012" y="2973" width="528" height="153" rx="16" fill="#efe9fc" stroke="none" stroke-width="1.7"/>
+<text x="1037" y="3013" fill="#6542a4" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">How the reply reaches the caller</text>
+<text x="1037" y="3047" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Rust clients receive text and a final result.</text>
+<text x="1037" y="3075" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">HTTP returns JSON or streams server-sent</text>
+<text x="1037" y="3103" fill="#2d4656" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">events, ending a successful stream with [DONE].</text>
+</g>
+<g id="worked-example"><title>Five engine steps with two requests</title>
+<text x="60" y="3199" fill="#122739" font-size="36" font-weight="700" letter-spacing="-0.9" text-anchor="start">Two requests share one GPU</text>
+<text x="1540" y="3196" fill="#506878" font-size="18" font-weight="400" letter-spacing="0" text-anchor="end" font-family="Menlo, Consolas, monospace">Worked example  /  no speculation or prefix reuse</text>
+<text x="60" y="3243" fill="#2d4656" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">A has a 16-token prompt. B arrives one step later with 131 tokens. Each segment shows a row count. Subscripts count each reply’s tokens.</text>
+<rect x="60" y="3276" width="1480" height="390" rx="18" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<text x="88" y="3318" fill="#506878" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">STEP</text>
+<text x="205" y="3318" fill="#506878" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">PACKED INPUTS</text>
+<text x="770" y="3318" fill="#506878" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">ROWS</text>
+<text x="951" y="3318" fill="#506878" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">SCORED INDICES</text>
+<text x="1268" y="3318" fill="#506878" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">NEW TOKENS</text>
+<path d="M84 3338H1514" fill="none" stroke="#cfdae1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="90" y="3380" fill="#122739" font-size="21" font-weight="700" letter-spacing="0" text-anchor="start">01</text>
+<rect x="205" y="3351" width="220" height="41" rx="9" fill="#1555a1" stroke="none" stroke-width="1.7"/>
+<text x="315.0" y="3377.96" fill="#ffffff" font-size="19" font-weight="700" letter-spacing="0" text-anchor="middle">A   prefill  16</text>
+<text x="775" y="3380" fill="#122739" font-size="22" font-weight="700" letter-spacing="0" text-anchor="start">16</text>
+<text x="952" y="3380" fill="#122739" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start" font-family="Menlo, Consolas, monospace">[15]</text>
+<text x="1268" y="3378" fill="#1555a1" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">A</text>
+<text x="1286" y="3385" fill="#1555a1" font-size="16" font-weight="700" letter-spacing="0" text-anchor="start">1</text>
+<rect x="72" y="3407" width="1456" height="55" rx="8" fill="#fef3de" stroke="none" stroke-width="1.7"/>
+<text x="90" y="3442" fill="#122739" font-size="21" font-weight="700" letter-spacing="0" text-anchor="start">02</text>
+<rect x="205" y="3413" width="184" height="41" rx="9" fill="#1555a1" stroke="none" stroke-width="1.7"/>
+<text x="297.0" y="3439.96" fill="#ffffff" font-size="19" font-weight="700" letter-spacing="0" text-anchor="middle">A   decode  1</text>
+<rect x="398" y="3413" width="254" height="41" rx="9" fill="#046a61" stroke="none" stroke-width="1.7"/>
+<text x="525.0" y="3439.96" fill="#ffffff" font-size="19" font-weight="700" letter-spacing="0" text-anchor="middle">B   prefill  128</text>
+<text x="775" y="3442" fill="#122739" font-size="22" font-weight="700" letter-spacing="0" text-anchor="start">129</text>
+<text x="952" y="3442" fill="#122739" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start" font-family="Menlo, Consolas, monospace">[0]</text>
+<text x="1268" y="3440" fill="#1555a1" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">A</text>
+<text x="1286" y="3447" fill="#1555a1" font-size="16" font-weight="700" letter-spacing="0" text-anchor="start">2</text>
+<text x="90" y="3504" fill="#122739" font-size="21" font-weight="700" letter-spacing="0" text-anchor="start">03</text>
+<rect x="205" y="3475" width="184" height="41" rx="9" fill="#1555a1" stroke="none" stroke-width="1.7"/>
+<text x="297.0" y="3501.96" fill="#ffffff" font-size="19" font-weight="700" letter-spacing="0" text-anchor="middle">A   decode  1</text>
+<rect x="398" y="3475" width="220" height="41" rx="9" fill="#046a61" stroke="none" stroke-width="1.7"/>
+<text x="508.0" y="3501.96" fill="#ffffff" font-size="19" font-weight="700" letter-spacing="0" text-anchor="middle">B   prefill  3</text>
+<text x="775" y="3504" fill="#122739" font-size="22" font-weight="700" letter-spacing="0" text-anchor="start">4</text>
+<text x="952" y="3504" fill="#122739" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start" font-family="Menlo, Consolas, monospace">[0, 3]</text>
+<text x="1268" y="3502" fill="#1555a1" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">A</text>
+<text x="1286" y="3509" fill="#1555a1" font-size="16" font-weight="700" letter-spacing="0" text-anchor="start">3</text>
+<text x="1342" y="3502" fill="#046a61" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">B</text>
+<text x="1360" y="3509" fill="#046a61" font-size="16" font-weight="700" letter-spacing="0" text-anchor="start">1</text>
+<text x="90" y="3566" fill="#122739" font-size="21" font-weight="700" letter-spacing="0" text-anchor="start">04</text>
+<rect x="205" y="3537" width="184" height="41" rx="9" fill="#046a61" stroke="none" stroke-width="1.7"/>
+<text x="297.0" y="3563.96" fill="#ffffff" font-size="19" font-weight="700" letter-spacing="0" text-anchor="middle">B   decode  1</text>
+<rect x="398" y="3537" width="184" height="41" rx="9" fill="#1555a1" stroke="none" stroke-width="1.7"/>
+<text x="490.0" y="3563.96" fill="#ffffff" font-size="19" font-weight="700" letter-spacing="0" text-anchor="middle">A   decode  1</text>
+<text x="775" y="3566" fill="#122739" font-size="22" font-weight="700" letter-spacing="0" text-anchor="start">2</text>
+<text x="952" y="3566" fill="#122739" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start" font-family="Menlo, Consolas, monospace">[0, 1]</text>
+<text x="1268" y="3564" fill="#046a61" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">B</text>
+<text x="1286" y="3571" fill="#046a61" font-size="16" font-weight="700" letter-spacing="0" text-anchor="start">2</text>
+<text x="1342" y="3564" fill="#1555a1" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">A</text>
+<text x="1360" y="3571" fill="#1555a1" font-size="16" font-weight="700" letter-spacing="0" text-anchor="start">4</text>
+<text x="90" y="3628" fill="#122739" font-size="21" font-weight="700" letter-spacing="0" text-anchor="start">05</text>
+<rect x="205" y="3599" width="184" height="41" rx="9" fill="#046a61" stroke="none" stroke-width="1.7"/>
+<text x="297.0" y="3625.96" fill="#ffffff" font-size="19" font-weight="700" letter-spacing="0" text-anchor="middle">B   decode  1</text>
+<text x="775" y="3628" fill="#122739" font-size="22" font-weight="700" letter-spacing="0" text-anchor="start">1</text>
+<text x="952" y="3628" fill="#122739" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start" font-family="Menlo, Consolas, monospace">[0]</text>
+<text x="1268" y="3626" fill="#046a61" font-size="23" font-weight="700" letter-spacing="0" text-anchor="start">B</text>
+<text x="1286" y="3633" fill="#046a61" font-size="16" font-weight="700" letter-spacing="0" text-anchor="start">3</text>
+<rect x="60" y="3681" width="1480" height="123" rx="15" fill="#10263b" stroke="none" stroke-width="1.7"/>
+<text x="87" y="3727" fill="#75e4c6" font-size="26" font-weight="700" letter-spacing="0" text-anchor="start">129 rows in, one token out</text>
+<text x="87" y="3766" fill="#ffffff" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">Step 02  /  zero-based row indices</text>
+<text x="580" y="3724" fill="#edf6fc" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">A’s last token occupies row 0. B fills rows 1–128 and has three prompt tokens left.</text>
+<text x="580" y="3753" fill="#edf6fc" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">Only row 0 needs a prediction. A’s new token enters the cache on the following step,</text>
+<text x="580" y="3782" fill="#edf6fc" font-size="20" font-weight="400" letter-spacing="0" text-anchor="start">when the model consumes it. A ends after four tokens and B after three.</text>
+</g>
+<g id="options"><title>Implementation choices and operational boundaries</title>
+<text x="60" y="3879" fill="#122739" font-size="36" font-weight="700" letter-spacing="-0.9" text-anchor="start">Execution details and safeguards</text>
+<text x="1540" y="3876" fill="#506878" font-size="18" font-weight="400" letter-spacing="0" text-anchor="end" font-family="Menlo, Consolas, monospace">Source snapshot  /  219a0efe + local edits</text>
+<rect x="60" y="3913" width="476" height="211" rx="13" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<text x="82" y="3947" fill="#1555a1" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">MEMORY</text>
+<text x="82" y="3986" fill="#122739" font-size="24" font-weight="700" letter-spacing="0" text-anchor="start">Shared prefixes</text>
+<text x="82" y="4024" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">Only an explicit trusted Rust scope enables</text>
+<text x="82" y="4051" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">cross-request reuse. Full prompt pages can</text>
+<text x="82" y="4078" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">be shared. The model still executes the last</text>
+<text x="82" y="4105" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">prompt token to obtain its prediction.</text>
+<rect x="562" y="3913" width="476" height="211" rx="13" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<text x="584" y="3947" fill="#046a61" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">CUDA</text>
+<text x="584" y="3986" fill="#122739" font-size="24" font-weight="700" letter-spacing="0" text-anchor="start">Kernel selection</text>
+<text x="584" y="4024" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">cuBLAS handles dense products. NVRTC</text>
+<text x="584" y="4051" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">compiles embedded kernels. Eligible prefill</text>
+<text x="584" y="4078" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">tiles reuse keys and values. Small, long-context</text>
+<text x="584" y="4105" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">decodes can split attention into eight parts.</text>
+<rect x="1064" y="3913" width="476" height="211" rx="13" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<text x="1086" y="3947" fill="#6542a4" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">TWO GPUS</text>
+<text x="1086" y="3986" fill="#122739" font-size="24" font-weight="700" letter-spacing="0" text-anchor="start">Stage transfers</text>
+<text x="1086" y="4024" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">Each stage owns its layers and their cache.</text>
+<text x="1086" y="4051" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">Links use peer copies, pinned host memory</text>
+<text x="1086" y="4078" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">or optional NCCL. Eligible prefill work can</text>
+<text x="1086" y="4105" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">overlap across two microbatches.</text>
+<rect x="60" y="4142" width="476" height="211" rx="13" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<text x="82" y="4176" fill="#94450d" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">FAILURES</text>
+<text x="82" y="4215" fill="#122739" font-size="24" font-weight="700" letter-spacing="0" text-anchor="start">Isolate stalled work</text>
+<text x="82" y="4253" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">A dropped reply cancels its job. A full output</text>
+<text x="82" y="4280" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">channel fails that request. An execution error</text>
+<text x="82" y="4307" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">stops the affected scheduler and drains GPU</text>
+<text x="82" y="4334" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">work before buffers are released.</text>
+<rect x="562" y="4142" width="476" height="211" rx="13" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<text x="584" y="4176" fill="#1555a1" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">OBSERVABILITY</text>
+<text x="584" y="4215" fill="#122739" font-size="24" font-weight="700" letter-spacing="0" text-anchor="start">Health and performance</text>
+<text x="584" y="4253" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">GET /health checks liveness. /ready checks</text>
+<text x="584" y="4280" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">worker availability. /v1/models identifies the</text>
+<text x="584" y="4307" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">model. /metrics exposes queue, token, cache</text>
+<text x="584" y="4334" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">and latency measurements for Prometheus.</text>
+<rect x="1064" y="4142" width="476" height="211" rx="13" fill="#ffffff" stroke="#cfdae1" stroke-width="1.7"/>
+<text x="1086" y="4176" fill="#6542a4" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">SHUTDOWN</text>
+<text x="1086" y="4215" fill="#122739" font-size="24" font-weight="700" letter-spacing="0" text-anchor="start">Drain accepted requests</text>
+<text x="1086" y="4253" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">On a shutdown signal, close admission and</text>
+<text x="1086" y="4280" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">drain accepted work. The HTTP server aborts</text>
+<text x="1086" y="4307" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">work if the 30-second drain deadline expires.</text>
+<text x="1086" y="4334" fill="#2d4656" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">The deployment joins its worker threads.</text>
+<rect x="0" y="4383" width="1600" height="144" rx="0" fill="#10263b" stroke="none" stroke-width="1.7"/>
+<text x="60" y="4426" fill="#75e4c6" font-size="17" font-weight="700" letter-spacing="1.6" text-anchor="start">OUTSIDE THE LIVE REQUEST PATH</text>
+<text x="60" y="4467" fill="#ffffff" font-size="21" font-weight="400" letter-spacing="0" text-anchor="start">tools/reference builds independent fixtures and calibrates quantized weights. tools/bench measures throughput, latency and quality.</text>
+<text x="60" y="4504" fill="#b9d0e2" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start">This map describes the implemented runtime. The example is illustrative. Experimental precision modes can affect output quality.</text>
+</g>
+</g></svg>

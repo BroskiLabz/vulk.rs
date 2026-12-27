@@ -24,7 +24,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def split_documents(data, *, confirmation=False):
+def split_documents(data, *, confirmation=False, extended=False):
     def articles(source, minimum):
         text = archive.read(f"wikitext-2-raw/wiki.{source}.raw").decode()
         # Top-level headings have a blank line after them, unlike equations.
@@ -50,10 +50,31 @@ def split_documents(data, *, confirmation=False):
         splits["confirmation"] = validation[20:30]
         if len(splits["confirmation"]) != 10:
             raise ValueError("incomplete confirmation sample")
+    if extended:
+        splits["extended"] = validation[30:]
     titles = [doc.split("\n", 1)[0] for group in splits.values() for doc in group]
     if len(set(titles)) != len(titles):
         raise ValueError("overlapping WikiText-2 documents")
     return splits
+
+
+def extended_sequences(directory, tokenizer):
+    """Reserve disjoint validation articles beyond dev and confirmation."""
+    data = verify((directory / ARCHIVE).read_bytes())
+    articles = iter(split_documents(data, extended=True)["extended"])
+    windows = []
+    for start in (8192, 16384):
+        # A scored step needs the label immediately after the input position.
+        length = start + 128 + 1
+        ids = []
+        for text in articles:
+            ids.extend(tokenizer.encode(text, add_special_tokens=False))
+            if len(ids) >= length:
+                break
+        if len(ids) < length:
+            raise ValueError("not enough disjoint validation tokens")
+        windows.append(ids[:length])
+    return windows
 
 
 def verify(data):

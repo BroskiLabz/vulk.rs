@@ -164,7 +164,7 @@ impl Cuda {
                 .launch(LaunchConfig::for_num_elems(threads))?;
         }
         path.1.layer(self, "dequantization")?;
-        self.gemm_into(&self.packed_blas, x, &expanded, width, out)
+        self.gemm_into(&self.packed_blas, x, &expanded, width, out, false)
     }
 }
 

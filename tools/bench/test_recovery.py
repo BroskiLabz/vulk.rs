@@ -1,0 +1,237 @@
+import pytest
+from recovery import interval, orders, validate
+
+
+def records():
+    for pair, order in enumerate(orders(921)):
+        for i, build in enumerate(order):
+            yield {
+                "device": "T4",
+                "started_ns": 3 * pair + i,
+                "finished_ns": 3 * pair + i + 1,
+                "pair": pair,
+                "build": build,
+                "binary": build,
+                "prompts": [str(pair % 4)],
+                "command": [build],
+            }
+
+
+def test_orders_balance_per_block_and_prompt():
+    runs = list(records())
+    validate(runs, 921)
+    assert orders(921) == orders(921)
+    for a, b in zip(orders(921)[:4], orders(921)[4:], strict=True):
+        assert a == b[::-1]
+    assert interval([1.1] * 8, [True, False] * 4) == (1.1, 1.1)
+
+
+def test_confirmation_block_cannot_replace_full_release():
+    runs = list(records())
+    validate(runs[:12], 921, confirm=True)
+    with pytest.raises(ValueError):
+        validate(runs[:12], 921)
+    with pytest.raises(ValueError):
+        validate(runs, 921, confirm=True)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "missing",
+        "duplicate",
+        "reversed",
+        "prompts",
+        "binary",
+        "command",
+        "device",
+        "time",
+        "overlap",
+        "flags",
+        "same",
+    ],
+)
+def test_reject_unpaired_or_changed_invocations(bad):
+    runs = list(records())
+    if bad == "missing":
+        runs.pop()
+    elif bad == "duplicate":
+        runs.append(runs[0])
+    elif bad == "reversed":
+        runs[:3] = runs[:3][::-1]
+    elif bad == "time":
+        runs[-1]["started_ns"] = 0
+    elif bad == "overlap":
+        runs[0]["finished_ns"] += 1
+    elif bad == "flags":
+        for r in runs:
+            if r["build"] == "run":
+                r["command"].append("--profile")
+    elif bad == "same":
+        for r in runs:
+            r["binary"] = "base"
+    else:
+        runs[-1][bad] = "different"
+    with pytest.raises(ValueError):
+        validate(runs, 921)
+
+
+def test_archived_context_targets_and_response_drift():
+    import json
+    from pathlib import Path
+
+    from recovery import target_rows
+
+    archive = Path(__file__).resolve().parents[2] / "docs/phase-9.2/after-ctx.jsonl"
+    by_model = {}
+    for line in archive.read_text().splitlines():
+        r = json.loads(line)
+        if r["mode"] == "normal" and r["clients"] == 1 and r["input"] in (2048, 3968):
+            by_model.setdefault(r["model"], []).append(r)
+    assert set(by_model) == {"0.5B", "3B"}
+    for model, data in by_model.items():
+        runs = [{"build": b, "context": data} for b in ("base", "run")]
+        rows = list(target_rows(runs, model))
+        assert [r["first_pass"] for r in rows] == [model == "0.5B", False]
+        assert [r["stream_pass"] for r in rows] == [model == "0.5B"] * 2
+        runs[1]["context"] = json.loads(json.dumps(data))
+        runs[1]["context"][0]["rows"][0]["sha256"] = "ff" * 32
+        with pytest.raises(ValueError, match="response"):
+            list(target_rows(runs, model))
+
+
+def test_attention_total_across_profile_versions():
+    import json
+    from pathlib import Path
+
+    from context_summary import summarize
+
+    archive = Path(__file__).resolve().parents[2] / "docs/phase-9.2/after-ctx.jsonl"
+    rows = [json.loads(line) for line in archive.read_text().splitlines()]
+    samples = [
+        r
+        for r in rows
+        if r["mode"] == "events"
+        and r["model"] == "3B"
+        and r["clients"] == 1
+        and r["input"] == 2048
+    ]
+    before = summarize(samples)
+    for r in samples:
+        r["metrics"]["device_attention_seconds"] -= 0.01
+        r["metrics"]["device_kv_scan_seconds"] = 0.01
+    assert summarize(samples)["attention_ms"] == pytest.approx(before["attention_ms"])
+
+
+@pytest.mark.parametrize(
+    ("phase", "checks"),
+    [
+        ("9.2.1", [(None, "", 2), ("single", "confirm-", 2)]),
+        (
+            "9.2.2",
+            [
+                (None, "", 4),
+                ("single", "confirm-single-", 4),
+                ("multi", "confirm-multi-", 0),
+            ],
+        ),
+    ],
+)
+def test_release_and_confirmation_reproduce_archived_tables(tmp_path, phase, checks):
+    from contextlib import nullcontext
+    from pathlib import Path
+    from zipfile import ZipFile
+
+    from recovery import reduce
+
+    archive = Path(__file__).resolve().parents[2] / "docs" / f"phase-{phase}"
+    expected = 96 + 12 * (len(checks) - 1)
+    with ZipFile(archive / "runs.zip") as z:
+        assert len(z.namelist()) == len(set(z.namelist())) == expected
+        z.extractall(tmp_path)
+    # A failed performance gate must still emit the complete comparison.
+    for confirm, prefix, misses in checks:
+        root = tmp_path / f"confirm-{confirm}" if confirm else tmp_path
+        models = ["3B"] if confirm else ["0.5B", "3B"]
+        outcome = (
+            pytest.raises(SystemExit, match=f"^{misses} profiles need review")
+            if misses
+            else nullcontext()
+        )
+        with outcome:
+            reduce(root, 921, models, confirm)
+        tables = ["comparisons.csv"]
+        if confirm != "multi":
+            tables.append("targets.csv")
+        if confirm != "single":
+            tables.append("arrivals.csv")
+        for name in tables:
+            assert (root / name).read_text() == (archive / (prefix + name)).read_text()
+
+
+def test_mixed_timing_tracks_each_request_and_its_worst_gap():
+    from recovery import arrival_rows
+
+    rows = [
+        {
+            "prompt": length,
+            "first": 0.1,
+            "arrival_ms": 10 * i,
+            "reason": "length",
+            "output": 32,
+            "events": 32,
+            "gaps_ms": [1] * 30 + [i + 2],
+        }
+        for i, length in enumerate([768] + [128] * 7)
+    ]
+    samples = [{"rows": rows, "trial": i, "prompt_hash": str(i)} for i in range(3)]
+    run = {"build": "run", "pair": 0, "mixed": samples}
+    result = list(arrival_rows([run], "3B"))
+    assert len(result) == 24
+    assert result[-1]["max_gap_ms"] == 9 and result[-1]["p95_gap_ms"] == 1
+    assert result[-1]["offset_ms"] == 70
+    samples.pop()
+    with pytest.raises(AssertionError):
+        list(arrival_rows([run], "3B"))
+
+
+def test_paired_ratios_use_median_burst_and_both_orders():
+    from recovery import compare_pairs
+
+    runs = []
+    for run in records():
+        if run["build"] == "llama":
+            continue
+        run.update(ready=1, baseline=0, model="3B")
+        row = {
+            "prompt": 128,
+            "output": 128,
+            "reason": "length",
+            "total": 0.4,
+            "first": 0.1,
+            "last": 0.3,
+            "events": 128,
+            "gaps_ms": [1.5] * 127,
+        }
+        # A slow first burst should hurt aggregate throughput only.
+        spans = [100, 1, 1] if run["build"] == "run" else [2, 2, 2]
+        run["single"] = [
+            {
+                "input": 128,
+                "output": 128,
+                "clients": 1,
+                "case": 0,
+                "cpu_s": 1,
+                "seconds": sum(spans),
+                "energy_j": 10,
+                "samples": [[0, 1, 1, 1000, 60, 80]],
+                "runs": [[dt, [row]] for dt in spans],
+            }
+        ]
+        runs.append(run)
+    out = compare_pairs(runs, "single", 0, "base")
+    assert out["ratio"] == out["reference_first"] == out["candidate_first"] == 2
+    assert out["aggregate_ratio"] < 1
+    confirmation = compare_pairs(runs[:8], "single", 0, "base")
+    assert confirmation["block_1"] == 2
+    assert confirmation["block_2"] is None

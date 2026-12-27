@@ -101,6 +101,7 @@ pub struct Versions {
 
 pub struct Cuda {
     capture_owner: std::sync::Mutex<()>,
+    t4: bool,
     blas: CudaBlas,
     packed_blas: CudaBlas,
     stream: Arc<CudaStream>,
@@ -231,6 +232,7 @@ impl Cuda {
         let module = context.load_module(ptx)?;
         Ok(Self {
             capture_owner: Default::default(),
+            t4: context.name()? == "Tesla T4",
             worker: Default::default(),
             stream,
             blas,
@@ -346,7 +348,17 @@ impl Cuda {
         width: usize,
         out: CudaViewMut<'_, f16>,
     ) -> Result<(), CudaError> {
-        self.gemm_into(&self.blas, x, w, width, out)
+        self.gemm_into(&self.blas, x, w, width, out, false)
+    }
+
+    pub(crate) fn prefill_linear_into(
+        &self,
+        x: CudaView<'_, f16>,
+        w: &CudaSlice<f16>,
+        width: usize,
+        out: CudaViewMut<'_, f16>,
+    ) -> Result<(), CudaError> {
+        self.gemm_into(&self.blas, x, w, width, out, true)
     }
 
     fn gemm_into(
@@ -356,6 +368,7 @@ impl Cuda {
         w: &impl driver::DevicePtr<f16>,
         width: usize,
         mut out: CudaViewMut<'_, f16>,
+        tiled: bool,
     ) -> Result<(), CudaError> {
         let cfg = self.projection(&x, w, width)?;
         if out.len() != cfg.m as usize * cfg.n as usize || !Arc::ptr_eq(out.stream(), &self.stream)
@@ -363,6 +376,51 @@ impl Cuda {
             return Err(CudaError::Layout);
         }
         self.stream.context().bind_to_thread()?;
+        if tiled
+            && self.t4
+            && let Some(algo) = attention::mlp_algorithm(cfg.n, cfg.k, cfg.m)
+        {
+            use cublas::sys::{
+                cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED, cudaDataType_t::CUDA_R_16F,
+            };
+            use driver::{DevicePtr, DevicePtrMut};
+            let result = {
+                let (a, _a) = w.device_ptr(&self.stream);
+                let (b, _b) = x.device_ptr(&self.stream);
+                let (c, _c) = out.device_ptr_mut(&self.stream);
+                // SAFETY: projection verified strides, dimensions and stream ownership.
+                // The handle uses host scalars. Keep all three stream guards alive.
+                unsafe {
+                    cublas::result::gemm_ex(
+                        *blas.handle(),
+                        cfg.transa,
+                        cfg.transb,
+                        cfg.m,
+                        cfg.n,
+                        cfg.k,
+                        (&1f32 as *const f32).cast(),
+                        a as _,
+                        CUDA_R_16F,
+                        cfg.lda,
+                        b as _,
+                        CUDA_R_16F,
+                        cfg.ldb,
+                        (&0f32 as *const f32).cast(),
+                        c as _,
+                        CUDA_R_16F,
+                        cfg.ldc,
+                        CUBLAS_COMPUTE_32F,
+                        algo,
+                    )
+                }
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(cublas::result::CublasError(CUBLAS_STATUS_NOT_SUPPORTED)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         // SAFETY: extents were checked above, output is disjoint and all use the handle's stream.
         unsafe { blas.gemm(cfg, w, &x, &mut out)? };
         Ok(())

@@ -61,17 +61,22 @@ fn phase9_pressure() -> Result<()> {
     };
     for kv in [KvPrecision::Fp16, KvPrecision::Int8] {
         let mut expected = None;
-        for policy in [
-            OffloadPolicy::Off,
-            OffloadPolicy::Always,
-            OffloadPolicy::Auto,
+        for (pages, policy) in [
+            (68, OffloadPolicy::Off),
+            (64, OffloadPolicy::Off),
+            (64, OffloadPolicy::Always),
+            (64, OffloadPolicy::Auto),
         ] {
+            let cfg = EngineConfig {
+                pages: Some(pages),
+                ..cfg
+            };
             let mut options = pressure_options(kv, policy);
             options.overlap = policy != OffloadPolicy::Always;
             let mut engine = Engine::load_with(&gpu, &dir, cfg, options)?;
-            let memory = KvFootprint::new(&config, kv, config.layers(), 64)?;
+            let memory = KvFootprint::new(&config, kv, config.layers(), pages as usize)?;
             let m = engine.metrics().kv;
-            assert_eq!(m.page_bytes * 64, memory.bytes());
+            assert_eq!(m.page_bytes * pages as usize, memory.bytes());
             assert_eq!(m.payload_bytes, memory.payload());
             assert_eq!(m.scale_bytes, memory.scales());
             let mut times = Vec::new();
@@ -91,6 +96,7 @@ fn phase9_pressure() -> Result<()> {
                     times.push(start.elapsed());
                 }
                 let rows = [answer(a, false)?, answer(b, true)?];
+                assert!(rows.iter().all(|r| r.ids.len() == 12));
                 if let Some(old) = &expected {
                     assert_eq!(old, &rows);
                 } else {
@@ -101,16 +107,47 @@ fn phase9_pressure() -> Result<()> {
             let m = engine.metrics();
             assert_eq!(
                 (m.completed, m.preemptions, m.failed, m.rejected),
-                (10, 5, 0, 0)
+                (10, if pages == 64 { 5 } else { 0 }, 0, 0)
             );
-            assert_eq!(m.pages.free, 64);
+            assert_eq!(m.pages.free, pages as usize);
             assert_eq!(
                 m.kv.host_used + m.kv.inflight_pages + m.kv.saved_requests,
                 0
             );
             assert_eq!(m.kv.transfer_failures, 0);
             assert_eq!(m.kv.offload_bytes, m.kv.restore_bytes);
-            if policy == OffloadPolicy::Off {
+            if pages == 68 {
+                assert_eq!(
+                    m.replayed_positions + m.kv.offloads + m.kv.capacity_misses,
+                    0
+                );
+                for (n, reused) in [(256, 240), (257, 256)] {
+                    let mut first = None;
+                    for (scope, saved) in [
+                        (Some(n as u64), 0),
+                        (Some(n as u64), reused),
+                        (Some(n as u64 + 2), 0),
+                        (None, 0),
+                    ] {
+                        let before = engine.metrics();
+                        let request = engine.submit_ids_with(
+                            ids[..n].to_vec(),
+                            GenerationConfig {
+                                max_new_tokens: 1,
+                                ..settings()
+                            },
+                            scope,
+                        )?;
+                        while engine.step()? {}
+                        let row = answer(request, false)?;
+                        assert_eq!(row.ids.len(), 1);
+                        assert_eq!(first.get_or_insert(row.ids[0]), &row.ids[0]);
+                        let after = engine.metrics();
+                        assert_eq!(after.reused_positions - before.reused_positions, saved);
+                        assert_eq!(after.prefilled - before.prefilled, n as u64 - saved);
+                    }
+                }
+            } else if policy == OffloadPolicy::Off {
                 assert_eq!(m.replayed_positions, 5 * 512);
                 assert_eq!(m.kv.capacity_misses, 0);
             } else {
@@ -123,7 +160,7 @@ fn phase9_pressure() -> Result<()> {
                 assert!(m.visible_gap.percentile(95).unwrap() <= target);
             }
             println!(
-                "pressure {size} kv={kv} policy={policy:?} median={:?} replay={} gap95={:?} kv={:?}",
+                "pressure {size} pages={pages} kv={kv} policy={policy:?} median={:?} replay={} gap95={:?} kv={:?}",
                 times[2],
                 m.replayed_positions,
                 m.visible_gap.percentile(95),
