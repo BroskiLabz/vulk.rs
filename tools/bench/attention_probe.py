@@ -36,6 +36,9 @@ def kernel(root=Path("run/kernels")):
     tiled = root / "prefill.cu"
     if tiled.is_file():
         source += b"\n" + tiled.read_bytes()
+    # This probe profiles the candidate explicitly, independent of server defaults.
+    if b"paged_gqa_parts4(" in source:
+        source = b"#define VULK_PREFILL\n#define VULK_DECODE\n" + source
     program = ptr()
     check(nv.nvrtcCreateProgram(c.byref(program), source, b"phase0.cu", 0, None, None))
     opts = (c.c_char_p * 2)(

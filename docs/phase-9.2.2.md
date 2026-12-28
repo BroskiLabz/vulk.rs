@@ -246,8 +246,11 @@ python3 tools/bench/recovery.py reduce "$results" --models 3B --confirm multi
 python3 tools/reference/compare_results.py default docs/phase-9.2.2/legacy.csv --pairs 4
 ```
 
-This worktree selects the candidate automatically on eligible shapes.
-For the previous release, use the frozen Phase 9.2 server built from
+The archived run selected the candidate automatically at `7c9247a`.
+Current builds retain the Phase 9.2 attention arithmetic and default
+cuBLAS selection unless the [T4 experiment](../tools/bench/README.md#phase-922)
+is enabled at build time. For the exact historical control, use the
+frozen Phase 9.2 server built from
 `219a0efe21835fbe482e9d37eb0fee13c234a88787ceb9e557ff34f91f3728f8`.
 Drain in-flight requests before switching. Checkpoints and on-disk
 formats are unchanged.

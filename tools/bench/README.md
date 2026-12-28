@@ -385,6 +385,37 @@ and the independent confirmation, even when they disagree.
 
 ## Phase 9.2.2
 
+The default build keeps the Phase 9.2 attention and MLP paths, including
+with `--all-features`. Set `VULK_T4_EXPERIMENT` **at build time** for
+each candidate. Values are comma-separated, with no spaces or duplicates.
+Only a Tesla T4 enables the requested experiments. A new binary is
+required to change them. Leave the variable unset for the control.
+
+| Variant | Build setting | What changes |
+|---|---|---|
+| A | unset | Phase 9.2 arithmetic and default GEMM selection |
+| B | `prefill` | Tiled channel layout, score shortcut and eligible wide tiles |
+| C | `mlp` | Two 128-row FP16 projection overrides |
+| D | `prefill,mlp` | B and C with the original decode |
+| E | `prefill,decode,mlp` | Full 9.2.2 path, including the partition scan |
+
+The `decode` switch controls both the shared partition arithmetic and wide
+page loads. Compare D with E to isolate that group of changes. Compare A
+and D with the frozen servers before treating either as interchangeable
+with a previous release. Use separately named Cargo targets and immutable
+copies of each server. Keep the same context allowance within a comparison.
+A 3,968-token prompt with 256 new tokens needs at least 4,224 positions.
+
+With the same build setting, run the ignored 3B decode and extended-window
+quality tests. Their route counters cover direct test launches and both
+projection shapes. A rejected GEMM override fails the diagnostic. Captured
+graph replay is checked separately. The standalone attention probe always
+profiles the experimental kernels.
+
+New recovery records carry a checksum over the collected fields. This
+detects accidental edits. It cannot authenticate the producer. Unsealed
+records must match the committed 9.2.1 or 9.2.2 ZIP entries byte for byte.
+
 Use the Phase 9.2.1 procedure and the same fixed ceilings and floors. Keep
 the Phase 9.2 control, the frozen 9.2.1 candidate for diagnostics, and the
 new worktree in separate directories with separate Cargo target directories.

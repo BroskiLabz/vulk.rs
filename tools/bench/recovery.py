@@ -3,16 +3,80 @@
 import argparse
 import hashlib
 import json
+import math
 import random
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 from pathlib import Path
 from statistics import median
+from zipfile import ZipFile
 
 import context_summary
 import summarize
 from regression import p95
-from telemetry import check_traces
+from telemetry import GREEDY_SAMPLER, check_traces
+
+
+@cache
+def archived_digests():
+    # Only the committed historical records predate per-invocation checksums.
+    docs = Path(__file__).resolve().parents[2] / "docs"
+    digests = set()
+    for phase in ("9.2.1", "9.2.2"):
+        with ZipFile(docs / f"phase-{phase}/runs.zip") as archive:
+            for name in archive.namelist():
+                digests.add(hashlib.sha256(archive.read(name)).hexdigest())
+    return digests
+
+
+def checksum(record):
+    return hashlib.sha256(
+        json.dumps(
+            record, sort_keys=True, allow_nan=False, separators=(",", ":")
+        ).encode()
+    ).hexdigest()
+
+
+def read_record(path):
+    raw = path.read_bytes()
+    record = json.loads(raw)
+    if "checksum" in record:
+        receipt = record.pop("checksum")
+        if receipt != checksum(record):
+            raise ValueError(f"changed invocation {path.name}")
+    elif hashlib.sha256(raw).hexdigest() not in archived_digests():
+        raise ValueError(f"unverified invocation {path.name}")
+    return record
+
+
+def check_stream(row):
+    gaps = row["gaps_ms"]
+    if (
+        len(gaps) != row["events"] - 1
+        or not 0 < row["first"] <= row["last"] <= row["total"] < math.inf
+        or any(not 0 <= gap < math.inf for gap in gaps)
+        or abs(sum(gaps) - 1000 * (row["last"] - row["first"])) > 0.000501 * len(gaps)
+    ):
+        raise ValueError("inconsistent stream timing")
+
+
+def check_context(case):
+    rows, metrics = case["rows"], case["metrics"]
+    if (
+        metrics.get("completed") != len(rows)
+        or metrics.get("prompt_tokens") != sum(r["prompt"] for r in rows)
+        or metrics.get("output_tokens") != sum(r["output"] for r in rows)
+        or any(metrics.get(k) for k in ("preemptions", "replayed_tokens", "failed"))
+    ):
+        raise ValueError("inconsistent request counters")
+    for row in rows:
+        check_stream(row)
+
+
+def check_sampler(record):
+    if record.get("sampler") != GREEDY_SAMPLER:
+        raise ValueError("unexpected archived sampler")
 
 
 def orders(seed, confirm=False):
@@ -169,7 +233,7 @@ def run(root, seed, models, confirm=None):
                             "device": nv.nvmlDeviceGetUUID(device),
                         }
                         if path.exists():
-                            saved = json.loads(path.read_text())
+                            saved = read_record(path)
                             if not all(saved[k] == v for k, v in info.items()):
                                 raise ValueError(f"stale run {name}")
                             continue
@@ -217,6 +281,7 @@ def run(root, seed, models, confirm=None):
                             elif engine == "vulk":
                                 info["mixed"] = list(mixed(pool, long_inputs, cohort))
                         info["finished_ns"] = time.time_ns()
+                        info["checksum"] = checksum(info)
                         temp = path.with_suffix(".tmp")
                         temp.write_text(
                             json.dumps(info, allow_nan=False, separators=(",", ":"))
@@ -236,7 +301,8 @@ def compare_pairs(records, profile, index, reference):
             case["output"] * len(batch) / dt for dt, batch in case["runs"]
         )
         values["p95_first_ms"] = p95(1000 * e["first"] for e in rows)
-        assert all(len(e["gaps_ms"]) == e["events"] - 1 for e in rows)
+        for row in rows:
+            check_stream(row)
         gaps = [gap for e in rows for gap in e["gaps_ms"]]
         values["p95_gap_ms"] = p95(gaps)
         values["max_gap_ms"] = max(gaps)
@@ -287,6 +353,7 @@ def arrival_rows(runs, model):
             key = r["pair"] % 4, t["trial"]
             if expected.setdefault(key, t["prompt_hash"]) != t["prompt_hash"]:
                 raise ValueError("mixed prompts changed")
+            check_context(t)
             assert [e["prompt"] for e in t["rows"]] == [768] + [128] * 7
             for i, e in enumerate(t["rows"]):
                 assert e["events"] == e["output"] == 32 and e["reason"] == "length"
@@ -356,7 +423,7 @@ def reduce(root, seed, models, confirm=None):
             for pair, order in enumerate(orders(seed, bool(confirm))):
                 for build in order:
                     path = root / f"{model}-{group}-{pair}-{build}.json"
-                    r = json.loads(path.read_text())
+                    r = read_record(path)
                     if (r["model"], r["group"], r["seed"]) != (model, group, seed):
                         raise ValueError("unexpected run")
                     devices.add(r["device"])
@@ -378,6 +445,7 @@ def reduce(root, seed, models, confirm=None):
                         assert [w["input"] for w in r["warmups"]] == [2048, 3968]
                     check_traces(r)
                 if r["build"] == "llama":
+                    check_sampler(r)
                     profiles = ["single"] if group == "single" else ["multi", "prose"]
                     assert r["verified_prompts"] == 4 * sum(
                         c for p in profiles for _, _, c in summarize.CASES[p]
@@ -385,6 +453,7 @@ def reduce(root, seed, models, confirm=None):
                 elif group == "single":
                     assert len(r["context"]) == 6
                     for x in r["context"]:
+                        check_context(x)
                         assert x["mode"] == "normal" and x["clients"] == 1
                         assert x["model"] == model and x["command"] == r["command"]
                         assert x["output"] == 32

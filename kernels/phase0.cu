@@ -213,6 +213,21 @@ __device__ void ordered_parts(const half *q, const half *k, const half *v,
     unsigned bank = 0;
     for (unsigned base = part; base <= end; base += 8*T) {
         half values[T], keys[T/W][W];
+#ifndef VULK_DECODE
+        #pragma unroll
+        for (unsigned i = 0; i < T; ++i) {
+            const unsigned pos = min(base + 8*i, end);
+            const unsigned at = ((pages[pos/16]*16 + pos%16)*groups + group)*D;
+            values[i] = v[at + tid];
+        }
+        #pragma unroll
+        for (unsigned i = 0; i < T/W; ++i) {
+            const unsigned pos = min(base + 8*(warp + W*i), end);
+            const unsigned at = ((pages[pos/16]*16 + pos%16)*groups + group)*D;
+            #pragma unroll
+            for (unsigned j = 0; j < W; ++j) keys[i][j] = k[at + lane + 32*j];
+        }
+#else
         // A round begins at slot 0..7. Consecutive samples eight apart
         // share one page, including a tail clamped to the last valid key.
         unsigned slots[T/2];
@@ -247,6 +262,7 @@ __device__ void ordered_parts(const half *q, const half *k, const half *v,
             #pragma unroll
             for (unsigned j = 0; j < W; ++j) keys[i][j] = k[at + lane + 32*j];
         }
+#endif
         #pragma unroll
         for (unsigned i = 0; i < T/W; ++i) {
             const float dot = attention_dot<W>(query, keys[i]);
@@ -255,6 +271,7 @@ __device__ void ordered_parts(const half *q, const half *k, const half *v,
         __syncthreads();
         const float score = lane < T && base + lane*8 <= end
             ? scores[bank][lane%T] : -CUDART_INF_F;
+#ifdef VULK_DECODE
         // A masked tail contributes zero. Match the explicit rounding in prefill.
         if (__all_sync(0xffffffff, score <= maximum)) {
             const float b = expf(score - maximum);
@@ -264,7 +281,9 @@ __device__ void ordered_parts(const half *q, const half *k, const half *v,
                 acc += __fmul_rn(weight, __half2float(values[j]));
                 sum += weight;
             }
-        } else {
+        } else
+#endif
+        {
             float next = fmaxf(maximum, score);
             #pragma unroll
             for (unsigned d = 1; d < T; d *= 2)

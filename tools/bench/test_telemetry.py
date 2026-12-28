@@ -73,6 +73,17 @@ def test_request_traces_stay_within_their_invocation():
     with pytest.raises(ValueError, match="misordered"):
         check_traces(run)
     run["started_ns"] -= 1
+    initial = request["samples"][0][0]
+    last = request["samples"][-1][0]
+    for offset in (-100, float("nan"), float("inf")):
+        request["samples"][0][0] = offset
+        with pytest.raises(ValueError, match="malformed"):
+            check_traces(run)
+    request["samples"][0][0] = initial
+    request["samples"][-1][0] = 100.0
+    with pytest.raises(ValueError, match="malformed"):
+        check_traces(run)
+    request["samples"][-1][0] = last
     request["power_w"].pop()
     with pytest.raises(ValueError, match="malformed"):
         check_traces(run)

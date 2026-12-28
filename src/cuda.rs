@@ -79,7 +79,9 @@ pub struct Versions {
 
 pub struct Cuda {
     capture_owner: std::sync::Mutex<()>,
-    t4: bool,
+    experiment: attention::Experiment,
+    #[cfg(test)]
+    routes: std::sync::Mutex<attention::Routes>,
     blas: CudaBlas,
     packed_blas: CudaBlas,
     stream: Arc<CudaStream>,
@@ -236,13 +238,20 @@ impl Cuda {
             "\n",
             include_str!("../kernels/quantization.cu")
         );
+        let experiment = attention::Experiment::select(
+            option_env!("VULK_T4_EXPERIMENT"),
+            context.name()? == "Tesla T4",
+        )?;
+        let source = [experiment.defines(), source].concat();
         #[cfg(test)]
-        let source = [source, "\n", include_str!("../kernels/quality.cu")].concat();
+        let source = [source.as_str(), "\n", include_str!("../kernels/quality.cu")].concat();
         let ptx = nvrtc::compile_ptx_with_opts(source, opts)?;
         let module = context.load_module(ptx)?;
         Ok(Self {
             capture_owner: Default::default(),
-            t4: context.name()? == "Tesla T4",
+            experiment,
+            #[cfg(test)]
+            routes: Default::default(),
             worker: Default::default(),
             stream,
             blas,
@@ -287,6 +296,26 @@ impl Cuda {
         }
         Ok((self.worker.get().ok_or(CudaError::Layout)?, Some(owner)))
     }
+    pub(crate) fn experimental_mlp(&self) -> bool {
+        self.experiment.mlp
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_long_routes(&self, wide_prefill: bool, decode: bool) {
+        let routes = self.routes.lock().unwrap();
+        println!("attention routes {routes:?}");
+        assert!(routes.tiles[0] > 0);
+        assert_eq!(routes.tiles[1] > 0, wide_prefill && self.experiment.prefill);
+        if decode {
+            assert!(routes.scans[usize::from(self.experiment.decode)] > 0);
+            assert_eq!(routes.scans[usize::from(!self.experiment.decode)], 0);
+        }
+        assert_eq!(routes.fallback, [0, 0], "MLP override fell back");
+        for count in routes.accepted {
+            assert_eq!(count > 0, self.experiment.mlp);
+        }
+    }
+
     pub fn stream(&self) -> &Arc<CudaStream> {
         &self.stream
     }
@@ -393,7 +422,7 @@ impl Cuda {
         }
         self.stream.context().bind_to_thread()?;
         if tiled
-            && self.t4
+            && self.experiment.mlp
             && let Some(algo) = attention::mlp_algorithm(cfg.n, cfg.k, cfg.m)
         {
             use cublas::sys::{
@@ -431,9 +460,22 @@ impl Cuda {
                     )
                 }
             };
+            #[cfg(test)]
+            let shape = usize::from(cfg.k == 11008);
             match result {
-                Ok(()) => return Ok(()),
-                Err(cublas::result::CublasError(CUBLAS_STATUS_NOT_SUPPORTED)) => {}
+                Ok(()) => {
+                    #[cfg(test)]
+                    {
+                        self.routes.lock().unwrap().accepted[shape] += 1;
+                    }
+                    return Ok(());
+                }
+                Err(cublas::result::CublasError(CUBLAS_STATUS_NOT_SUPPORTED)) => {
+                    #[cfg(test)]
+                    {
+                        self.routes.lock().unwrap().fallback[shape] += 1;
+                    }
+                }
                 Err(e) => return Err(e.into()),
             }
         }

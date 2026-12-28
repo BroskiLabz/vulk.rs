@@ -184,12 +184,27 @@ def test_mixed_timing_tracks_each_request_and_its_worst_gap():
         }
         for i, length in enumerate([768] + [128] * 7)
     ]
-    samples = [{"rows": rows, "trial": i, "prompt_hash": str(i)} for i in range(3)]
+    for row in rows:
+        row["last"] = row["first"] + sum(row["gaps_ms"]) / 1000
+        row["total"] = row["last"] + 0.01
+    metrics = {"completed": 8, "prompt_tokens": 1664, "output_tokens": 256}
+    samples = [
+        {"rows": rows, "metrics": metrics, "trial": i, "prompt_hash": str(i)}
+        for i in range(3)
+    ]
     run = {"build": "run", "pair": 0, "mixed": samples}
     result = list(arrival_rows([run], "3B"))
     assert len(result) == 24
     assert result[-1]["max_gap_ms"] == 9 and result[-1]["p95_gap_ms"] == 1
     assert result[-1]["offset_ms"] == 70
+    metrics["completed"] = 0
+    with pytest.raises(ValueError, match="counters"):
+        list(arrival_rows([run], "3B"))
+    metrics["completed"] = 8
+    rows[0]["gaps_ms"].pop()
+    with pytest.raises(ValueError, match="timing"):
+        list(arrival_rows([run], "3B"))
+    rows[0]["gaps_ms"].append(2)
     samples.pop()
     with pytest.raises(AssertionError):
         list(arrival_rows([run], "3B"))
@@ -211,7 +226,7 @@ def test_paired_ratios_use_median_burst_and_both_orders():
             "first": 0.1,
             "last": 0.3,
             "events": 128,
-            "gaps_ms": [1.5] * 127,
+            "gaps_ms": [round(200 / 127, 3)] * 127,
         }
         # A slow first burst should hurt aggregate throughput only.
         spans = [100, 1, 1] if run["build"] == "run" else [2, 2, 2]
@@ -235,3 +250,42 @@ def test_paired_ratios_use_median_burst_and_both_orders():
     confirmation = compare_pairs(runs[:8], "single", 0, "base")
     assert confirmation["block_1"] == 2
     assert confirmation["block_2"] is None
+
+
+def test_timed_digest_change_and_missing_receipt(tmp_path):
+    import json
+
+    from recovery import checksum, read_record
+
+    path = tmp_path / "run.json"
+    row = {"sha256": "01" * 32}
+    record = {"multi": [{"runs": [[1, [row]]]}]}
+    sealed = dict(record, checksum=checksum(record))
+    path.write_text(json.dumps(sealed))
+    assert read_record(path) == record
+    row["sha256"] = "00" * 32
+    path.write_text(json.dumps(sealed))
+    with pytest.raises(ValueError, match="changed invocation"):
+        read_record(path)
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="unverified invocation"):
+        read_record(path)
+
+
+def test_sampler_replay_matches_greedy_collection():
+    from recovery import check_sampler
+    from telemetry import GREEDY_SAMPLER
+
+    check_sampler({"sampler": GREEDY_SAMPLER})
+    with pytest.raises(ValueError, match="sampler"):
+        check_sampler({"sampler": dict(GREEDY_SAMPLER, temperature=1.0)})
+
+
+@pytest.mark.parametrize("gap", [-1, 0, 1000, float("nan"), float("inf")])
+def test_stream_checks_event_interval(gap):
+    from recovery import check_stream
+
+    row = {"first": 0.001, "last": 0.003, "total": 0.004, "events": 2, "gaps_ms": [2]}
+    check_stream(row)
+    with pytest.raises(ValueError, match="timing"):
+        check_stream(dict(row, gaps_ms=[gap]))

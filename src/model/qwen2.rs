@@ -706,7 +706,9 @@ impl Layer {
         step.timeline.layer(gpu, "norm")?;
         trace("norm", w.norm.slice(..n));
         let fused = matches!(self.attention, AttentionProjections::Fused { .. });
-        let tiled = t == 128 && w.packed.as_ref().is_some_and(|b| b.plan.tiles != 0);
+        let tiled = gpu.experimental_mlp()
+            && t == 128
+            && w.packed.as_ref().is_some_and(|b| b.plan.tiles != 0);
         let mut project = |x: CudaView<'_, f16>,
                            weight: &LinearWeight,
                            width,
