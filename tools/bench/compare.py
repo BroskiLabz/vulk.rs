@@ -16,7 +16,7 @@ from pathlib import Path
 
 import psutil
 import pynvml as nv
-from telemetry import monitor
+from telemetry import GREEDY_SAMPLER, monitor
 from tokenizers import Tokenizer
 
 PORT = 18942
@@ -40,9 +40,7 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def prepare(profiles=None):
-    import pyarrow.parquet as pq
-
+def prepare(profiles=None, *, prompts_only=False):
     tok = Tokenizer.from_file("models/0.5B/tokenizer.json")
     assert (
         Path("models/0.5B/tokenizer.json").read_bytes()
@@ -88,6 +86,11 @@ def prepare(profiles=None):
                         )
                         prefixes.add(tuple(tokens[:16]))
                         examples[key].append(prompt)
+    if prompts_only:
+        return examples, []
+
+    import pyarrow.parquet as pq
+
     tests = []
     for subset, sha in ARC.items():
         path = Path(subset + ".parquet")
@@ -410,17 +413,8 @@ def quality(pool, tests):
 
 def check_llama(size, inputs, out):
     params = json.loads(call("/props"))["default_generation_settings"]["params"]
-    expected = {
-        "temperature": 0,
-        "top_p": 1,
-        "min_p": 0,
-        "repeat_last_n": 0,
-        "repeat_penalty": 1,
-        "samplers": ["temperature"],
-        "backend_sampling": True,
-    }
-    out["sampler"] = {k: params[k] for k in expected}
-    if out["sampler"] != expected:
+    out["sampler"] = {k: params[k] for k in GREEDY_SAMPLER}
+    if out["sampler"] != GREEDY_SAMPLER:
         raise RuntimeError(f"unexpected sampler {out['sampler']}")
     tok = Tokenizer.from_file(f"models/{size}/tokenizer.json")
     for s in inputs:

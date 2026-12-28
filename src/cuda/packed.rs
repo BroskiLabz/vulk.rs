@@ -118,7 +118,7 @@ impl DeviceBatch {
         } else {
             0
         };
-        p.wide = p.fast && attention::wide(gpu.t4, (p.heads, p.groups, p.dim), b, p.parts);
+        p.wide = p.fast && attention::wide(gpu.experiment, (p.heads, p.groups, p.dim), b, p.parts);
         let rows = if p.tiles > 0 {
             // Append the work list to the existing row upload so no extra copy is launched.
             packed[..2 * n].copy_from_slice(&b.rows);

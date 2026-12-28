@@ -153,6 +153,10 @@ impl Cuda {
                         .arg(&mut out)
                         .launch(grid(plan.tiles as u32, plan.heads, 256))?;
                 }
+                #[cfg(test)]
+                {
+                    self.routes.lock().unwrap().tiles[usize::from(plan.wide)] += 1;
+                }
                 return Ok(());
             }
             if plan.parts != 0 {
@@ -190,6 +194,10 @@ impl Cuda {
                         .arg(&plan.dim)
                         .arg(&mut out)
                         .launch(grid(n / width, plan.heads, 32))?;
+                }
+                #[cfg(test)]
+                {
+                    self.routes.lock().unwrap().scans[usize::from(plan.wide)] += 1;
                 }
                 return Ok(());
             }

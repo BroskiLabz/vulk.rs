@@ -1,10 +1,21 @@
 """Record a consistent, time-aligned trace for bursts and context trials."""
 
 import itertools
+import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+
+GREEDY_SAMPLER = {
+    "temperature": 0,
+    "top_p": 1,
+    "min_p": 0,
+    "repeat_last_n": 0,
+    "repeat_penalty": 1,
+    "samplers": ["temperature"],
+    "backend_sampling": True,
+}
 
 
 def check_traces(run):
@@ -16,6 +27,8 @@ def check_traces(run):
         if not end <= trace["started_ns"] < trace["finished_ns"] <= run["finished_ns"]:
             raise ValueError("misordered telemetry")
         end = trace["finished_ns"]
+        # Samples use perf_counter offsets rounded to four decimal places.
+        duration = (end - trace["started_ns"]) / 1e9
         if (
             len(samples) < 2
             or any(
@@ -23,6 +36,8 @@ def check_traces(run):
                 for k in ("memory_mhz", "clock_reasons", "power_w")
             )
             or any(len(s) != 6 for s in samples)
+            or any(not 0 <= s[0] <= duration + 0.0001 for s in samples)
+            or any(not math.isfinite(w) or w < 0 for w in trace["power_w"])
             or any(a[0] > b[0] for a, b in itertools.pairwise(samples))
         ):
             raise ValueError("malformed telemetry")

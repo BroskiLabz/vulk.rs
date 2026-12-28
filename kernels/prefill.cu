@@ -1,8 +1,12 @@
 // A lane owns adjacent half pairs so shared value reads can be vectorized.
 template <bool Wide>
 __device__ __forceinline__ unsigned value_channel(unsigned lane, unsigned i) {
+#ifdef VULK_PREFILL
     if constexpr (Wide) return 4*lane + i;
     return 2*lane + i%2 + 64*(i/2);
+#else
+    return lane + 32*i;
+#endif
 }
 
 // The original warp sums channels in descending strides D/2, ..., 1.
@@ -50,6 +54,7 @@ __device__ void prefill_tile(const half *q, const half *k, const half *v,
         float dot = dot_tree<D>(query, &keys[col][lane/16]);
         dot += __shfl_xor_sync(0xffffffff, dot, 16);
         const float score = base + col <= end ? dot * inv_scale : -CUDART_INF_F;
+#ifdef VULK_PREFILL
         // On a complete page below the running maximum every scale is one.
         // Keep the reference product rounding even when the multiply by one
         // disappears. A contracted FMA here changes some FP16 results.
@@ -63,7 +68,9 @@ __device__ void prefill_tile(const half *q, const half *k, const half *v,
                     acc[i] += __fmul_rn(weight, __half2float(values[j][value_channel<Wide>(lane, i)]));
                 sum += weight;
             }
-        } else {
+        } else
+#endif
+        {
             // Compute rescaling factors together and accumulate in causal order.
             float next = fmaxf(maximum, score);
             #pragma unroll

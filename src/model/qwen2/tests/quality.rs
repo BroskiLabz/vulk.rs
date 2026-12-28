@@ -400,6 +400,10 @@ fn runtime_quality(
             serde_json::json!({"model":size,"weights":weight.to_string(),"kv":kv.to_string(),"split":split,"metrics":totals.summary()?})
         );
     }
+    if size == "3B" && step == 128 && attention {
+        // The short decode check prefills only up to position 2047.
+        gpu.check_long_routes(!matches!(check, QualityCheck::Decode), decode);
+    }
     assert!(misses.is_empty(), "attention quality misses {misses:?}");
     Ok(())
 }

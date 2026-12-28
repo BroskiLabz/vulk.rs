@@ -1,6 +1,52 @@
 //! Dispatch decisions are made once per packed step, before any layer launches.
 use crate::batch::Batch;
 
+// Select once per build, before NVRTC compilation and graph capture.
+// Keep all experiments off in release and --all-features builds by default.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct Experiment {
+    pub prefill: bool,
+    pub decode: bool,
+    pub mlp: bool,
+}
+
+impl Experiment {
+    pub fn select(spec: Option<&str>, t4: bool) -> Result<Self, super::CudaError> {
+        let mut selected = Self::default();
+        if let Some(spec) = spec {
+            for name in spec.split(',') {
+                match name {
+                    "prefill" if !selected.prefill => selected.prefill = true,
+                    "decode" if !selected.decode => selected.decode = true,
+                    "mlp" if !selected.mlp => selected.mlp = true,
+                    _ => return Err(super::CudaError::Devices("invalid VULK_T4_EXPERIMENT")),
+                }
+            }
+        }
+        Ok(if t4 { selected } else { Self::default() })
+    }
+
+    pub fn defines(self) -> &'static str {
+        match (self.prefill, self.decode) {
+            (false, false) => "",
+            (true, false) => "#define VULK_PREFILL\n",
+            (false, true) => "#define VULK_DECODE\n",
+            (true, true) => "#define VULK_PREFILL\n#define VULK_DECODE\n",
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Default, Debug)]
+pub(crate) struct Routes {
+    // Count successful host launches. Replaying a captured graph does not
+    // issue a second host launch for every layer.
+    pub tiles: [usize; 2],
+    pub scans: [usize; 2],
+    pub accepted: [usize; 2],
+    pub fallback: [usize; 2],
+}
+
 pub(super) fn tiles(rows: &[[u32; 2]], tasks: &mut [u32]) -> usize {
     if rows.len() < 64 || !rows.iter().any(|row| row[1] >= 256) {
         return 0;
@@ -49,12 +95,17 @@ pub(super) fn mlp_algorithm(
 
 // Only direct prefill can depend on an exact history length. For decode
 // the eight-part shape is fixed at graph capture and shared across histories.
-pub(super) fn wide(t4: bool, shape: (u32, u32, u32), batch: &Batch, parts: u32) -> bool {
-    t4 && shape == (16, 2, 128)
+pub(super) fn wide(
+    experiment: Experiment,
+    shape: (u32, u32, u32),
+    batch: &Batch,
+    parts: u32,
+) -> bool {
+    shape == (16, 2, 128)
         && batch.sequences == 1
         && match batch.ids.len() {
-            1 => parts == 8,
-            128 => batch.rows[1] >= 2048,
+            1 => experiment.decode && parts == 8,
+            128 => experiment.prefill && batch.rows[1] >= 2048,
             _ => false,
         }
 }
@@ -131,7 +182,37 @@ mod tests {
         }
     }
     #[test]
+    fn experiments_are_independent_and_opt_in() {
+        let off = Experiment::default();
+        assert_eq!(Experiment::select(None, true).unwrap(), off);
+        assert_eq!(off.defines(), "");
+        for bad in ["", "prefill,", "decode,decode", "other"] {
+            assert!(Experiment::select(Some(bad), true).is_err());
+        }
+        for mask in 1..8 {
+            let names = ["prefill", "decode", "mlp"];
+            let list = (0..3)
+                .filter(|&i| mask & (1 << i) != 0)
+                .map(|i| names[i])
+                .collect::<Vec<_>>()
+                .join(",");
+            let spec = Some(list.as_str());
+            assert_eq!(Experiment::select(spec, false).unwrap(), off);
+            let selected = Experiment::select(spec, true).unwrap();
+            assert_eq!(selected.prefill, mask & 1 != 0);
+            assert_eq!(selected.decode, mask & 2 != 0);
+            assert_eq!(selected.mlp, mask & 4 != 0);
+            assert_eq!(
+                selected.defines().contains("VULK_PREFILL"),
+                selected.prefill
+            );
+            assert_eq!(selected.defines().contains("VULK_DECODE"), selected.decode);
+        }
+    }
+
+    #[test]
     fn t4_wide_attention_requires_one_long_sequence() {
+        let both = Experiment::select(Some("prefill,decode"), true).unwrap();
         let mut b = Batch::new(8192);
         let shape = (16, 2, 128);
         for (start, n, eligible) in [
@@ -146,11 +227,19 @@ mod tests {
             b.clear();
             b.push(&vec![1; n], start, 0..(start + n).div_ceil(16) as u32, true)
                 .unwrap();
-            assert_eq!(wide(true, shape, &b, partitions(&b)), eligible);
-            assert!(!wide(false, shape, &b, partitions(&b)));
-            assert!(!wide(true, (14, 2, 64), &b, partitions(&b)));
+            for spec in [
+                None,
+                Some("prefill"),
+                Some("decode"),
+                Some("prefill,decode"),
+            ] {
+                let mode = Experiment::select(spec, true).unwrap();
+                let enabled = if n == 1 { mode.decode } else { mode.prefill };
+                assert_eq!(wide(mode, shape, &b, partitions(&b)), eligible && enabled);
+            }
+            assert!(!wide(both, (14, 2, 64), &b, partitions(&b)));
         }
         b.push(&[1], 1024, 300..365, true).unwrap();
-        assert!(!wide(true, shape, &b, partitions(&b)));
+        assert!(!wide(both, shape, &b, partitions(&b)));
     }
 }
