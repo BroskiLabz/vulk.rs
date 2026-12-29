@@ -1,6 +1,6 @@
 # vulk.rs · Inference engine architecture
 
-**Design specification** · [Full architecture diagram](../revised/Architecture.svg)
+**Design specification** · [Full architecture diagram](../Architecture.svg)
 
 The Rust engine serves concurrent generation requests. Its objective is to **maximize committed output tokens per second while meeting first-output and streaming latency targets**. Count a token once, after verification and stop checks. Report rejections and the age of waiting work alongside throughput.
 
