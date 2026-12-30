@@ -12,6 +12,10 @@ at 3,968 tokens (at most 3,499.50 ms) and streaming at 2,048 and 3,968
 for seven short-prompt leads over llama.cpp, energy and latency checks
 remain in force.
 
+The later [five-build comparison](phase-9.2.2/t4-prefill.md) selected
+prefill alone for the T4 default. The tables below describe the original
+candidate with all three changes enabled.
+
 ## Main run
 
 All 96 [server invocations](phase-9.2.2/runs.zip) used the same 70 W
@@ -247,9 +251,9 @@ python3 tools/reference/compare_results.py default docs/phase-9.2.2/legacy.csv -
 ```
 
 The archived run selected the candidate automatically at `7c9247a`.
-Current builds retain the Phase 9.2 attention arithmetic and default
-cuBLAS selection unless the [T4 experiment](../tools/bench/README.md#phase-922)
-is enabled at build time. For the exact historical control, use the
+To select the same three paths now, build with
+`VULK_T4_EXPERIMENT=prefill,decode,mlp`. The T4 default keeps the original
+decode and cuBLAS selection. For the exact historical control, use the
 frozen Phase 9.2 server built from
 `219a0efe21835fbe482e9d37eb0fee13c234a88787ceb9e557ff34f91f3728f8`.
 Drain in-flight requests before switching. Checkpoints and on-disk

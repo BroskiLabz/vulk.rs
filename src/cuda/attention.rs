@@ -2,7 +2,7 @@
 use crate::batch::Batch;
 
 // Select once per build, before NVRTC compilation and graph capture.
-// Keep all experiments off in release and --all-features builds by default.
+// An explicit list replaces the T4 default so each path can be measured alone.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct Experiment {
     pub prefill: bool,
@@ -13,7 +13,8 @@ pub(super) struct Experiment {
 impl Experiment {
     pub fn select(spec: Option<&str>, t4: bool) -> Result<Self, super::CudaError> {
         let mut selected = Self::default();
-        if let Some(spec) = spec {
+        let spec = spec.unwrap_or("prefill");
+        if spec != "baseline" {
             for name in spec.split(',') {
                 match name {
                     "prefill" if !selected.prefill => selected.prefill = true,
@@ -182,12 +183,36 @@ mod tests {
         }
     }
     #[test]
-    fn experiments_are_independent_and_opt_in() {
+    fn only_t4_defaults_to_prefill() {
         let off = Experiment::default();
-        assert_eq!(Experiment::select(None, true).unwrap(), off);
+        let prefill = Experiment {
+            prefill: true,
+            ..off
+        };
+        assert_eq!(Experiment::select(None, true).unwrap(), prefill);
+        assert_eq!(Experiment::select(None, false).unwrap(), off);
+        assert_eq!(prefill.defines(), "#define VULK_PREFILL\n");
         assert_eq!(off.defines(), "");
-        for bad in ["", "prefill,", "decode,decode", "other"] {
-            assert!(Experiment::select(Some(bad), true).is_err());
+        for t4 in [false, true] {
+            assert_eq!(Experiment::select(Some("baseline"), t4).unwrap(), off);
+        }
+    }
+
+    #[test]
+    fn explicit_experiments_replace_the_default() {
+        let off = Experiment::default();
+        for bad in [
+            "",
+            "prefill,",
+            "decode,decode",
+            "other",
+            "baseline,mlp",
+            "prefill,baseline",
+            " prefill",
+        ] {
+            for t4 in [false, true] {
+                assert!(Experiment::select(Some(bad), t4).is_err());
+            }
         }
         for mask in 1..8 {
             let names = ["prefill", "decode", "mlp"];
@@ -229,6 +254,7 @@ mod tests {
                 .unwrap();
             for spec in [
                 None,
+                Some("baseline"),
                 Some("prefill"),
                 Some("decode"),
                 Some("prefill,decode"),
