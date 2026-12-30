@@ -2,7 +2,9 @@
 
 Rust inference engine for text generation. [Architecture](docs/architecture.md) · [Diagram](Architecture.svg)
 
-[Phase 9.2.2](docs/phase-9.2.2.md) is a benchmark candidate. The T4 release remains on hold.
+Tesla T4 builds use [optimized prefill](docs/phase-9.2.2/t4-prefill.md) by default.
+Decode and MLP changes remain [opt-in](tools/bench/README.md#phase-922).
+The [Phase 9.2.2](docs/phase-9.2.2.md) release remains on hold.
 [Phase 9.2.1](docs/phase-9.2.1.md) records the previous three long-context misses.
 [Phase 9.2](docs/phase-9.2.md) covers the original long-context attention kernels.
 The [Phase 9.1 comparison with llama.cpp](docs/benchmarks/llama-cpp.md) records the earlier baseline.

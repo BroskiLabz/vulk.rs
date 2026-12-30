@@ -385,23 +385,28 @@ and the independent confirmation, even when they disagree.
 
 ## Phase 9.2.2
 
-The default build keeps the Phase 9.2 attention and MLP paths, including
-with `--all-features`. Set `VULK_T4_EXPERIMENT` **at build time** for
-each candidate. Values are comma-separated, with no spaces or duplicates.
-Only a Tesla T4 enables the requested experiments. A new binary is
-required to change them. Leave the variable unset for the control.
+On a Tesla T4 the default is prefill alone, including with
+`--all-features`. Other GPUs keep the original paths. Set
+`VULK_T4_EXPERIMENT` **at build time** to replace the default with an
+explicit list. For example, `mlp` disables optimized prefill while
+`prefill,mlp` keeps it. Rebuild after changing the value. Use `baseline`
+alone or a comma-separated list of `prefill`, `decode` and `mlp` without
+spaces or duplicates. An empty string is invalid.
+
+The [paired T4 results](../../docs/phase-9.2.2/t4-prefill.md) use these
+variant labels. The build settings below apply to the current tree.
 
 | Variant | Build setting | What changes |
 |---|---|---|
-| A | unset | Phase 9.2 arithmetic and default GEMM selection |
-| B | `prefill` | Tiled channel layout, score shortcut and eligible wide tiles |
+| A | `baseline` | Phase 9.2 arithmetic and default GEMM selection |
+| B | unset or `prefill` | Tiled channel layout, score shortcut and eligible wide tiles |
 | C | `mlp` | Two 128-row FP16 projection overrides |
 | D | `prefill,mlp` | B and C with the original decode |
 | E | `prefill,decode,mlp` | Full 9.2.2 path, including the partition scan |
 
 The `decode` switch controls both the shared partition arithmetic and wide
 page loads. Compare D with E to isolate that group of changes. Compare A
-and D with the frozen servers before treating either as interchangeable
+and E with the frozen servers before treating either as interchangeable
 with a previous release. Use separately named Cargo targets and immutable
 copies of each server. Keep the same context allowance within a comparison.
 A 3,968-token prompt with 256 new tokens needs at least 4,224 positions.
@@ -424,7 +429,9 @@ paths. Check each executable's SHA-256 before and after the comparison.
 The legacy engine pair must also have distinct hashes.
 
 For the single-row diagnostic, use the same T4, models and environment
-as the quality suite. Run from the candidate directory.
+as the quality suite. Run from the candidate directory. Set
+`VULK_T4_EXPERIMENT=prefill,decode,mlp` for the full candidate or leave
+it unset to test the new default.
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0
