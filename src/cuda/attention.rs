@@ -8,6 +8,7 @@ pub(super) struct Experiment {
     pub prefill: bool,
     pub decode: bool,
     pub mlp: bool,
+    pub flash: bool,
 }
 
 impl Experiment {
@@ -20,6 +21,7 @@ impl Experiment {
                     "prefill" if !selected.prefill => selected.prefill = true,
                     "decode" if !selected.decode => selected.decode = true,
                     "mlp" if !selected.mlp => selected.mlp = true,
+                    "flash" if !selected.flash => selected.flash = true,
                     _ => return Err(super::CudaError::Devices("invalid VULK_T4_EXPERIMENT")),
                 }
             }
@@ -43,6 +45,7 @@ pub(crate) struct Routes {
     // Count successful host launches. Replaying a captured graph does not
     // issue a second host launch for every layer.
     pub tiles: [usize; 2],
+    pub flash: usize,
     pub scans: [usize; 2],
     pub accepted: [usize; 2],
     pub fallback: [usize; 2],
@@ -92,6 +95,28 @@ pub(super) fn mlp_algorithm(
         (128, 11008, 2048) => Some(CUBLAS_GEMM_ALGO7_TENSOR_OP),
         _ => None,
     }
+}
+
+pub(super) fn flash(
+    experiment: Experiment,
+    shape: (u32, u32, u32),
+    batch: &Batch,
+    tiles: usize,
+) -> bool {
+    experiment.flash
+        && shape == (16, 2, 128)
+        && batch.sequences == 1
+        && tiles != 0
+        && contiguous(batch.rows.as_chunks::<2>().0)
+}
+
+pub(super) fn contiguous(rows: &[[u32; 2]]) -> bool {
+    let Some(&[table, start]) = rows.first() else {
+        return false;
+    };
+    rows.iter().enumerate().all(|(i, &[t, pos])| {
+        t == table && u32::try_from(i).ok().and_then(|d| start.checked_add(d)) == Some(pos)
+    })
 }
 
 // Only direct prefill can depend on an exact history length. For decode
@@ -214,9 +239,9 @@ mod tests {
                 assert!(Experiment::select(Some(bad), t4).is_err());
             }
         }
-        for mask in 1..8 {
-            let names = ["prefill", "decode", "mlp"];
-            let list = (0..3)
+        for mask in 1..16 {
+            let names = ["prefill", "decode", "mlp", "flash"];
+            let list = (0..4)
                 .filter(|&i| mask & (1 << i) != 0)
                 .map(|i| names[i])
                 .collect::<Vec<_>>()
@@ -227,12 +252,55 @@ mod tests {
             assert_eq!(selected.prefill, mask & 1 != 0);
             assert_eq!(selected.decode, mask & 2 != 0);
             assert_eq!(selected.mlp, mask & 4 != 0);
+            assert_eq!(selected.flash, mask & 8 != 0);
             assert_eq!(
                 selected.defines().contains("VULK_PREFILL"),
                 selected.prefill
             );
             assert_eq!(selected.defines().contains("VULK_DECODE"), selected.decode);
         }
+    }
+
+    #[test]
+    fn t4_flash_attention_requires_single_contiguous_tiled_sequence() {
+        let on = Experiment::select(Some("flash"), true).unwrap();
+        let off = Experiment::select(None, true).unwrap();
+        let non_t4 = Experiment::select(Some("flash"), false).unwrap();
+        let shape = (16, 2, 128);
+        let mut work = [0; 256];
+        let mut b = Batch::new(8192);
+        for (start, n, eligible) in [
+            (0, 128, false),
+            (128, 128, false),
+            (200, 128, true),
+            (256, 63, false),
+            (256, 64, true),
+            (256, 127, true),
+            (256, 128, true),
+            (1920, 128, true),
+            (2048, 128, true),
+            (3840, 128, true),
+            (2048, 1, false),
+        ] {
+            b.clear();
+            b.push(&vec![1; n], start, 0..(start + n).div_ceil(16) as u32, true)
+                .unwrap();
+            let count = tiles(b.rows.as_chunks::<2>().0, &mut work);
+            assert_eq!(flash(on, shape, &b, count), eligible);
+            assert!(!flash(off, shape, &b, count));
+            assert!(!flash(non_t4, shape, &b, count));
+            assert!(!flash(on, (14, 2, 64), &b, count));
+        }
+        b.clear();
+        b.push(&vec![1; 64], 256, 0..20, true).unwrap();
+        b.push(&[1], 1024, 300..365, true).unwrap();
+        let count = tiles(b.rows.as_chunks::<2>().0, &mut work);
+        assert!(!flash(on, shape, &b, count));
+        assert!(contiguous(&[[0, 10], [0, 11], [0, 12]]));
+        assert!(!contiguous(&[[0, 10], [0, 12]]));
+        assert!(!contiguous(&[[0, 10], [1, 11]]));
+        assert!(!contiguous(&[[0, u32::MAX], [0, 0]]));
+        assert!(!contiguous(&[]));
     }
 
     #[test]

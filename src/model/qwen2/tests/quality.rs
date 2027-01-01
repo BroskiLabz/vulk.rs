@@ -337,25 +337,33 @@ fn runtime_quality(
                     batch.push(chunk, start, pages, false)?;
                     assert!(fp.packed(&batch)?.is_none());
                     let before = gpu.direct_tiles();
+                    let flash_before = gpu.direct_flash();
                     assert!(candidate.packed(&batch)?.is_none());
                     if matches!(check, QualityCheck::Window(3968)) {
                         // Only successful direct launches from this cold prefix count.
                         let after = gpu.direct_tiles();
+                        let flash_launches = gpu.direct_flash() - flash_before;
                         let launches = [after[0] - before[0], after[1] - before[1]];
                         let layers = candidate.layers();
+                        let flash = size == "3B" && start >= 256 && gpu.flash_enabled();
                         let wide = size == "3B" && start >= 2048 && gpu.prefill_enabled();
-                        let expected = if start < 256 {
-                            [0, 0]
+                        let (expected, expected_flash) = if start < 256 {
+                            ([0, 0], 0)
+                        } else if flash {
+                            ([0, 0], layers)
                         } else if wide {
-                            [0, layers]
+                            ([0, layers], 0)
                         } else {
-                            [layers, 0]
+                            ([layers, 0], 0)
                         };
                         assert_eq!(launches, expected, "{size} chunk {start}");
+                        assert_eq!(flash_launches, expected_flash, "{size} chunk {start}");
                         if matches!(start, 1920 | 2048 | 3840) {
                             observed.push(start);
+                        }
+                        if matches!(start, 256 | 1920 | 2048 | 3840) {
                             println!(
-                                "direct_tiles model={size} prompt=3968 start={start} regular={} wide={}",
+                                "direct_tiles model={size} prompt=3968 start={start} regular={} wide={} flash={flash_launches}",
                                 launches[0], launches[1]
                             );
                         }

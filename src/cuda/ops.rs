@@ -26,6 +26,7 @@ kernel_set! {
     residual_norm: "residual_norm",
     tile_attention: "paged_gqa_tile",
     wide_tile: "paged_gqa_tile4",
+    flash_tile: "paged_gqa_flash",
     wide_scan: "paged_gqa_parts4",
     partial_attention: "paged_gqa_parts",
     merge_attention: "paged_gqa_merge",
@@ -47,6 +48,7 @@ pub(crate) struct DeviceAttention {
     cache: usize,
     active: usize,
     wide: bool,
+    flash: bool,
     prefill: bool,
     pub(crate) fast: bool,
     pub(crate) tiles: usize,
@@ -87,6 +89,7 @@ impl Cuda {
             cache,
             active: rows.len() / 2,
             wide: false,
+            flash: false,
             prefill: false,
             fast: false,
             tiles: 0,
@@ -130,6 +133,43 @@ impl Cuda {
             && (n / width) as usize == plan.active
             && let LayerKv::Fp16 { k, v } = cache
         {
+            if plan.flash {
+                if plan.dim != 128
+                    || plan.groups == 0
+                    || !plan.heads.is_multiple_of(plan.groups)
+                    || plan.heads > 65535
+                    || !Arc::ptr_eq(plan.pages.stream(), &self.stream)
+                    || plan.rows.len() < 2 * plan.active
+                {
+                    return Err(CudaError::Layout);
+                }
+                let blocks = (plan.active as u32).div_ceil(16);
+                // SAFETY: upload verified one contiguous sequence within MAX_CONTEXT,
+                // valid page entries and cache bounds. Checks above enforce dim == 128,
+                // exact KV grouping, matching stream and row-table extent. Callers pass
+                // offset-0 or width-aligned f16 slices (4-byte aligned for q/out,
+                // 16-byte aligned for k/v). The kernel clamps padded rows and partial
+                // KV pages, and launches exactly 64 threads (two warps) per block.
+                unsafe {
+                    self.stream
+                        .launch_builder(&self.ops.flash_tile)
+                        .arg(&q)
+                        .arg(k)
+                        .arg(v)
+                        .arg(&plan.pages)
+                        .arg(&plan.rows)
+                        .arg(&(plan.active as u32))
+                        .arg(&plan.groups)
+                        .arg(&plan.dim)
+                        .arg(&mut out)
+                        .launch(grid(blocks, plan.heads, 64))?;
+                }
+                #[cfg(test)]
+                {
+                    self.routes.lock().unwrap().flash += 1;
+                }
+                return Ok(());
+            }
             if plan.tiles != 0 {
                 let tasks = plan
                     .rows

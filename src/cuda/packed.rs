@@ -53,6 +53,7 @@ impl DeviceBatch {
                 groups: layout.kv_heads as u32,
                 active: 0,
                 wide: false,
+                flash: false,
                 prefill: false,
                 fast: false,
                 tiles: 0,
@@ -118,7 +119,11 @@ impl DeviceBatch {
         } else {
             0
         };
-        p.wide = p.fast && attention::wide(gpu.experiment, (p.heads, p.groups, p.dim), b, p.parts);
+        p.flash =
+            p.fast && attention::flash(gpu.experiment, (p.heads, p.groups, p.dim), b, p.tiles);
+        p.wide = p.fast
+            && !p.flash
+            && attention::wide(gpu.experiment, (p.heads, p.groups, p.dim), b, p.parts);
         let rows = if p.tiles > 0 {
             // Append the work list to the existing row upload so no extra copy is launched.
             packed[..2 * n].copy_from_slice(&b.rows);
@@ -130,12 +135,7 @@ impl DeviceBatch {
         p.prefill = n >= 64
             && dim == 64
             && b.sequences == 1
-            && b.rows
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .enumerate()
-                .all(|(i, r)| r[0] == b.rows[0] && r[1] as usize == b.rows[1] as usize + i);
+            && attention::contiguous(b.rows.as_chunks::<2>().0);
         self.scored = b.scores.len();
         self.max_score = b.scores.iter().copied().max().unwrap_or(0) as usize;
         let stream = gpu.stream();
@@ -674,15 +674,200 @@ fn long_attention_matches_independent_rows() -> Result<(), Box<dyn std::error::E
                 Ok(result)
             };
             let expected = run(false)?;
+            let before_flash = gpu.direct_flash();
             let actual = run(true)?;
+            let expect_flash = gpu.flash_enabled()
+                && (heads, dim) == (16, 128)
+                && spans.len() == 1
+                && device.plan.tiles != 0;
+            assert_eq!(device.plan.flash, expect_flash, "flash flag for {spans:?}");
+            assert_eq!(
+                gpu.direct_flash() - before_flash,
+                usize::from(expect_flash),
+                "flash launch count for {spans:?}"
+            );
             assert!(
-                expected
-                    .iter()
-                    .zip(&actual)
-                    .all(|(a, b)| a.is_finite() && a == b),
-                "attention drift for {spans:?} D={dim}"
+                expected.iter().zip(&actual).all(|(a, b)| {
+                    a.is_finite()
+                        && b.is_finite()
+                        && if expect_flash {
+                            (a.to_f32() - b.to_f32()).abs() < 0.005
+                        } else {
+                            a == b
+                        }
+                }),
+                "attention drift for {spans:?} D={dim} flash={expect_flash}"
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA and VULK_T4_EXPERIMENT=flash on T4"]
+fn flash_attention_matches_reference() -> Result<(), Box<dyn std::error::Error>> {
+    let gpu = Cuda::new(0)?;
+    assert!(gpu.flash_enabled(), "build with VULK_T4_EXPERIMENT=flash");
+    let s = gpu.stream();
+    let layout = Attention {
+        heads: 16,
+        dim: 128,
+        kv_heads: 2,
+        block: BLOCK,
+        tables: &[],
+        rows: &[],
+    };
+    let width = layout.heads * layout.dim;
+    let pages = 1024usize;
+    let len = pages * BLOCK * layout.kv_heads * layout.dim;
+    let mut device = DeviceBatch::new(&gpu, layout, pages, 256, len, 4)?;
+    let table = s.alloc_zeros::<f16>(layout.dim * 8321)?;
+    let mut ids = s.alloc_zeros(256)?;
+    let mut tmp = s.alloc_zeros::<f16>(2 * 4 * 8 * layout.heads * (layout.dim + 2))?;
+    let mut batch = Batch::new(8321);
+    for (start, n, expected_flash) in [
+        (0usize, 128usize, false),
+        (128, 128, false),
+        (1, 256, true),
+        (200, 128, true),
+        (256, 63, false),
+        (256, 64, true),
+        (256, 65, true),
+        (256, 127, true),
+        (256, 128, true),
+        (304, 17, false),
+        (304, 79, true),
+        (1920, 128, true),
+        (2048, 128, true),
+        (3840, 128, true),
+        (257, 256, true),
+        (4095, 128, true),
+        (8192, 128, true),
+    ] {
+        batch.clear();
+        let end = start + n;
+        let count = end.div_ceil(BLOCK);
+        let map = |i: usize| ((i * 17 + 7) % pages) as u32;
+        let data = |size: usize, step: usize| {
+            (0..size)
+                .map(|i| f16::from_f32(((i * step) % 967) as f32 / 321. - 1.5))
+                .collect::<Vec<_>>()
+        };
+        let mut keys = data(len, 211);
+        let mut values = data(len, 163);
+        batch.push(&vec![1; n], start, (0..count).map(map), true)?;
+        let tail = (map(count - 1) as usize + 1) * BLOCK;
+        let unused = (tail - (count * BLOCK - end)) * layout.kv_heads * layout.dim
+            ..tail * layout.kv_heads * layout.dim;
+        keys[unused.clone()].fill(f16::NAN);
+        values[unused].fill(f16::NAN);
+        let cache = LayerKv::Fp16 {
+            k: s.clone_htod(&keys)?,
+            v: s.clone_htod(&values)?,
+        };
+        let total = width * n;
+        let q = s.clone_htod(&data(total, 97))?;
+        let mut out = s.alloc_zeros::<f16>(total)?;
+        let mut run = |fast| -> Result<Vec<f16>, CudaError> {
+            s.memcpy_htod(&vec![f16::NAN; total], &mut out)?;
+            device.plan.fast = fast;
+            device.upload(&gpu, &batch, &table, &mut ids)?;
+            assert_eq!(device.plan.flash, fast && expected_flash);
+            let before = gpu.direct_flash();
+            let tiles_before = gpu.direct_tiles();
+            gpu.attention_into(
+                &device.plan,
+                0,
+                q.as_view(),
+                &cache,
+                out.as_view_mut(),
+                Some((&mut tmp, &Timeline::default())),
+            )?;
+            assert_eq!(
+                gpu.direct_flash() - before,
+                usize::from(fast && expected_flash)
+            );
+            if fast && expected_flash {
+                assert_eq!(gpu.direct_tiles(), tiles_before);
+            }
+            let result = s.clone_dtoh(&out)?;
+            s.synchronize()?;
+            Ok(result)
+        };
+        let reference = run(false)?;
+        let actual = run(true)?;
+        let peak = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| {
+                assert!(
+                    a.is_finite() && b.is_finite(),
+                    "nonfinite flash output at {start}+{n}"
+                );
+                (a.to_f32() - b.to_f32()).abs()
+            })
+            .fold(0f32, f32::max);
+        assert!(peak < 0.005, "flash error {peak} at {start}+{n}");
+    }
+    // Outlier cancelling inputs stress split-P residuals and exp2 underflow.
+    batch.clear();
+    let (start, n) = (2048usize, 128usize);
+    let count = (start + n).div_ceil(BLOCK);
+    let map = |i: usize| ((i * 17 + 7) % pages) as u32;
+    batch.push(&vec![1; n], start, (0..count).map(map), true)?;
+    let mut keys = vec![f16::ZERO; len];
+    let mut values = vec![f16::ZERO; len];
+    for p in 0..count * BLOCK {
+        let slot = map(p / BLOCK) as usize * BLOCK + p % BLOCK;
+        for h in 0..layout.kv_heads {
+            let base = (slot * layout.kv_heads + h) * layout.dim;
+            keys[base] = f16::from_f32(40.0);
+            keys[base + 1] = f16::from_f32(-40.0);
+            values[base] = f16::from_f32(((p * 13 + h) % 17) as f32 - 8.0);
+        }
+    }
+    let mut queries = vec![f16::ZERO; width * n];
+    for row in 0..n {
+        for h in 0..layout.heads {
+            let base = (row * layout.heads + h) * layout.dim;
+            queries[base] = f16::from_f32(40.0);
+            queries[base + 1] = f16::from_f32(1.0);
+        }
+    }
+    let cache = LayerKv::Fp16 {
+        k: s.clone_htod(&keys)?,
+        v: s.clone_htod(&values)?,
+    };
+    let q = s.clone_htod(&queries)?;
+    let mut out = s.alloc_zeros::<f16>(queries.len())?;
+    let mut run = |fast| -> Result<Vec<f16>, CudaError> {
+        device.plan.fast = fast;
+        device.upload(&gpu, &batch, &table, &mut ids)?;
+        gpu.attention_into(
+            &device.plan,
+            0,
+            q.as_view(),
+            &cache,
+            out.as_view_mut(),
+            Some((&mut tmp, &Timeline::default())),
+        )?;
+        let result = s.clone_dtoh(&out)?;
+        s.synchronize()?;
+        Ok(result)
+    };
+    let reference = run(false)?;
+    let actual = run(true)?;
+    for (a, b) in reference.iter().zip(&actual) {
+        assert!(a.is_finite() && b.is_finite());
+        assert!((a.to_f32() - b.to_f32()).abs() < 0.005);
+    }
+    // Mixed batches must not enter the single-sequence flash kernel.
+    batch.clear();
+    batch.push(&vec![1; 64], 256, 0..20, true)?;
+    batch.push(&[1], 1024, 300..365, true)?;
+    device.plan.fast = true;
+    device.upload(&gpu, &batch, &table, &mut ids)?;
+    assert!(!device.plan.flash);
+    assert_ne!(device.plan.tiles, 0);
     Ok(())
 }

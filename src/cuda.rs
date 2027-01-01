@@ -289,8 +289,18 @@ impl Cuda {
     }
 
     #[cfg(test)]
+    pub(crate) fn flash_enabled(&self) -> bool {
+        self.experiment.flash
+    }
+
+    #[cfg(test)]
     pub(crate) fn direct_tiles(&self) -> [usize; 2] {
         self.routes.lock().unwrap().tiles
+    }
+
+    #[cfg(test)]
+    pub(crate) fn direct_flash(&self) -> usize {
+        self.routes.lock().unwrap().flash
     }
 
     #[cfg(test)]
@@ -300,11 +310,17 @@ impl Cuda {
             "attention routes {routes:?} experiment={:?}",
             self.experiment
         );
-        assert!(routes.tiles[0] > 0);
-        assert_eq!(
-            routes.tiles[1] > 0,
-            large && wide_prefill && self.experiment.prefill
-        );
+        if large && self.experiment.flash {
+            assert!(routes.flash > 0);
+            assert_eq!(routes.tiles, [0, 0]);
+        } else {
+            assert_eq!(routes.flash, 0);
+            assert!(routes.tiles[0] > 0);
+            assert_eq!(
+                routes.tiles[1] > 0,
+                large && wide_prefill && self.experiment.prefill
+            );
+        }
         if decode {
             let wide = large && self.experiment.decode;
             assert!(routes.scans[usize::from(wide)] > 0);

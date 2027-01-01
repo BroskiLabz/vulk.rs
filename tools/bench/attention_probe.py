@@ -70,6 +70,8 @@ def kernel(root=Path("run/kernels")):
         names += [b"tile", b"parts", b"merge"]
     if b"paged_gqa_parts4(" in source:
         names += [b"tile4", b"parts4"]
+    if b"paged_gqa_flash(" in source:
+        names += [b"flash"]
     return {name: lookup(name) for name in names}
 
 
@@ -122,6 +124,13 @@ def test(fn, heads, dim, n, t, writer, *, sweep=False, contiguous=False):
         tile = b"tile4" if b"tile4" in fn and dim == 128 and n - t >= 2048 else b"tile"
         extra.append(
             ("tile", lambda: launch(tile, t // 8, 8, [*args, tasks, 2, dim, out]))
+        )
+    if b"flash" in fn and t == 128 and dim == 128 and heads == 16 and n - t >= 256:
+        extra.append(
+            (
+                "flash",
+                lambda: launch(b"flash", (t + 15) // 16, 2, [*args, t, 2, dim, out]),
+            )
         )
     if b"parts" in fn and t == 1:
         scratch = torch.empty((heads, 8, dim + 2), device="cuda", dtype=torch.float32)
