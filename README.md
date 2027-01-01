@@ -1,5 +1,7 @@
 # vulk.rs
 
+[![Regression checks](https://github.com/BroskiLabz/vulk.rs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/BroskiLabz/vulk.rs/actions/workflows/ci.yml)
+
 Rust inference engine for text generation. [Architecture](docs/architecture.md) · [Diagram](Architecture.svg)
 
 [Phase 9.2](docs/phase-9.2.md) covers long-context attention and the updated T4 benchmarks.
@@ -598,12 +600,52 @@ The default build runs on Apple silicon without CUDA, Python or checkpoint downl
 cargo build --locked --release
 cargo test --locked
 cargo test --locked --all-features
-cargo fmt --check
+cargo fmt --all --check
 cargo clippy --locked --all-features --all-targets -- -D warnings
+cargo check --locked --all-targets --features cuda
+cargo check --locked --all-targets --features server
+cargo check --locked --all-targets --features nccl
+cargo run --locked --features server --bin vulk-server -- --help
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
 ```
 
 The all-features command also runs the host layout, capacity and RoPE tests.
 Tests marked ignored need external files or a CUDA device. Run the suite below to include them.
+
+### Continuous integration
+
+[Regression checks](.github/workflows/ci.yml) run on pull requests and pushes to
+`main`. The Linux runners check the Rust feature combinations and server CLI.
+CUDA kernels still need the T4 checks below. To reproduce the Python checks
+on Linux x86-64 with Python 3.11, ShellCheck and actionlint installed, run
+
+```sh
+python3.11 -m venv .venv
+. .venv/bin/activate
+export PIP_CONSTRAINT=tools/reference/requirements-ci.txt
+python -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu torch
+grep -Ev '^(--|torch==|nvidia-)' tools/reference/requirements.txt > .venv/reference.txt
+python -m pip install --only-binary=:all: -r .venv/reference.txt pytest ruff
+unset PIP_CONSTRAINT
+python -m pip check
+ruff check tools/reference tools/bench
+ruff format --check tools/reference tools/bench
+shellcheck tools/reference/*.sh
+OMP_NUM_THREADS=2 python -m pytest -q tools/reference tools/bench
+actionlint
+```
+
+The workflow also validates the recorded Phase 9 and 9.1 CSVs. Dependency review
+blocks new high and critical advisories on pull requests. Dependabot proposes
+weekly version updates. Review changes to reference libraries and CUDA wheels
+against the pinned models before merging.
+
+The [security audit](.github/workflows/security.yml) runs on Mondays and on
+manual dispatch. Cargo changes also trigger the Rust audit. Use
+`cargo deny --locked check -W unmaintained advisories bans sources` to reproduce
+it and `cargo deny --locked list` to inspect licenses. The Python audit checks
+the installed CPU environment and direct CUDA pins against PyPI advisories.
+Check the run summary and logs for affected versions or scanner failures.
 
 ## Reproduce the checks on a T4
 
