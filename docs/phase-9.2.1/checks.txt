@@ -1,0 +1,168 @@
+=== v4suite ===
+test result: ok. 124 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 208.99s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 65.94s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.61s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.25s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.51s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.12s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.64s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 137.93s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.03s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 61.36s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.27s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 28.15s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 249.46s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+=== focused6 ===
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 131 filtered out; finished in 12.12s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 2.85s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 139.77s
+context=8192 batch=1 round=1 elapsed=3.742833981s trial=3.742667796s completed=1 cancelled=0 failed=0 free=14374731776 first_p95=Some(3.469524684s) itl_p95=Some(8.982424ms) replayed=0 preemptions=0 tokens_s=8.55
+context=8192 batch=1 round=2 elapsed=7.431929494s trial=3.688955462s completed=2 cancelled=0 failed=0 free=14374731776 first_p95=Some(3.469524684s) itl_p95=Some(9.080105ms) replayed=0 preemptions=0 tokens_s=8.67
+context=16384 batch=1 round=1 elapsed=13.190277628s trial=13.190162261s completed=1 cancelled=0 failed=0 free=14274068480 first_p95=Some(12.810204183s) itl_p95=Some(12.509524ms) replayed=0 preemptions=0 tokens_s=2.43
+context=16384 batch=1 round=2 elapsed=26.580079491s trial=13.389680865s completed=2 cancelled=0 failed=0 free=14274068480 first_p95=Some(13.003661421s) itl_p95=Some(12.685208ms) replayed=0 preemptions=0 tokens_s=2.39
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 43.87s
+context=8192 batch=1 round=1 elapsed=12.744015033s trial=12.743879256s completed=1 cancelled=0 failed=0 free=8964079616 first_p95=Some(11.618810096s) itl_p95=Some(36.516048ms) replayed=0 preemptions=0 tokens_s=2.51
+context=8192 batch=1 round=2 elapsed=25.717489641s trial=12.973314353s completed=2 cancelled=0 failed=0 free=8964079616 first_p95=Some(11.835038626s) itl_p95=Some(36.989836ms) replayed=0 preemptions=0 tokens_s=2.47
+context=16384 batch=1 round=1 elapsed=42.579040348s trial=42.578884728s completed=1 cancelled=0 failed=0 free=8662089728 first_p95=Some(41.181357415s) itl_p95=Some(45.320452ms) replayed=0 preemptions=0 tokens_s=0.75
+context=16384 batch=1 round=2 elapsed=84.486716246s trial=41.907523296s completed=2 cancelled=0 failed=0 free=8662089728 first_p95=Some(41.181357415s) itl_p95=Some(45.293718ms) replayed=0 preemptions=0 tokens_s=0.76
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 152.38s
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+=== pr6 ===
+test phase9_pressure ... pressure 0.5B pages=68 kv=fp16 policy=Off median=163.366219ms replay=0 gap95=Some(6.546635ms) kv=KvMetrics { payload_bytes: 13369344, scale_bytes: 0, draft_bytes: 0, page_bytes: 196608, host_capacity: 0, host_used: 0, pinned_bytes: 0, inflight_pages: 0, saved_requests: 0, offloads: 0, restores: 0, offload_bytes: 0, restore_bytes: 0, transfer_time: 0ns, transfer: Timings([]), ineligible: 0, capacity_misses: 0, deadline_skips: 0, cost_skips: 0, transfer_failures: 0, fallbacks: 0, overlaps: 0 }
+pressure 0.5B pages=64 kv=fp16 policy=Off median=293.89018ms replay=2560 gap95=Some(6.369819ms) kv=KvMetrics { payload_bytes: 12582912, scale_bytes: 0, draft_bytes: 0, page_bytes: 196608, host_capacity: 0, host_used: 0, pinned_bytes: 0, inflight_pages: 0, saved_requests: 0, offloads: 0, restores: 0, offload_bytes: 0, restore_bytes: 0, transfer_time: 0ns, transfer: Timings([]), ineligible: 0, capacity_misses: 0, deadline_skips: 0, cost_skips: 0, transfer_failures: 0, fallbacks: 5, overlaps: 0 }
+pressure 0.5B pages=64 kv=fp16 policy=Always median=245.958044ms replay=0 gap95=Some(12.445329ms) kv=KvMetrics { payload_bytes: 12582912, scale_bytes: 0, draft_bytes: 0, page_bytes: 196608, host_capacity: 67108864, host_used: 0, pinned_bytes: 4194304, inflight_pages: 0, saved_requests: 0, offloads: 5, restores: 5, offload_bytes: 31457280, restore_bytes: 31457280, transfer_time: 40.888077ms, transfer: Timings([1.771288ms, 5.426041ms, 3.390959ms, 3.356943ms, 3.27294ms, 5.803267ms, 5.223016ms, 5.388967ms, 1.788707ms, 5.465949ms]), ineligible: 0, capacity_misses: 0, deadline_skips: 0, cost_skips: 0, transfer_failures: 0, fallbacks: 0, overlaps: 0 }
+pressure 0.5B pages=64 kv=fp16 policy=Auto median=242.027501ms replay=0 gap95=Some(12.324029ms) kv=KvMetrics { payload_bytes: 12582912, scale_bytes: 0, draft_bytes: 0, page_bytes: 196608, host_capacity: 67108864, host_used: 0, pinned_bytes: 4194304, inflight_pages: 0, saved_requests: 0, offloads: 5, restores: 5, offload_bytes: 31457280, restore_bytes: 31457280, transfer_time: 40.270385ms, transfer: Timings([1.954062ms, 5.432034ms, 3.353493ms, 3.730812ms, 3.318725ms, 3.438146ms, 5.288187ms, 6.36144ms, 1.879779ms, 5.513707ms]), ineligible: 0, capacity_misses: 0, deadline_skips: 0, cost_skips: 0, transfer_failures: 0, fallbacks: 0, overlaps: 0 }
+pressure 0.5B pages=68 kv=int8 policy=Off median=249.428971ms replay=0 gap95=Some(6.660949ms) kv=KvMetrics { payload_bytes: 6684672, scale_bytes: 208896, draft_bytes: 0, page_bytes: 101376, host_capacity: 0, host_used: 0, pinned_bytes: 0, inflight_pages: 0, saved_requests: 0, offloads: 0, restores: 0, offload_bytes: 0, restore_bytes: 0, transfer_time: 0ns, transfer: Timings([]), ineligible: 0, capacity_misses: 0, deadline_skips: 0, cost_skips: 0, transfer_failures: 0, fallbacks: 0, overlaps: 0 }
+pressure 0.5B pages=64 kv=int8 policy=Off median=398.536662ms replay=2560 gap95=Some(6.903921ms) kv=KvMetrics { payload_bytes: 6291456, scale_bytes: 196608, draft_bytes: 0, page_bytes: 101376, host_capacity: 0, host_used: 0, pinned_bytes: 0, inflight_pages: 0, saved_requests: 0, offloads: 0, restores: 0, offload_bytes: 0, restore_bytes: 0, transfer_time: 0ns, transfer: Timings([]), ineligible: 0, capacity_misses: 0, deadline_skips: 0, cost_skips: 0, transfer_failures: 0, fallbacks: 5, overlaps: 0 }
+pressure 0.5B pages=64 kv=int8 policy=Always median=341.772924ms replay=0 gap95=Some(15.738667ms) kv=KvMetrics { payload_bytes: 6291456, scale_bytes: 196608, draft_bytes: 0, page_bytes: 101376, host_capacity: 67108864, host_used: 0, pinned_bytes: 4194304, inflight_pages: 0, saved_requests: 0, offloads: 5, restores: 5, offload_bytes: 16220160, restore_bytes: 16220160, transfer_time: 62.619146ms, transfer: Timings([1.59241ms, 10.367477ms, 5.270818ms, 5.7812ms, 5.065651ms, 5.525244ms, 8.812195ms, 9.286286ms, 1.673663ms, 9.244202ms]), ineligible: 0, capacity_misses: 0, deadline_skips: 0, cost_skips: 0, transfer_failures: 0, fallbacks: 0, overlaps: 0 }
+pressure 0.5B pages=64 kv=int8 policy=Auto median=338.966013ms replay=0 gap95=Some(15.699123ms) kv=KvMetrics { payload_bytes: 6291456, scale_bytes: 196608, draft_bytes: 0, page_bytes: 101376, host_capacity: 67108864, host_used: 0, pinned_bytes: 4194304, inflight_pages: 0, saved_requests: 0, offloads: 5, restores: 5, offload_bytes: 16220160, restore_bytes: 16220160, transfer_time: 61.072134ms, transfer: Timings([1.533223ms, 9.257548ms, 5.153127ms, 5.426004ms, 5.104672ms, 5.574279ms, 8.705874ms, 9.606316ms, 1.520376ms, 9.190715ms]), ineligible: 0, capacity_misses: 0, deadline_skips: 0, cost_skips: 0, transfer_failures: 0, fallbacks: 0, overlaps: 0 }
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 84.77s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 63.10s
+context=4096 batch=3 round=1 elapsed=1.597883936s trial=1.567654444s completed=3 cancelled=1 failed=0 free=14368440320 first_p95=Some(1.331652172s) itl_p95=Some(56.459848ms) replayed=0 preemptions=0 tokens_s=61.24
+context=4096 batch=3 round=2 elapsed=3.159397937s trial=1.549788089s completed=6 cancelled=2 failed=0 free=14368440320 first_p95=Some(1.331652172s) itl_p95=Some(56.457387ms) replayed=0 preemptions=0 tokens_s=61.94
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 9.91s
+context=4096 batch=3 round=1 elapsed=5.955378867s trial=5.90753042s completed=3 cancelled=1 failed=0 free=8985051136 first_p95=Some(4.874309516s) itl_p95=Some(189.542849ms) replayed=0 preemptions=0 tokens_s=16.25
+context=4096 batch=3 round=2 elapsed=12.038578612s trial=6.02896902s completed=6 cancelled=2 failed=0 free=8985051136 first_p95=Some(4.950218051s) itl_p95=Some(192.751884ms) replayed=0 preemptions=0 tokens_s=15.92
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 35.27s
+=== san6 ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 136 filtered out; finished in 8.02s
+========= ERROR SUMMARY: 0 errors
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 136 filtered out; finished in 458.35s
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 136 filtered out; finished in 2.94s
+========= ERROR SUMMARY: 0 errors
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 136 filtered out; finished in 7.67s
+========= ERROR SUMMARY: 0 errors
+=== q6a ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 136 filtered out; finished in 359.95s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 136 filtered out; finished in 119.24s
+retrieval 3B beginning 14/20
+retrieval 3B middle 16/20
+retrieval 3B end 17/20
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 136 filtered out; finished in 546.42s
+=== q6b ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 136 filtered out; finished in 107.45s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 136 filtered out; finished in 28.60s
+retrieval 0.5B beginning 6/20
+retrieval 0.5B middle 12/20
+retrieval 0.5B end 18/20
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 136 filtered out; finished in 141.29s
+=== bound6 ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 136 filtered out; finished in 244.37s
+=== http6 ===
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+3B HTTP and SSE checks passed, cancellation reclaimed pages
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+3B HTTP and SSE checks passed, cancellation reclaimed pages
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+3B HTTP and SSE checks passed, cancellation reclaimed pages
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+3B HTTP and SSE checks passed, cancellation reclaimed pages
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+3B HTTP and SSE checks passed, cancellation reclaimed pages
+=== dual6 ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 136 filtered out; finished in 10.37s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 309.86s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 5.05s
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+3B HTTP and SSE checks passed, cancellation reclaimed pages
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+3B HTTP and SSE checks passed, cancellation reclaimed pages
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+3B HTTP and SSE checks passed, cancellation reclaimed pages
+=== fresh session ===
+run/target/release/vulk-server: OK
+base/target/release/vulk-server: OK
+bin/llama-server: OK
+3B.gguf: OK
+ref/score-0.5B.json: OK
+confirm Fri Dec 25 01:46:53 PM UTC 2026
+legacy Fri Dec 25 02:01:23 PM UTC 2026
+stages Fri Dec 25 02:08:11 PM UTC 2026
+arc Fri Dec 25 02:11:15 PM UTC 2026
+http Fri Dec 25 02:12:07 PM UTC 2026
+run/target/release/vulk-server: OK
+base/target/release/vulk-server: OK
+bin/llama-server: OK
+3B.gguf: OK
+ref/score-0.5B.json: OK
+0.5B fp16 execution auto speculation off
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+3B fp16 execution auto speculation off
+3B HTTP and SSE checks passed, cancellation reclaimed pages
+0.5B fp16 execution auto speculation history
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+3B fp16 execution auto speculation history
+3B HTTP and SSE checks passed, cancellation reclaimed pages
+0.5B fp16 execution auto speculation model
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+3B fp16 execution auto speculation model
+3B HTTP and SSE checks passed, cancellation reclaimed pages
+0.5B fp16 execution auto speculation auto
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+3B fp16 execution auto speculation auto
+3B HTTP and SSE checks passed, cancellation reclaimed pages
+0.5B fp16 execution direct speculation off
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+3B fp16 execution direct speculation off
+3B HTTP and SSE checks passed, cancellation reclaimed pages
+0.5B fp16 execution auto speculation off
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+=== finalsuite ===
+test result: ok. 124 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 148.02s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 64.95s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.64s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.13s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.34s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.13s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.60s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 135.97s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.40s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 64.95s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.53s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 28.67s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 249.50s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s

@@ -329,6 +329,10 @@ mod tests {
         long.size_pool(&c, small, Some(16), 2).unwrap();
         let full = long.pool_minimum(&c, (2, 4), None).unwrap();
         assert_eq!(full - small, (2048 - 16) * (576 << 10));
+        for (budget, pages) in [(full - 1, 2047), (full, 2048), (full + 1, 2048)] {
+            long.size_pool(&c, budget, None, 2).unwrap();
+            assert_eq!(long.pages, pages);
+        }
         let mut pooled = Layout::new(&c, Some(4096)).unwrap();
         assert!(pooled.size_pool(&c, 0, None, 32).is_err());
         assert!(pooled.size_pool(&c, 1 << 30, Some(u32::MAX), 32).is_err());

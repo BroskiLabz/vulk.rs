@@ -782,3 +782,5 @@ fn check_contexts(
 }
 
 mod quality;
+
+mod decode_profile;

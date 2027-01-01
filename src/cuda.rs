@@ -101,6 +101,9 @@ pub struct Versions {
 
 pub struct Cuda {
     capture_owner: std::sync::Mutex<()>,
+    experiment: attention::Experiment,
+    #[cfg(test)]
+    routes: std::sync::Mutex<attention::Routes>,
     blas: CudaBlas,
     packed_blas: CudaBlas,
     stream: Arc<CudaStream>,
@@ -224,13 +227,20 @@ impl Cuda {
             )
             .result()?;
         }
-        let source = compiler::PRODUCTION;
+        let experiment = attention::Experiment::select(
+            option_env!("VULK_T4_EXPERIMENT"),
+            context.name()? == "Tesla T4",
+        )?;
+        let source = [experiment.defines(), compiler::PRODUCTION].concat();
         #[cfg(test)]
-        let source = compiler::with_quality(source);
+        let source = compiler::with_quality(&source);
         let ptx = compiler::compile(source)?;
         let module = context.load_module(ptx)?;
         Ok(Self {
             capture_owner: Default::default(),
+            experiment,
+            #[cfg(test)]
+            routes: Default::default(),
             worker: Default::default(),
             stream,
             blas,
@@ -269,6 +279,59 @@ impl Cuda {
         }
         Ok((self.worker.get().ok_or(CudaError::Layout)?, Some(owner)))
     }
+    pub(crate) fn experimental_mlp(&self) -> bool {
+        self.experiment.mlp
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prefill_enabled(&self) -> bool {
+        self.experiment.prefill
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flash_enabled(&self) -> bool {
+        self.experiment.flash
+    }
+
+    #[cfg(test)]
+    pub(crate) fn direct_tiles(&self) -> [usize; 2] {
+        self.routes.lock().unwrap().tiles
+    }
+
+    #[cfg(test)]
+    pub(crate) fn direct_flash(&self) -> usize {
+        self.routes.lock().unwrap().flash
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_long_routes(&self, large: bool, wide_prefill: bool, decode: bool) {
+        let routes = self.routes.lock().unwrap();
+        println!(
+            "attention routes {routes:?} experiment={:?}",
+            self.experiment
+        );
+        if large && self.experiment.flash {
+            assert!(routes.flash > 0);
+            assert_eq!(routes.tiles, [0, 0]);
+        } else {
+            assert_eq!(routes.flash, 0);
+            assert!(routes.tiles[0] > 0);
+            assert_eq!(
+                routes.tiles[1] > 0,
+                large && wide_prefill && self.experiment.prefill
+            );
+        }
+        if decode {
+            let wide = large && self.experiment.decode;
+            assert!(routes.scans[usize::from(wide)] > 0);
+            assert_eq!(routes.scans[usize::from(!wide)], 0);
+        }
+        assert_eq!(routes.fallback, [0, 0], "MLP override fell back");
+        for count in routes.accepted {
+            assert_eq!(count > 0, large && self.experiment.mlp);
+        }
+    }
+
     pub fn stream(&self) -> &Arc<CudaStream> {
         &self.stream
     }
@@ -346,7 +409,17 @@ impl Cuda {
         width: usize,
         out: CudaViewMut<'_, f16>,
     ) -> Result<(), CudaError> {
-        self.gemm_into(&self.blas, x, w, width, out)
+        self.gemm_into(&self.blas, x, w, width, out, false)
+    }
+
+    pub(crate) fn prefill_linear_into(
+        &self,
+        x: CudaView<'_, f16>,
+        w: &CudaSlice<f16>,
+        width: usize,
+        out: CudaViewMut<'_, f16>,
+    ) -> Result<(), CudaError> {
+        self.gemm_into(&self.blas, x, w, width, out, true)
     }
 
     fn gemm_into(
@@ -356,6 +429,7 @@ impl Cuda {
         w: &impl driver::DevicePtr<f16>,
         width: usize,
         mut out: CudaViewMut<'_, f16>,
+        tiled: bool,
     ) -> Result<(), CudaError> {
         let cfg = self.projection(&x, w, width)?;
         if out.len() != cfg.m as usize * cfg.n as usize || !Arc::ptr_eq(out.stream(), &self.stream)
@@ -363,6 +437,64 @@ impl Cuda {
             return Err(CudaError::Layout);
         }
         self.stream.context().bind_to_thread()?;
+        if tiled
+            && self.experiment.mlp
+            && let Some(algo) = attention::mlp_algorithm(cfg.n, cfg.k, cfg.m)
+        {
+            use cublas::sys::{
+                cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED, cudaDataType_t::CUDA_R_16F,
+            };
+            use driver::{DevicePtr, DevicePtrMut};
+            let result = {
+                let (a, _a) = w.device_ptr(&self.stream);
+                let (b, _b) = x.device_ptr(&self.stream);
+                let (c, _c) = out.device_ptr_mut(&self.stream);
+                // SAFETY: projection verified strides, dimensions and stream ownership.
+                // The handle uses host scalars. Keep all three stream guards alive.
+                unsafe {
+                    cublas::result::gemm_ex(
+                        *blas.handle(),
+                        cfg.transa,
+                        cfg.transb,
+                        cfg.m,
+                        cfg.n,
+                        cfg.k,
+                        (&1f32 as *const f32).cast(),
+                        a as _,
+                        CUDA_R_16F,
+                        cfg.lda,
+                        b as _,
+                        CUDA_R_16F,
+                        cfg.ldb,
+                        (&0f32 as *const f32).cast(),
+                        c as _,
+                        CUDA_R_16F,
+                        cfg.ldc,
+                        CUBLAS_COMPUTE_32F,
+                        algo,
+                    )
+                }
+            };
+            #[cfg(test)]
+            let shape = usize::from(cfg.k == 11008);
+            match result {
+                Ok(()) => {
+                    #[cfg(test)]
+                    {
+                        self.routes.lock().unwrap().accepted[shape] += 1;
+                    }
+                    return Ok(());
+                }
+                Err(cublas::result::CublasError(CUBLAS_STATUS_NOT_SUPPORTED)) => {
+                    #[cfg(test)]
+                    {
+                        self.routes.lock().unwrap().fallback[shape] += 1;
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         // SAFETY: extents were checked above, output is disjoint and all use the handle's stream.
         unsafe { blas.gemm(cfg, w, &x, &mut out)? };
         Ok(())

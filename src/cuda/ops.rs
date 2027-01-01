@@ -25,6 +25,9 @@ kernel_set! {
     gate_up: "gate_up",
     residual_norm: "residual_norm",
     tile_attention: "paged_gqa_tile",
+    wide_tile: "paged_gqa_tile4",
+    flash_tile: "paged_gqa_flash",
+    wide_scan: "paged_gqa_parts4",
     partial_attention: "paged_gqa_parts",
     merge_attention: "paged_gqa_merge",
     half_attention: "paged_gqa_half",
@@ -44,9 +47,11 @@ pub(crate) struct DeviceAttention {
     rows: CudaSlice<u32>,
     cache: usize,
     active: usize,
+    wide: bool,
+    flash: bool,
     prefill: bool,
     pub(crate) fast: bool,
-    tiles: usize,
+    pub(crate) tiles: usize,
     parts: u32,
     split: bool,
     dim: u32,
@@ -83,6 +88,8 @@ impl Cuda {
             rows: self.stream.clone_htod(&rows)?,
             cache,
             active: rows.len() / 2,
+            wide: false,
+            flash: false,
             prefill: false,
             fast: false,
             tiles: 0,
@@ -102,7 +109,7 @@ impl Cuda {
         q: CudaView<'_, f16>,
         cache: &LayerKv,
         mut out: CudaViewMut<'_, T>,
-        scratch: Option<&mut CudaSlice<f16>>,
+        scratch: Option<(&mut CudaSlice<f16>, &Timeline)>,
     ) -> Result<(), CudaError> {
         cache.check(self, plan)?;
         let n = self.extent(&q)?;
@@ -126,6 +133,43 @@ impl Cuda {
             && (n / width) as usize == plan.active
             && let LayerKv::Fp16 { k, v } = cache
         {
+            if plan.flash {
+                if plan.dim != 128
+                    || plan.groups == 0
+                    || !plan.heads.is_multiple_of(plan.groups)
+                    || plan.heads > 65535
+                    || !Arc::ptr_eq(plan.pages.stream(), &self.stream)
+                    || plan.rows.len() < 2 * plan.active
+                {
+                    return Err(CudaError::Layout);
+                }
+                let blocks = (plan.active as u32).div_ceil(16);
+                // SAFETY: upload verified one contiguous sequence within MAX_CONTEXT,
+                // valid page entries and cache bounds. Checks above enforce dim == 128,
+                // exact KV grouping, matching stream and row-table extent. Callers pass
+                // offset-0 or width-aligned f16 slices (4-byte aligned for q/out,
+                // 16-byte aligned for k/v). The kernel clamps padded rows and partial
+                // KV pages, and launches exactly 64 threads (two warps) per block.
+                unsafe {
+                    self.stream
+                        .launch_builder(&self.ops.flash_tile)
+                        .arg(&q)
+                        .arg(k)
+                        .arg(v)
+                        .arg(&plan.pages)
+                        .arg(&plan.rows)
+                        .arg(&(plan.active as u32))
+                        .arg(&plan.groups)
+                        .arg(&plan.dim)
+                        .arg(&mut out)
+                        .launch(grid(blocks, plan.heads, 64))?;
+                }
+                #[cfg(test)]
+                {
+                    self.routes.lock().unwrap().flash += 1;
+                }
+                return Ok(());
+            }
             if plan.tiles != 0 {
                 let tasks = plan
                     .rows
@@ -133,7 +177,11 @@ impl Cuda {
                 // SAFETY: upload built disjoint tiles from the checked absolute rows.
                 unsafe {
                     self.stream
-                        .launch_builder(&self.ops.tile_attention)
+                        .launch_builder(if plan.wide {
+                            &self.ops.wide_tile
+                        } else {
+                            &self.ops.tile_attention
+                        })
                         .arg(&q)
                         .arg(k)
                         .arg(v)
@@ -145,10 +193,14 @@ impl Cuda {
                         .arg(&mut out)
                         .launch(grid(plan.tiles as u32, plan.heads, 256))?;
                 }
+                #[cfg(test)]
+                {
+                    self.routes.lock().unwrap().tiles[usize::from(plan.wide)] += 1;
+                }
                 return Ok(());
             }
             if plan.parts != 0 {
-                let scratch = scratch.ok_or(CudaError::Layout)?;
+                let (scratch, timeline) = scratch.ok_or(CudaError::Layout)?;
                 self.extent(scratch)?;
                 let parts = plan.parts;
                 let len =
@@ -160,7 +212,11 @@ impl Cuda {
                 unsafe {
                     let mut tmp = scratch.transmute_mut::<f32>(len).ok_or(CudaError::Layout)?;
                     self.stream
-                        .launch_builder(&self.ops.partial_attention)
+                        .launch_builder(if plan.wide {
+                            &self.ops.wide_scan
+                        } else {
+                            &self.ops.partial_attention
+                        })
                         .arg(&q)
                         .arg(k)
                         .arg(v)
@@ -170,6 +226,7 @@ impl Cuda {
                         .arg(&plan.dim)
                         .arg(&mut tmp)
                         .launch(cfg)?;
+                    timeline.layer(self, "kv_scan")?;
                     self.stream
                         .launch_builder(&self.ops.merge_attention)
                         .arg(&tmp.slice(..))
@@ -177,6 +234,10 @@ impl Cuda {
                         .arg(&plan.dim)
                         .arg(&mut out)
                         .launch(grid(n / width, plan.heads, 32))?;
+                }
+                #[cfg(test)]
+                {
+                    self.routes.lock().unwrap().scans[usize::from(plan.wide)] += 1;
                 }
                 return Ok(());
             }

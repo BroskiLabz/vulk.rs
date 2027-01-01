@@ -1,0 +1,135 @@
+=== attention ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 5.53s
+=== finalgraph ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 216.78s
+=== finalstages ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 32.45s
+=== gpu ===
+test result: ok. 125 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 157.83s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 67.70s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.98s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.67s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.62s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.13s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.53s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 136.27s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 25.64s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 62.72s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.85s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 30.65s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 275.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+=== focus ===
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 133 filtered out; finished in 13.21s
+=== smol ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 2.69s
+=== pressure ===
+pressure 0.5B pages=64 kv=fp16 policy=Off median=256.073489ms replay=2560 gap95=Some(8.015801ms) kv=KvMetrics { payload_bytes: 12582912, scale_bytes: 0, draft_bytes: 0, page_bytes: 196608, host_capacity: 0, host_used: 0, pinned_bytes: 0, inflight_pages: 0, saved_requests: 0, offloads: 0, restores: 0, offload_bytes: 0, restore_bytes: 0, transfer_time: 0ns, transfer: Timings([]), ineligible: 0, capacity_misses: 0, deadline_skips: 0, cost_skips: 0, transfer_failures: 0, fallbacks: 5, overlaps: 0 }
+pressure 0.5B pages=64 kv=fp16 policy=Always median=214.676167ms replay=0 gap95=Some(11.747159ms) kv=KvMetrics { payload_bytes: 12582912, scale_bytes: 0, draft_bytes: 0, page_bytes: 196608, host_capacity: 67108864, host_used: 0, pinned_bytes: 4194304, inflight_pages: 0, saved_requests: 0, offloads: 5, restores: 5, offload_bytes: 31457280, restore_bytes: 31457280, transfer_time: 39.975399ms, transfer: Timings([1.986177ms, 5.712586ms, 3.286474ms, 3.735944ms, 3.277945ms, 3.769783ms, 4.842167ms, 5.933644ms, 1.699784ms, 5.730895ms]), ineligible: 0, capacity_misses: 0, deadline_skips: 0, cost_skips: 0, transfer_failures: 0, fallbacks: 0, overlaps: 0 }
+pressure 0.5B pages=64 kv=fp16 policy=Auto median=215.475004ms replay=0 gap95=Some(11.7815ms) kv=KvMetrics { payload_bytes: 12582912, scale_bytes: 0, draft_bytes: 0, page_bytes: 196608, host_capacity: 67108864, host_used: 0, pinned_bytes: 4194304, inflight_pages: 0, saved_requests: 0, offloads: 5, restores: 5, offload_bytes: 31457280, restore_bytes: 31457280, transfer_time: 39.727419ms, transfer: Timings([1.722823ms, 5.815538ms, 3.22751ms, 3.929588ms, 3.26158ms, 3.766381ms, 4.97672ms, 5.647498ms, 1.65136ms, 5.728421ms]), ineligible: 0, capacity_misses: 0, deadline_skips: 0, cost_skips: 0, transfer_failures: 0, fallbacks: 0, overlaps: 0 }
+pressure 0.5B pages=68 kv=int8 policy=Off median=224.546926ms replay=0 gap95=Some(6.378551ms) kv=KvMetrics { payload_bytes: 6684672, scale_bytes: 208896, draft_bytes: 0, page_bytes: 101376, host_capacity: 0, host_used: 0, pinned_bytes: 0, inflight_pages: 0, saved_requests: 0, offloads: 0, restores: 0, offload_bytes: 0, restore_bytes: 0, transfer_time: 0ns, transfer: Timings([]), ineligible: 0, capacity_misses: 0, deadline_skips: 0, cost_skips: 0, transfer_failures: 0, fallbacks: 0, overlaps: 0 }
+pressure 0.5B pages=64 kv=int8 policy=Off median=359.094472ms replay=2560 gap95=Some(6.557683ms) kv=KvMetrics { payload_bytes: 6291456, scale_bytes: 196608, draft_bytes: 0, page_bytes: 101376, host_capacity: 0, host_used: 0, pinned_bytes: 0, inflight_pages: 0, saved_requests: 0, offloads: 0, restores: 0, offload_bytes: 0, restore_bytes: 0, transfer_time: 0ns, transfer: Timings([]), ineligible: 0, capacity_misses: 0, deadline_skips: 0, cost_skips: 0, transfer_failures: 0, fallbacks: 5, overlaps: 0 }
+pressure 0.5B pages=64 kv=int8 policy=Always median=307.978644ms replay=0 gap95=Some(15.586504ms) kv=KvMetrics { payload_bytes: 6291456, scale_bytes: 196608, draft_bytes: 0, page_bytes: 101376, host_capacity: 67108864, host_used: 0, pinned_bytes: 4194304, inflight_pages: 0, saved_requests: 0, offloads: 5, restores: 5, offload_bytes: 16220160, restore_bytes: 16220160, transfer_time: 63.201717ms, transfer: Timings([1.631234ms, 9.741178ms, 5.546139ms, 5.95792ms, 4.984764ms, 5.709649ms, 8.755679ms, 9.449814ms, 1.847754ms, 9.577586ms]), ineligible: 0, capacity_misses: 0, deadline_skips: 0, cost_skips: 0, transfer_failures: 0, fallbacks: 0, overlaps: 0 }
+pressure 0.5B pages=64 kv=int8 policy=Auto median=314.887322ms replay=0 gap95=Some(16.110172ms) kv=KvMetrics { payload_bytes: 6291456, scale_bytes: 196608, draft_bytes: 0, page_bytes: 101376, host_capacity: 67108864, host_used: 0, pinned_bytes: 4194304, inflight_pages: 0, saved_requests: 0, offloads: 5, restores: 5, offload_bytes: 16220160, restore_bytes: 16220160, transfer_time: 71.478492ms, transfer: Timings([1.614643ms, 9.925512ms, 5.24792ms, 6.395669ms, 5.177437ms, 6.25395ms, 9.247471ms, 9.295253ms, 1.639069ms, 16.681568ms]), ineligible: 0, capacity_misses: 0, deadline_skips: 0, cost_skips: 0, transfer_failures: 0, fallbacks: 0, overlaps: 0 }
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 85.34s
+=== san-memcheck ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 9.05s
+========= ERROR SUMMARY: 0 errors
+=== san-synccheck ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 8.67s
+========= ERROR SUMMARY: 0 errors
+=== san-initcheck ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 13.55s
+========= ERROR SUMMARY: 0 errors
+=== san-racecheck ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 675.50s
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
+=== q-0.5B-phase9_long_attention_quality ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 106.73s
+=== q-0.5B-phase9_long_decode_quality ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 28.82s
+=== q-0.5B-phase9_extended_decode_windows ===
+retrieval 0.5B beginning 6/20
+retrieval 0.5B middle 12/20
+retrieval 0.5B end 18/20
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 141.34s
+=== q-0.5B-phase9_long_context ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 56.66s
+=== q-3B-phase9_long_attention_quality ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 362.06s
+=== q-3B-phase9_long_decode_quality ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 124.37s
+=== q-3B-phase9_extended_decode_windows ===
+retrieval 3B beginning 14/20
+retrieval 3B middle 16/20
+retrieval 3B end 17/20
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 509.27s
+=== q-3B-phase9_long_context ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 174.29s
+=== q-smol ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 12.81s
+=== windows-3B ===
+context=8192 batch=1 round=1 elapsed=12.866624581s trial=12.866496125s completed=1 cancelled=0 failed=0 free=8964079616 first_p95=Some(11.686903463s) itl_p95=Some(38.982258ms) replayed=0 preemptions=0 tokens_s=2.49
+context=8192 batch=1 round=2 elapsed=26.165042896s trial=13.298280144s completed=2 cancelled=0 failed=0 free=8964079616 first_p95=Some(11.988218958s) itl_p95=Some(44.016576ms) replayed=0 preemptions=0 tokens_s=2.41
+context=16384 batch=1 round=1 elapsed=43.193020934s trial=43.192823643s completed=1 cancelled=0 failed=0 free=8662089728 first_p95=Some(41.785043178s) itl_p95=Some(46.502492ms) replayed=0 preemptions=0 tokens_s=0.74
+context=16384 batch=1 round=2 elapsed=85.423525153s trial=42.230188212s completed=2 cancelled=0 failed=0 free=8662089728 first_p95=Some(41.785043178s) itl_p95=Some(46.314923ms) replayed=0 preemptions=0 tokens_s=0.76
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 157.77s
+=== windows-0.5B ===
+context=8192 batch=1 round=1 elapsed=3.883918739s trial=3.883786546s completed=1 cancelled=0 failed=0 free=14374731776 first_p95=Some(3.599454951s) itl_p95=Some(9.389825ms) replayed=0 preemptions=0 tokens_s=8.24
+context=8192 batch=1 round=2 elapsed=7.740685049s trial=3.856633086s completed=2 cancelled=0 failed=0 free=14374731776 first_p95=Some(3.599454951s) itl_p95=Some(9.514126ms) replayed=0 preemptions=0 tokens_s=8.30
+context=16384 batch=1 round=1 elapsed=13.909147461s trial=13.909015172s completed=1 cancelled=0 failed=0 free=14274068480 first_p95=Some(13.505298403s) itl_p95=Some(13.40904ms) replayed=0 preemptions=0 tokens_s=2.30
+context=16384 batch=1 round=2 elapsed=27.663751358s trial=13.754457017s completed=2 cancelled=0 failed=0 free=14274068480 first_p95=Some(13.505298403s) itl_p95=Some(13.403801ms) replayed=0 preemptions=0 tokens_s=2.33
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 46.69s
+=== mix-3B ===
+context=4096 batch=3 round=1 elapsed=5.954297422s trial=5.906909465s completed=3 cancelled=1 failed=0 free=8985051136 first_p95=Some(4.84523217s) itl_p95=Some(187.647051ms) replayed=0 preemptions=0 tokens_s=16.25
+context=4096 batch=3 round=2 elapsed=12.02105637s trial=6.010179274s completed=6 cancelled=2 failed=0 free=8985051136 first_p95=Some(4.919291638s) itl_p95=Some(189.569768ms) replayed=0 preemptions=0 tokens_s=15.97
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 37.26s
+=== mix-0.5B ===
+context=4096 batch=3 round=1 elapsed=1.534502017s trial=1.504152145s completed=3 cancelled=1 failed=0 free=14368440320 first_p95=Some(1.276453098s) itl_p95=Some(53.223526ms) replayed=0 preemptions=0 tokens_s=63.82
+context=4096 batch=3 round=2 elapsed=3.026963244s trial=1.481381747s completed=6 cancelled=2 failed=0 free=14368440320 first_p95=Some(1.276453098s) itl_p95=Some(53.219045ms) replayed=0 preemptions=0 tokens_s=64.80
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 10.83s
+=== dual ===
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 12.19s
+test dual_deployment_parity ... ok
+test dual_page_pressure_and_scope_isolation ... ok
+test dual_rejection_cancel_backpressure_and_abort ... ok
+test dual_speculative_parity ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 339.78s
+test dual_transport ... Topology {
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 6.13s
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+3B HTTP and SSE checks passed, cancellation reclaimed pages
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+3B HTTP and SSE checks passed, cancellation reclaimed pages
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+3B HTTP and SSE checks passed, cancellation reclaimed pages
+=== web ===
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+3B HTTP and SSE checks passed, cancellation reclaimed pages
+=== offload ===
+0.5B HTTP and SSE checks passed, cancellation reclaimed pages
+=== arc ===
+done arc/3B-multi-0-vulk 13:40:07
+done arc/3B-multi-0-llama 13:42:35
+done arc/0.5B-multi-0-vulk 13:42:47
+done arc/0.5B-multi-0-llama 13:43:02
+=== 4093 prefix comparison (diagnostic) ===
+frozen-transition
+graph boundary 0.5B graphs=false n=4093
+  left: Answer { ids: [82, 198, 220, 16, 15, 15, 15, 15, 15, 15, 15, 15], text: "s\n 100000000", finish: Length }
+ right: Answer { ids: [82, 198, 220, 16, 13, 3555, 374, 279, 1887, 7428, 315, 279], text: "s\n 1. What is the main purpose of the", finish: Length }
+run-transition
+graph boundary 0.5B graphs=false n=4093
+  left: Answer { ids: [82, 198, 220, 16, 15, 15, 15, 15, 15, 15, 15, 15], text: "s\n 100000000", finish: Length }
+ right: Answer { ids: [82, 198, 220, 16, 13, 3555, 374, 279, 1887, 7428, 315, 279], text: "s\n 1. What is the main purpose of the", finish: Length }

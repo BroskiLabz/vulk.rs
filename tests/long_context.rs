@@ -245,26 +245,27 @@ fn phase9_long_graph_transitions() -> Result<()> {
         ..Default::default()
     };
     let cfg = EngineConfig {
-        context: 2112,
+        context: 4160,
         max_active: 2,
-        pages: Some(192),
+        pages: Some(320),
         ..Default::default()
     };
     for size in ["0.5B", "3B"] {
         let path = PathBuf::from(env::var("VULK_MODELS")?).join(size);
         let mut expected = None;
-        for graphs in [false, true] {
+        for (attention, graphs) in [(false, false), (true, false), (true, true)] {
             let mut engine = Engine::load_with(
                 &gpu,
                 &path,
                 cfg,
                 ExecutionOptions {
+                    attention,
                     graphs,
                     ..ExecutionOptions::optimized()
                 },
             )?;
             let mut results = vec![];
-            for n in [509, 2045] {
+            for n in [509, 2045, 3965, 4093] {
                 let ids = (0..n)
                     .map(|i| 1000 + (i * 37 + n) % 4093)
                     .collect::<Vec<_>>();
@@ -279,7 +280,7 @@ fn phase9_long_graph_transitions() -> Result<()> {
                 assert!(!engine.step()?);
                 assert_eq!(cancelled.result.try_recv()??.finish, Finish::Cancelled);
 
-                // Check both crossing the 512 threshold and staying on the long graph.
+                // Check threshold crossings and reuse of the same graph as history grows.
                 let before = engine.metrics();
                 let isolated = run(2)?;
                 while engine.step()? {}
@@ -293,15 +294,47 @@ fn phase9_long_graph_transitions() -> Result<()> {
                 let cached = run(2)?;
                 while engine.step()? {}
                 assert!(engine.metrics().reused_positions > after.reused_positions);
-                assert_eq!(answer(cached, false)?, reference);
+                let reused = answer(cached, false)?;
 
                 let long = run(3)?;
                 assert!(engine.step()?);
                 let short = client.submit_ids_with(vec![42; 17], settings.clone(), None)?;
                 while engine.step()? {}
-                assert_eq!(answer(short, false)?.ids.len(), settings.max_new_tokens);
-                assert_eq!(answer(long, false)?, reference);
-                results.push(reference);
+                let short = answer(short, false)?;
+                let mixed = answer(long, false)?;
+                for result in [&reused, &mixed, &short] {
+                    assert_eq!(result.ids.len(), settings.max_new_tokens);
+                    assert_eq!(result.finish, Finish::Length);
+                }
+                // Keep the original cross-shape fixtures. A prefix hit changes
+                // the final GEMM row count (125 to 13 at 4093). Even the frozen
+                // 0.5B control produces different text there. Compare every path
+                // to the same workload with both optimized routes disabled.
+                if matches!(n, 509 | 2045) {
+                    assert_eq!(reused, reference);
+                    assert_eq!(mixed, reference);
+                }
+                // Compare IDs across builds only for identical schedules.
+                use sha2::{Digest, Sha256};
+                for (schedule, row) in [
+                    ("cold", &reference),
+                    ("reused", &reused),
+                    ("mixed", &mixed),
+                    ("short", &short),
+                ] {
+                    let mut hash = Sha256::new();
+                    for id in &row.ids {
+                        hash.update(id.to_le_bytes());
+                    }
+                    let digest: [u8; 32] = hash.finalize().into();
+                    println!("id_parity {size} {n} {attention} {graphs} {schedule} {digest:?}");
+                }
+                println!(
+                    "cold_path {size} {n} attention={attention} graphs={graphs} direct_steps={} graph_replays={}",
+                    after.execution.direct - before.execution.direct,
+                    after.execution.graph_replays - before.execution.graph_replays
+                );
+                results.push((reference, reused, mixed, short));
                 let m = engine.metrics();
                 assert!(m.mixed_steps > before.mixed_steps);
                 assert_eq!(m.pages.live + m.pages.reserved, 0);

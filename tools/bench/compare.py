@@ -16,6 +16,7 @@ from pathlib import Path
 
 import psutil
 import pynvml as nv
+from telemetry import GREEDY_SAMPLER, check_residency, gpu_handle, monitor
 from tokenizers import Tokenizer
 
 PORT = 18942
@@ -39,9 +40,7 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def prepare():
-    import pyarrow.parquet as pq
-
+def prepare(profiles=None, *, prompts_only=False, prose_only=False):
     tok = Tokenizer.from_file("models/0.5B/tokenizer.json")
     assert (
         Path("models/0.5B/tokenizer.json").read_bytes()
@@ -63,7 +62,7 @@ def prepare():
     # Fresh text before token 16 defeats whole-page reuse. The trailing list
     # keeps greedy generation running without changing either sampler.
     tail = encode("\n\n1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,")
-    for group, cases in CASES.items():
+    for group, cases in (profiles or CASES).items():
         for case, (length, _, clients) in enumerate(cases):
             for pair in range(PAIRS):
                 for trial in range(-1, ROUNDS):
@@ -87,8 +86,13 @@ def prepare():
                         )
                         prefixes.add(tuple(tokens[:16]))
                         examples[key].append(prompt)
+    if prompts_only:
+        return examples, []
+
     tests = []
-    for subset, sha in ARC.items():
+    for subset, sha in () if prose_only else ARC.items():
+        import pyarrow.parquet as pq
+
         path = Path(subset + ".parquet")
         assert hashlib.sha256(path.read_bytes()).hexdigest() == sha
         records = pq.read_table(path).to_pylist()
@@ -230,7 +234,7 @@ def server(engine, size, group, log, *, args=None):
         try:
             while proc.poll() is None and CLOCK() - start < 180:
                 try:
-                    call("/ready" if engine == "vulk" else "/health")
+                    call("/health" if engine == "llama" else "/ready")
                     break
                 except (OSError, RuntimeError):
                     time.sleep(0.1)
@@ -264,6 +268,7 @@ def request(prompt, n, barrier=None):
     pieces, times = [], []
     usage = finish = None
     done = False
+    generated = []
     try:
         if barrier:
             barrier.wait(timeout=20)
@@ -271,7 +276,7 @@ def request(prompt, n, barrier=None):
         h.request("POST", "/v1/completions", raw, {"Content-Type": "application/json"})
         resp = h.getresponse()
         if resp.status != 200:
-            raise RuntimeError((resp.status, resp.read(240)))
+            raise RuntimeError(("completion status", resp.status))
         for line in resp:
             if not line.startswith(b"data:"):
                 continue
@@ -280,11 +285,13 @@ def request(prompt, n, barrier=None):
                 break
             packet = json.loads(line[5:])
             if "error" in packet:
-                raise RuntimeError(packet["error"])
+                raise RuntimeError("server returned a streaming error")
             if packet.get("usage"):
                 usage = packet["usage"]
             for choice in packet["choices"]:
                 finish = choice.get("finish_reason") or finish
+                if choice.get("token_ids") is not None:
+                    generated.extend(choice["token_ids"])
                 if choice.get("text"):
                     pieces.append(choice["text"])
                     times.append(CLOCK() - start)
@@ -293,6 +300,7 @@ def request(prompt, n, barrier=None):
             raise RuntimeError((done, usage, finish))
         return {
             "text": "".join(pieces),
+            **({"token_ids": generated} if generated else {}),
             "prompt": usage["prompt_tokens"],
             "output": usage["completion_tokens"],
             "reason": finish,
@@ -313,61 +321,53 @@ def metric(name):
     return int(float(line.split()[1]))
 
 
-def burst(pool, prompts, n):
+def burst(pool, prompts, n, *, offsets_ms=None):
     tick = []
     barrier = threading.Barrier(len(prompts), action=lambda: tick.append(CLOCK()))
-    tasks = [pool.submit(request, p, n, barrier) for p in prompts]
+    if offsets_ms is None:
+        tasks = [pool.submit(request, p, n, barrier) for p in prompts]
+    else:
+
+        def scheduled(prompt, offset):
+            barrier.wait(timeout=20)
+            time.sleep(max(0, tick[0] + offset / 1000 - CLOCK()))
+            sent = CLOCK()
+            result = request(prompt, n)
+            result["arrival_ms"] = (sent - tick[0]) * 1000
+            return result
+
+        assert len(prompts) == len(offsets_ms)
+        tasks = [
+            pool.submit(scheduled, p, offset)
+            for p, offset in zip(prompts, offsets_ms, strict=True)
+        ]
     results = [x.result() for x in tasks]
     return CLOCK() - tick[0], results
 
 
-def measure(pool, device, process, engine, examples, group, case, pair, rounds):
-    length, n, clients = CASES[group][case]
+def measure(
+    pool, device, process, engine, examples, group, case, pair, rounds, *, shape=None
+):
+    length, n, clients = shape or CASES[group][case]
     key = f"{group}-{case}-{pair}"
     burst(pool, examples[key + "--1"], n)
-    samples = []
-
-    def observe():
-        samples.append(
-            [
-                round(CLOCK() - start, 4),
-                nv.nvmlDeviceGetMemoryInfo(device).used,
-                process.memory_info().rss,
-                nv.nvmlDeviceGetClockInfo(device, nv.NVML_CLOCK_SM),
-                nv.nvmlDeviceGetTemperature(device, nv.NVML_TEMPERATURE_GPU),
-                nv.nvmlDeviceGetUtilizationRates(device).gpu,
-            ]
-        )
-
-    def monitor():
-        while not stop.wait(0.1):
-            observe()
-
     cache_metric = (
         "vulk_reused_tokens_total"
         if engine == "vulk"
         else "llamacpp:prompt_tokens_cached_total"
     )
     before = metric(cache_metric)
-    stop = threading.Event()
     start = CLOCK()
-    observe()
-    watcher = threading.Thread(target=monitor)
-    watcher.start()
-    try:
+    with monitor(nv, device, process) as trace:
         joules = nv.nvmlDeviceGetTotalEnergyConsumption(device)
         cpu = process.cpu_times()
         runs = [burst(pool, examples[f"{key}-{trial}"], n) for trial in range(rounds)]
         after = process.cpu_times()
         energy = (nv.nvmlDeviceGetTotalEnergyConsumption(device) - joules) / 1000
         seconds = CLOCK() - start
-        observe()
-    finally:
-        stop.set()
-        watcher.join()
     if metric(cache_metric) != before:
         raise RuntimeError("unexpected cached prompt tokens")
-    assert energy > 0 and len(samples) > 2
+    assert energy > 0 and len(trace["samples"]) > 2
     if group == "prose":
         tok = Tokenizer.from_file("models/0.5B/tokenizer.json")
     for _, responses in runs:
@@ -377,7 +377,7 @@ def measure(pool, device, process, engine, examples, group, case, pair, rounds):
                 n,
                 "length",
             ) or not r["first"]:
-                raise ValueError((length, n, r))
+                raise ValueError((length, n, r["prompt"], r["output"], r["reason"]))
             text = r.pop("text")
             if group == "prose":
                 ids = tok.encode(text, add_special_tokens=False).ids
@@ -391,7 +391,7 @@ def measure(pool, device, process, engine, examples, group, case, pair, rounds):
         "energy_j": energy,
         "cpu_s": after.user + after.system - cpu.user - cpu.system,
         "seconds": seconds,
-        "samples": samples,
+        **trace,
         "runs": runs,
     }
 
@@ -415,11 +415,33 @@ def quality(pool, tests):
     return list(pool.map(query, tests))
 
 
+def check_llama(size, inputs, out):
+    params = json.loads(call("/props"))["default_generation_settings"]["params"]
+    out["sampler"] = {k: params[k] for k in GREEDY_SAMPLER}
+    if out["sampler"] != GREEDY_SAMPLER:
+        raise RuntimeError(f"unexpected sampler {out['sampler']}")
+    tok = Tokenizer.from_file(f"models/{size}/tokenizer.json")
+    for s in inputs:
+        ids = json.loads(
+            call(
+                "/tokenize",
+                {
+                    "content": s,
+                    "add_special": False,
+                    "parse_special": True,
+                },
+            )
+        )["tokens"]
+        if ids != tok.encode(s, add_special_tokens=False).ids:
+            raise ValueError(f"tokenizer mismatch for {digest(s)}")
+    out["verified_prompts"] = len(inputs)
+    del tok
+
+
 def run(args):
     nv.nvmlInit()
-    index = int(os.environ.get("CUDA_VISIBLE_DEVICES", "0"))
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(index)
-    device = nv.nvmlDeviceGetHandleByIndex(index)
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
+    device = gpu_handle(nv)
     examples, tests = prepare()
     groups = list(CASES)
     if args.mode == "prose":
@@ -445,16 +467,20 @@ def run(args):
                         label = args.output / f"{size}-{group}-{pair}-{engine}"
                         path = Path(f"{label}.json")
                         if path.exists():
-                            continue
+                            raise FileExistsError(
+                                f"{path} exists, use recovery.py for verified resume"
+                            )
                         if nv.nvmlDeviceGetComputeRunningProcesses(device):
-                            raise RuntimeError(f"GPU {index} is busy")
+                            raise RuntimeError("GPU is busy")
                         baseline = nv.nvmlDeviceGetMemoryInfo(device).used
                         print("start", label, time.strftime("%T"), flush=True)
                         with server(engine, size, group, Path(f"{label}.log")) as (
                             proc,
                             ready,
                         ):
+                            check_residency(nv, device, proc)
                             out = {
+                                "device": nv.nvmlDeviceGetUUID(device),
                                 "model": size,
                                 "engine": engine,
                                 "group": group,
@@ -464,26 +490,6 @@ def run(args):
                                 "baseline": baseline,
                             }
                             if engine == "llama":
-                                params = json.loads(call("/props"))[
-                                    "default_generation_settings"
-                                ]["params"]
-                                expected = {
-                                    "temperature": 0,
-                                    "top_p": 1,
-                                    "min_p": 0,
-                                    "repeat_last_n": 0,
-                                    "repeat_penalty": 1,
-                                    "samplers": ["temperature"],
-                                    "backend_sampling": True,
-                                }
-                                out["sampler"] = {k: params[k] for k in expected}
-                                if out["sampler"] != expected:
-                                    raise RuntimeError(
-                                        f"unexpected sampler {out['sampler']}"
-                                    )
-                                tok = Tokenizer.from_file(
-                                    f"models/{size}/tokenizer.json"
-                                )
                                 inputs = (
                                     [t[2] for t in tests]
                                     if check
@@ -495,26 +501,7 @@ def run(args):
                                         for s in prompts
                                     ]
                                 )
-                                for s in inputs:
-                                    ids = json.loads(
-                                        call(
-                                            "/tokenize",
-                                            {
-                                                "content": s,
-                                                "add_special": False,
-                                                "parse_special": True,
-                                            },
-                                        )
-                                    )["tokens"]
-                                    if (
-                                        ids
-                                        != tok.encode(s, add_special_tokens=False).ids
-                                    ):
-                                        raise ValueError(
-                                            f"tokenizer mismatch for {digest(s)}"
-                                        )
-                                out["verified_prompts"] = len(inputs)
-                                del tok
+                                check_llama(size, inputs, out)
                             if check:
                                 out["quality"] = quality(pool, tests)
                             else:

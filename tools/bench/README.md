@@ -23,7 +23,7 @@ D=$(mktemp -d)
 echo "$D"
 mkdir "$D/run" "$D/bin" "$D/ref"
 git archive ddd407f46c8170692084ba1bcc8df84c3496d7708b64d25b9680c1c790842f9c | tar -xf - -C "$D/run"
-cp tools/bench/{compare.py,score.cpp,summarize.py} "$D/"
+cp tools/bench/{compare.py,telemetry.py,score.cpp,summarize.py} "$D/"
 cd "$D"
 unset VULK_API_KEY UV_SYSTEM_PYTHON
 export CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=2 HF_HUB_DISABLE_XET=1
@@ -110,9 +110,9 @@ done
 
 ### Paired HTTP runs
 
-Use fresh directories for each experiment. Existing per-server JSON files
-are skipped so an interrupted run can resume with the same inputs and
-binaries. Server logs stay alongside each file. Leave assertions enabled.
+Use fresh directories for each experiment. compare.py stops on an existing
+record. Use recovery.py for verified resume. Server logs stay alongside
+each file. Leave assertions enabled.
 
 ```bash
 for mode in quality speed prose; do
@@ -334,3 +334,168 @@ When `run/kernels/prefill.cu` is present, `attention_probe.py` compiles it
 alongside `phase0.cu`. It compares shared-page prefill with the original
 single-warp kernel and partitioned decode with the original eight-warp
 kernel, requiring identical results. Decode timings include the merge.
+
+## Phase 9.2.1
+
+Build the previously released `219a0ef` in `base` and the candidate in
+`run` with the same locked release command and all features. Use the
+T4 environment, checked models, FP16 GGUFs and ARC files described above.
+The prompt, output and server flags must match the Phase 9.2 runs.
+Run the following from the private directory containing both builds.
+
+```bash
+python run/tools/reference/runtime_quality.py models ref/corpus ref --model 0.5B --model 3B --extended
+python run/tools/bench/attention_probe.py --sweep >shuffled.csv
+python run/tools/bench/attention_probe.py --sweep --contiguous >contiguous.csv
+(
+  cd run
+  for size in 0.5B 3B; do
+    export VULK_LONG_MODEL="$size"
+    for check in phase9_long_attention_quality phase9_long_decode_quality phase9_extended_decode_windows; do
+      cargo test --locked --release --all-features --lib "$check" -- --ignored --test-threads=1 --nocapture
+    done
+  done
+)
+# Prepare builds.json as described below. Reserve an idle GPU and stop other jobs.
+sha256sum base/target/release/vulk-server run/target/release/vulk-server bin/llama-server > servers.sha256
+python run/tools/bench/recovery.py run results --models 3B 0.5B
+sha256sum -c servers.sha256
+python run/tools/bench/recovery.py reduce results
+```
+
+The runner rotates three fresh servers in two blocks of four comparisons.
+It reverses each order in the second block and repeats its prompts. A
+completed invocation is saved atomically and can be resumed with the same
+command on the same device. Use a new results directory for a different
+build or seed. The reducer checks the sequence, hardware, commands, prompt
+identity, graph counters and token counts. It exits nonzero on a missed
+performance gate after writing the tables. Always retain the raw files.
+The Rust quality checks, ARC, dual-device and sanitizer runs are independent
+requirements. See [the phase report](../../docs/phase-9.2.1.md).
+
+Finish building integration tests before freezing the server paths.
+Cargo can replace the release executable when building test targets.
+Check the hashes again before subsequent HTTP quality tests.
+
+For a borderline result, repeat one balanced four-pair block on a fresh
+T4 with the same binaries. Append `--models 3B --confirm single` to both
+commands for the 3B single-client check. The confirmation uses a separate
+`results/confirm-single` directory. Report both blocks of the original run
+and the independent confirmation, even when they disagree.
+
+## Phase 9.2.2
+
+On a Tesla T4 the default is prefill alone, including with
+`--all-features`. Other GPUs keep the original paths. Set
+`VULK_T4_EXPERIMENT` **at build time** to replace the default with an
+explicit list. For example, `mlp` disables optimized prefill while
+`prefill,mlp` keeps it. Rebuild after changing the value. Use `baseline`
+alone or a comma-separated list of `prefill`, `decode` and `mlp` without
+spaces or duplicates. An empty string is invalid.
+
+The [paired T4 results](../../docs/phase-9.2.2/t4-prefill.md) use these
+variant labels. The build settings below apply to the current tree.
+
+| Variant | Build setting | What changes |
+|---|---|---|
+| A | `baseline` | Phase 9.2 arithmetic and default GEMM selection |
+| B | unset or `prefill` | Tiled channel layout, score shortcut and eligible wide tiles |
+| C | `mlp` | Two 128-row FP16 projection overrides |
+| D | `prefill,mlp` | B and C with the original decode |
+| E | `prefill,decode,mlp` | Full 9.2.2 path, including the partition scan |
+
+The `decode` switch controls both the shared partition arithmetic and wide
+page loads. Compare D with E to isolate that group of changes. Compare A
+and E with the frozen servers before treating either as interchangeable
+with a previous release. Use separately named Cargo targets and immutable
+copies of each server. Keep the same context allowance within a comparison.
+A 3,968-token prompt with 256 new tokens needs at least 4,224 positions.
+
+With the same build setting, run the ignored 3B decode and extended-window
+quality tests. Their route counters cover direct test launches and both
+projection shapes. A rejected GEMM override fails the diagnostic. Captured
+graph replay is checked separately. The standalone attention probe always
+profiles the experimental kernels.
+
+New recovery records carry a checksum over the collected fields. This
+detects accidental edits. It cannot authenticate the producer. Unsealed
+records must match the committed 9.2.1 or 9.2.2 ZIP entries byte for byte.
+
+Use the Phase 9.2.1 procedure and the same fixed ceilings and floors. Keep
+the Phase 9.2 control, the frozen 9.2.1 candidate for diagnostics, and the
+new worktree in separate directories with separate Cargo target directories.
+Build all test targets before copying the release servers to their final
+paths. Check each executable's SHA-256 before and after the comparison.
+The legacy engine pair must also have distinct hashes.
+
+For the single-row diagnostic, use the same T4, models and environment
+as the quality suite. Run from the candidate directory. Set
+`VULK_T4_EXPERIMENT=prefill,decode,mlp` for the full candidate or leave
+it unset to test the new default.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+tests=(cargo test --locked --release --all-features)
+flags=(--ignored --nocapture --test-threads=1)
+"${tests[@]}" --lib phase922_decode_profile -- "${flags[@]}"
+"${tests[@]}" --test long_context phase9_long_graph_transitions -- "${flags[@]}"
+for tool in memcheck racecheck synccheck initcheck; do
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="compute-sanitizer --tool $tool --error-exitcode 97" \
+        "${tests[@]}" --lib long_attention_matches -- "${flags[@]}"
+done
+```
+
+The diagnostic overwrites the same position with the same input in both
+orders. It requires every logit to be finite and bit-identical across
+direct and graph execution. Each `decode_profile` line has an absolute
+position followed by CUDA event times in milliseconds. In detailed direct
+execution, `kv_scan` covers the partition scan and `attention` covers
+the merge or the unsplit kernel. The context report adds them before
+taking a median. A graph replay records the whole forward pass. Keep
+this diagnostic separate from HTTP timing.
+
+Use the normal `recovery.py run` and `reduce` commands above on an otherwise
+idle device. Include `telemetry.py` if copying the harness. The CPU-side
+sampler brackets each target warm-up, measured request and timed burst.
+Each sample contains elapsed seconds, device and process bytes, SM MHz,
+temperature in Celsius and GPU utilization. Parallel arrays record power
+in watts, memory MHz and the raw NVML clock event mask. An unsupported
+mask is null. The reducer checks timestamps and array lengths and rejects
+mixing traced and legacy runs. Never discard a run based on its clocks.
+
+### Verified comparisons
+
+Place `builds.json` beside the `base` and `run` directories. Supply one
+entry per executable with its SHA-256 in `binary`, source revision (include
+the patch hash for a dirty tree) in `revision`, compiler and options in
+`flags`, and the build-time experiment in `experiment` (null for unset).
+Include a `llama` entry for the three-server release run. The runner checks
+the hashes, fingerprints the models, tokenizers, workloads, GGUFs and Python
+sources, and records the environment in `manifest.json`. Keep that file
+with the raw results. Confirmation requires the original manifest and
+allows a subset of its models on another GPU. Use a fresh output directory
+for the older compare.py commands.
+
+For a separate same-source pair, set `base` to `baseline`, leave `run`
+unset and omit the llama entry. Use identical release flags. Pass
+`--same-head` to both recovery commands in a different results directory.
+This comparison reports timing and output parity separately from the
+frozen 9.2 and llama.cpp gates. Single-client deterministic response
+differences stop the run after timing. See `parity.csv` for batched changes.
+HTTP text hashes cannot establish original token identity. The transition
+test records ID digests by model, schedule, length and graph mode.
+
+Expose one GPU. The runner resolves CUDA device zero to its NVML UUID and
+checks server residency before warmup. The sampler waits 100 ms between
+observations. Allow at most 300 ms from start to first sample, between
+samples and from last sample to finish. Two extra periods allow for host
+scheduling and NVML calls. Offsets have 0.1 ms rounding tolerance. Current
+runs must pass coverage checks on collection and replay. Historical ZIP
+records keep their original checks only when their bytes match the archive.
+
+The pressure test excludes round zero from latency, gap and counter
+summaries. Retain all four measured rounds. The median averages the two
+middle durations. Trusted-scope checks report skipped and prefilled
+positions independently. Keep direct tile launches and graph replays
+separate. A cold 2,048-token input ends with the chunk starting at 1,920.
+The first eligible wide chunk starts at 2,048 on the 3B model.
