@@ -58,6 +58,24 @@ jobs:
           cache-dependency-path: tools/reference/requirements.txt
       - name: Compile production and test kernels to T4 PTX
         run: tools/reference/check-nvrtc.sh
+      - name: Verify Phase 3 failure diagnostics in this disposable checkout
+        run: |
+          sed -i 's/void square(/void renamed_square(/' kernels/phase0.cu
+          sed -i '1i #error intentional_negative_control' kernels/quality.cu
+          if tools/reference/check-nvrtc.sh > "$RUNNER_TEMP/negative" 2>&1; then
+            echo "Broken kernels passed"
+            exit 1
+          fi
+          grep -F 'production PTX exports differ from Rust bindings' "$RUNNER_TEMP/negative"
+          grep -F 'kernels/quality.cu(1)' "$RUNNER_TEMP/negative"
+          grep -F 'intentional_negative_control' "$RUNNER_TEMP/negative"
+          sed -i 's/compile_test_kernels/missing_test/' tools/reference/check-nvrtc.sh
+          git restore kernels/phase0.cu kernels/quality.cu
+          if tools/reference/check-nvrtc.sh > "$RUNNER_TEMP/filtered" 2>&1; then
+            echo "Missing test passed"
+            exit 1
+          fi
+          grep -F 'Expected both NVRTC compilation tests to run.' "$RUNNER_TEMP/filtered"
 
   reference:
     runs-on: ubuntu-24.04
