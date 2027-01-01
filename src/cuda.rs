@@ -35,7 +35,7 @@ macro_rules! kernel_set {
 
         impl Kernels {
             #[cfg(test)]
-            pub(super) const NAMES: &[&str] = &[$($name,)+];
+            pub(super) const NAMES: &[&str] = &[$($(#[$attr])* $name,)+];
 
             pub(super) fn load(module: &Arc<driver::CudaModule>) -> Result<Self, CudaError> {
                 Ok(Self {
