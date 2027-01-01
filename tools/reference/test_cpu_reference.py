@@ -1,7 +1,14 @@
 import pytest
 import torch
-from cpu_reference import short_logits
+from cpu_reference import check_greedy, short_logits
+from model_snapshot import REVISIONS
 from transformers import LlamaConfig, LlamaForCausalLM
+
+
+def test_reject_stale_generation_fixture(monkeypatch, tmp_path):
+    monkeypatch.setitem(REVISIONS, "SmolLM2", "0" * 40)
+    with pytest.raises(ValueError, match="stale SmolLM2"):
+        check_greedy(None, tmp_path)
 
 
 def test_only_final_row_and_finite_scores():

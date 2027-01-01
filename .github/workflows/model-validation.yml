@@ -1,7 +1,6 @@
 name: Apple Silicon model validation
 
 on:
-  pull_request:
   schedule:
     - cron: "37 4 * * 3"
   workflow_dispatch:

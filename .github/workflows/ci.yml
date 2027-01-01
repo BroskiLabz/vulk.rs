@@ -127,9 +127,8 @@ jobs:
       - *cargo-cache
       - name: Verify the native Apple Silicon toolchain
         run: |
-          rustc -vV | tee -a "$GITHUB_STEP_SUMMARY"
           test "$(uname -m)" = arm64
-          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
+          rustc -vV | tee -a "$GITHUB_STEP_SUMMARY" | grep -Fx 'host: aarch64-apple-darwin'
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked --release --bin vulk

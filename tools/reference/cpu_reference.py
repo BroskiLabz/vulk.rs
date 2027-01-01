@@ -22,7 +22,10 @@ def short_logits(model):
 
 
 def check_greedy(model, path):
-    case = json.loads(Path("tests/fixtures/reference/SmolLM2.json").read_text())
+    fixture = (
+        Path(__file__).resolve().parents[2] / "tests/fixtures/reference/SmolLM2.json"
+    )
+    case = json.loads(fixture.read_text())
     if case["revision"] != REVISIONS["SmolLM2"]:
         raise ValueError("stale SmolLM2 generation fixture")
     tokenizer = AutoTokenizer.from_pretrained(
