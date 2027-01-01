@@ -1,6 +1,28 @@
 use std::{error::Error, process::Command};
+#[path = "common/smol.rs"]
+mod smol;
 #[cfg(feature = "cuda")]
 use std::{io::Write, path::PathBuf, process::Stdio};
+
+#[test]
+#[ignore = "requires pinned SmolLM2 model"]
+fn phase8_smol_cpu_cli() -> Result<(), Box<dyn Error>> {
+    let (dir, case) = smol::case();
+    let result = Command::new(env!("CARGO_BIN_EXE_vulk"))
+        .args(["--backend", "cpu", "--model"])
+        .arg(dir)
+        .args(["--context", "64", "--max-new-tokens", "12", "--prompt"])
+        .arg(case.prompt)
+        .output()?;
+    let stderr = String::from_utf8(result.stderr)?;
+    assert!(result.status.success(), "{stderr}");
+    assert_eq!(result.stdout, case.text.as_bytes());
+    assert!(
+        stderr.contains(&format!("Eos, {} committed IDs", case.ids.len())),
+        "{stderr}"
+    );
+    Ok(())
+}
 
 #[test]
 fn help_without_a_device() -> Result<(), Box<dyn Error>> {

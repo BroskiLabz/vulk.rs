@@ -1,6 +1,8 @@
-//! Run the portable decoder without a CUDA installation or a model download.
+//! Portable decoder tests. Only ignored cases require real model snapshots.
 #[path = "common/snapshot.rs"]
 mod fixture;
+#[path = "common/smol.rs"]
+mod smol;
 use half::bf16;
 use std::{
     error::Error,
@@ -12,7 +14,7 @@ use vulk::{
     cpu::{CpuGenerator, CpuModel},
     generation::{Finish, GenerationError},
     model::{
-        KvPrecision,
+        KvPrecision, Message,
         WeightPrecision::{Fp16, Int4, Int8},
     },
     sampling::GenerationConfig,
@@ -104,6 +106,58 @@ fn cpu_single_owner_generation() -> Result<(), Box<dyn Error>> {
         ));
     }
     fs::remove_dir_all(&path)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pinned SmolLM2 model"]
+fn phase8_smol_greedy_generation() -> Result<(), Box<dyn Error>> {
+    let (dir, case) = smol::case();
+    let mut worker = CpuGenerator::load(&dir, 64, Fp16)?;
+    let result = worker.generate(
+        &[Message::User(case.prompt)],
+        12,
+        &AtomicBool::new(false),
+        |_| Ok(()),
+    )?;
+    assert_eq!(result.request.output(), case.ids);
+    assert_eq!(result.finish, Finish::Eos);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pinned SmolLM2 model"]
+fn phase8_smol_generation_reuse() -> Result<(), Box<dyn Error>> {
+    let (dir, _) = smol::case();
+    let mut worker = CpuGenerator::load(&dir, 64, Fp16)?;
+    let mut run = |ids| worker.generate_ids(ids, 4, &AtomicBool::new(false), |_| Ok(()));
+    let first = run(vec![1, 10, 42])?;
+    let other = run(vec![1, 3, 25, 100, 783])?;
+    assert_ne!(first.request.output(), other.request.output());
+    let replay = run(vec![1, 10, 42])?;
+    assert_eq!(first.request.output(), replay.request.output());
+    assert_eq!(first.request.valid_kv(), replay.request.valid_kv());
+    assert_eq!(first.finish, replay.finish);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pinned SmolLM2 model"]
+fn phase8_smol_streaming_consistency() -> Result<(), Box<dyn Error>> {
+    let (dir, case) = smol::case();
+    let mut worker = CpuGenerator::load(&dir, 64, Fp16)?;
+    let mut text = String::new();
+    let result = worker.generate(
+        &[Message::User(case.prompt)],
+        12,
+        &AtomicBool::new(false),
+        |part| {
+            text.push_str(part);
+            Ok(())
+        },
+    )?;
+    assert_eq!(result.request.output(), case.ids);
+    assert_eq!(text, case.text);
     Ok(())
 }
 
