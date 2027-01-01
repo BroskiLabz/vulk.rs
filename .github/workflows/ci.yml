@@ -1,41 +1,93 @@
 name: Regression checks
-on: [push, pull_request]
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked
       - run: cargo test --locked --all-features
+      - name: Check independent feature configurations
+        run: |
+          cargo check --locked --all-targets --features cuda
+          cargo check --locked --all-targets --features server
+          cargo check --locked --all-targets --features nccl
+      - run: cargo run --locked --features server --bin vulk-server -- --help
       - run: cargo doc --locked --all-features --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
+
   reference:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-      - name: Install CPU reference dependencies
-        run: |
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
-          grep -Ev '^(--|torch==|nvidia-)' tools/reference/requirements.txt > "$RUNNER_TEMP/reference.txt"
-          python -m pip install -r "$RUNNER_TEMP/reference.txt" pytest ruff
-      - run: ruff check tools/reference && ruff format --check tools/reference
+          cache: pip
+          cache-dependency-path: tools/reference/requirements*.txt
+      - run: bash tools/reference/install-ci.sh
+      - run: ruff check tools/reference tools/bench && ruff format --check tools/reference tools/bench
       - run: shellcheck tools/reference/*.sh
-      - run: python -m pytest -q tools/reference
+      - run: python -m pytest -q tools/reference tools/bench
         env:
           OMP_NUM_THREADS: 2
       - run: python tools/reference/compare_results.py boundaries docs/phase-9/boundaries.csv
       - run: python tools/reference/compare_results.py boundaries docs/phase-9.1/boundaries.csv
       - run: python tools/reference/compare_results.py default docs/phase-9/default.csv --baseline 8.1 --candidate 9
       - run: python tools/reference/compare_results.py default docs/phase-9.1/default.csv
+
+  workflow-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate GitHub Actions workflows
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o actionlint.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz" | sha256sum --check
+          tar -xzf actionlint.tar.gz actionlint
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/actionlint"
+
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          fail-on-scopes: runtime, development, unknown
+          license-check: false

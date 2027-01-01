@@ -1,0 +1,5 @@
+# Linux CPU wheel and CI tools. The model libraries are pinned in requirements.txt.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.10.0+cpu
+pytest==9.2.0
+ruff==0.17.8

@@ -1,0 +1,81 @@
+name: Security audit
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - deny.toml
+      - .github/workflows/security.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o deny.tar.gz https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  deny.tar.gz" | sha256sum --check
+          tar -xzf deny.tar.gz --strip-components=1 cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Check advisories, duplicates and sources
+        shell: bash
+        run: |
+          cargo deny --locked list
+          cargo deny --locked check -W unmaintained --hide-inclusion-graph advisories bans sources 2>&1 | tee "$RUNNER_TEMP/deny.log"
+      - name: Summarize Rust findings
+        if: always()
+        run: |
+          echo "### Rust audit · ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+          if test -f "$RUNNER_TEMP/deny.log"; then
+            sed -n -E '/^(warning|error)\[/s/^/- /p' "$RUNNER_TEMP/deny.log" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  python-audit:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: tools/reference/requirements*.txt
+      - name: Collect installed CPU dependencies and pinned CUDA packages
+        shell: bash
+        run: |
+          bash tools/reference/install-ci.sh
+          python -m pip freeze > "$RUNNER_TEMP/installed.txt"
+          # PyPI advisories use the upstream Torch version without the wheel build suffix.
+          sed -E '/^--/d; s/^(torch==[^+]+)\+(cpu|cu[0-9]+)$/\1/' \
+            "$RUNNER_TEMP/installed.txt" tools/reference/requirements.txt | sort -u > "$RUNNER_TEMP/audit.txt"
+      - name: Audit Python dependencies
+        shell: bash
+        run: |
+          python -m pip install pip-audit==2.10.1
+          pip-audit --strict --disable-pip --no-deps -r "$RUNNER_TEMP/audit.txt" -f markdown | tee "$RUNNER_TEMP/audit.md"
+      - name: Summarize Python findings
+        if: always()
+        run: |
+          echo "### Python audit · ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+          if test -s "$RUNNER_TEMP/audit.md"; then
+            cat "$RUNNER_TEMP/audit.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
