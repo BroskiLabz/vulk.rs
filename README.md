@@ -622,7 +622,12 @@ on Linux x86-64 with Python 3.11, ShellCheck and actionlint installed, run
 ```sh
 python3.11 -m venv .venv
 . .venv/bin/activate
-bash tools/reference/install-ci.sh
+export PIP_CONSTRAINT=tools/reference/requirements-ci.txt
+python -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu torch
+grep -Ev '^(--|torch==|nvidia-)' tools/reference/requirements.txt > .venv/reference.txt
+python -m pip install --only-binary=:all: -r .venv/reference.txt pytest ruff
+unset PIP_CONSTRAINT
+python -m pip check
 ruff check tools/reference tools/bench
 ruff format --check tools/reference tools/bench
 shellcheck tools/reference/*.sh

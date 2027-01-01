@@ -54,12 +54,20 @@ jobs:
           python-version: "3.11"
           cache: pip
           cache-dependency-path: tools/reference/requirements*.txt
-      - run: bash tools/reference/install-ci.sh
+      - name: Install CPU reference dependencies
+        env:
+          PIP_CONSTRAINT: tools/reference/requirements-ci.txt
+          PIP_ONLY_BINARY: ":all:"
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          grep -Ev '^(--|torch==|nvidia-)' tools/reference/requirements.txt > "$RUNNER_TEMP/reference.txt"
+          python -m pip install -r "$RUNNER_TEMP/reference.txt" pytest ruff
       - run: ruff check tools/reference tools/bench && ruff format --check tools/reference tools/bench
       - run: shellcheck tools/reference/*.sh
       - run: python -m pytest -q tools/reference tools/bench
         env:
           OMP_NUM_THREADS: 2
+      - run: python -m pip check
       - run: python tools/reference/compare_results.py boundaries docs/phase-9/boundaries.csv
       - run: python tools/reference/compare_results.py boundaries docs/phase-9.1/boundaries.csv
       - run: python tools/reference/compare_results.py default docs/phase-9/default.csv --baseline 8.1 --candidate 9

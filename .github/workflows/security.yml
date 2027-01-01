@@ -61,8 +61,14 @@ jobs:
           cache-dependency-path: tools/reference/requirements*.txt
       - name: Collect installed CPU dependencies and pinned CUDA packages
         shell: bash
+        env:
+          PIP_CONSTRAINT: tools/reference/requirements-ci.txt
+          PIP_ONLY_BINARY: ":all:"
         run: |
-          bash tools/reference/install-ci.sh
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          grep -Ev '^(--|torch==|nvidia-)' tools/reference/requirements.txt > "$RUNNER_TEMP/reference.txt"
+          python -m pip install -r "$RUNNER_TEMP/reference.txt" pytest ruff
+          python -m pip check
           python -m pip freeze > "$RUNNER_TEMP/installed.txt"
           # PyPI advisories use the upstream Torch version without the wheel build suffix.
           sed -E '/^--/d; s/^(torch==[^+]+)\+(cpu|cu[0-9]+)$/\1/' \
