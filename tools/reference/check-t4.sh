@@ -49,6 +49,7 @@ if [[ ${VULK_SANITIZE:-0} == 1 ]]; then
         opts="--tool $tool --error-exitcode 97"
         skip=(--skip phase8_ --skip phase81_ --skip phase9_ --skip quantized_projection_profile --skip dual_return_failure --skip replay_latency --skip sampled_frequency)
         if [[ $tool == memcheck ]]; then opts+=" --leak-check full"; fi
+        skip+=(--skip cuda::compiler::tests::compile_)
         # Check all project kernels that access shared memory. Avoid instrumenting
         # billions of internal cuBLAS operations in the race detector.
         if [[ $tool == racecheck ]]; then

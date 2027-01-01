@@ -5,10 +5,11 @@ use cudarc::{
         sys::cublasOperation_t::{CUBLAS_OP_N, CUBLAS_OP_T},
     },
     driver::{self, CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg},
-    nvrtc::{self, CompileOptions},
+    nvrtc,
 };
 use driver::{CudaView, CudaViewMut, DeviceSlice};
 use half::f16;
+mod compiler;
 #[cfg(feature = "nccl")]
 mod nccl;
 mod residency;
@@ -24,6 +25,27 @@ mod quantization;
 pub(crate) use quantization::{LinearWeight, fused_supported};
 mod timing;
 pub(crate) use timing::{Readback, Timeline};
+
+// Generate the module loader and its device-free PTX contract from the same bindings.
+macro_rules! kernel_set {
+    ($($(#[$attr:meta])* $field:ident: $name:literal),+ $(,)?) => {
+        pub(super) struct Kernels {
+            $($(#[$attr])* pub(super) $field: CudaFunction,)+
+        }
+
+        impl Kernels {
+            #[cfg(test)]
+            pub(super) const NAMES: &[&str] = &[$($name,)+];
+
+            pub(super) fn load(module: &Arc<driver::CudaModule>) -> Result<Self, CudaError> {
+                Ok(Self {
+                    $($(#[$attr])* $field: module.load_function($name)?,)+
+                })
+            }
+        }
+    };
+}
+
 mod ops;
 mod sampling;
 pub(crate) use ops::{DeviceAttention, DeviceBatch, LayerKv};
@@ -83,14 +105,8 @@ pub struct Cuda {
     packed_blas: CudaBlas,
     stream: Arc<CudaStream>,
     worker: std::sync::OnceLock<Box<Self>>,
-    attention: CudaFunction,
-    square: CudaFunction,
-    greedy: CudaFunction,
     distribution: distribution::Kernels,
     ops: ops::Kernels,
-    dequantize: CudaFunction,
-    quantized_product: CudaFunction,
-    quantized_gemm: CudaFunction,
 }
 
 impl Drop for Cuda {
@@ -208,36 +224,10 @@ impl Cuda {
             )
             .result()?;
         }
-        let opts = CompileOptions {
-            arch: Some("compute_75"),
-            include_paths: vec![
-                std::env::var("CUDA_INCLUDE_DIR")
-                    .unwrap_or_else(|_| "/usr/local/cuda/include".into()),
-            ],
-            ..Default::default()
-        };
-        let source = concat!(
-            include_str!("../kernels/phase0.cu"),
-            "\n",
-            include_str!("../kernels/prefill.cu"),
-            "\n",
-            include_str!("../kernels/transformer.cu"),
-            "\n",
-            include_str!("../kernels/sampling.cu"),
-            "\n",
-            include_str!("../kernels/cache.cu"),
-            "\n",
-            include_str!("../kernels/distribution.cu"),
-            "\n",
-            include_str!("../kernels/verification.cu"),
-            "\n",
-            include_str!("../kernels/fused.cu"),
-            "\n",
-            include_str!("../kernels/quantization.cu")
-        );
+        let source = compiler::PRODUCTION;
         #[cfg(test)]
-        let source = [source, "\n", include_str!("../kernels/quality.cu")].concat();
-        let ptx = nvrtc::compile_ptx_with_opts(source, opts)?;
+        let source = compiler::with_quality(source);
+        let ptx = compiler::compile(source)?;
         let module = context.load_module(ptx)?;
         Ok(Self {
             capture_owner: Default::default(),
@@ -245,14 +235,8 @@ impl Cuda {
             stream,
             blas,
             packed_blas,
-            attention: module.load_function("paged_gqa")?,
-            square: module.load_function("square")?,
-            greedy: module.load_function("greedy")?,
             distribution: distribution::Kernels::load(&module)?,
             ops: ops::Kernels::load(&module)?,
-            dequantize: module.load_function("dequantize")?,
-            quantized_product: module.load_function("quantized_product")?,
-            quantized_gemm: module.load_function("quantized_gemm")?,
         })
     }
     /// Settle async frees before sizing the next pool. Only one engine may
@@ -290,15 +274,15 @@ impl Cuda {
     }
     pub fn versions(&self) -> Result<Versions, CudaError> {
         self.stream.context().bind_to_thread()?;
-        let (mut major, mut minor, mut cublas) = (0, 0, 0);
-        // SAFETY: all output parameters point to live integers and the handle belongs to self.
+        let nvrtc = compiler::version()?;
+        let mut cublas = 0;
+        // SAFETY: the output points to a live integer and the handle belongs to self.
         unsafe {
-            nvrtc::sys::nvrtcVersion(&mut major, &mut minor).result()?;
             cublas::sys::cublasGetVersion_v2(*self.blas.handle(), &mut cublas).result()?;
         }
         Ok(Versions {
             driver: topology::driver_version()?,
-            nvrtc: (major, minor),
+            nvrtc,
             cublas,
         })
     }
@@ -432,7 +416,7 @@ impl Cuda {
             // SAFETY: square checks i < n, source and destination have at least n elements.
             unsafe {
                 stream
-                    .launch_builder(&self.square)
+                    .launch_builder(&self.ops.square)
                     .arg(&source)
                     .arg(&mut out)
                     .arg(&n)
