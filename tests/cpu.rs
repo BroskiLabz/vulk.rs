@@ -129,11 +129,18 @@ fn phase8_smol_greedy_generation() -> Result<(), Box<dyn Error>> {
 #[ignore = "requires pinned SmolLM2 model"]
 fn phase8_smol_generation_reuse() -> Result<(), Box<dyn Error>> {
     let (dir, _) = smol::case();
+    let cancel = AtomicBool::new(false);
+    let other_ids = vec![3, 1, 25, 100, 783];
+    let fresh =
+        CpuGenerator::load(&dir, 64, Fp16)?
+            .generate_ids(other_ids.clone(), 4, &cancel, |_| Ok(()))?;
     let mut worker = CpuGenerator::load(&dir, 64, Fp16)?;
-    let mut run = |ids| worker.generate_ids(ids, 4, &AtomicBool::new(false), |_| Ok(()));
+    let mut run = |ids| worker.generate_ids(ids, 4, &cancel, |_| Ok(()));
     let first = run(vec![1, 10, 42])?;
-    let other = run(vec![1, 3, 25, 100, 783])?;
+    let other = run(other_ids)?;
     assert_ne!(first.request.output(), other.request.output());
+    assert_eq!(fresh.request.output(), other.request.output());
+    assert_eq!(fresh.finish, other.finish);
     let replay = run(vec![1, 10, 42])?;
     assert_eq!(first.request.output(), replay.request.output());
     assert_eq!(first.request.valid_kv(), replay.request.valid_kv());
@@ -203,7 +210,15 @@ fn check_kv_reset(size: &str, kv: KvPrecision, context: usize) -> Result<(), Box
     let relative = (error / energy).sqrt();
     println!("{size} {kv} KV relative logit L2 {relative:.7}");
     assert!(relative > 0. && relative < 0.05, "relative L2 {relative}");
-    compressed.forward(&[1, 3])?;
-    assert_eq!(compressed.forward(&ids)?, logits);
+    // A stale row can give the right answer for A on both sides of A-B-A.
+    let other = [3, 1];
+    let reused = compressed.forward(&other)?.to_vec();
+    assert!(compressed.forward(&ids)? == logits, "replay logits changed");
+    drop(compressed);
+    let mut fresh = CpuModel::load_with_kv(&dir, context, Fp16, kv)?;
+    assert!(
+        fresh.forward(&other)? == reused,
+        "stale KV in second request"
+    );
     Ok(())
 }
