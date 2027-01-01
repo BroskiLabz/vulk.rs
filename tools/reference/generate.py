@@ -8,15 +8,11 @@ from pathlib import Path
 import torch
 from decode import generate_cached
 from huggingface_hub import snapshot_download
+from model_snapshot import QWEN_REVISIONS as REVISIONS
 from safetensors import safe_open
 from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
-
-REVISIONS = {
-    "0.5B": "7ae557604adf67be50417f59c2c2f167def9a775",
-    "3B": "aa8e72537993ba99e69dfaafa59ed015b17504d1",
-}
 
 
 def examples(tokenizer):

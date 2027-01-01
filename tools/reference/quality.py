@@ -8,22 +8,11 @@ import math
 from pathlib import Path
 
 import torch
-from generate import REVISIONS as QWEN_REVISIONS
 from generate import examples
-from huggingface_hub import snapshot_download
+from model_snapshot import REVISIONS, validate
 from quantization import packing_fixture, quantize
 from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM, AutoTokenizer
-
-REVISIONS = {**QWEN_REVISIONS, "SmolLM2": "12fd25f77366fa6b3b4b768ec3050bf629380bac"}
-SMOL_HASHES = {
-    "config.json": "8eb740e8bbe4cff95ea7b4588d17a2432deb16e8075bc5828ff7ba9be94d982a",
-    "generation_config.json": "87b916edaaab66b3899b9d0dd0752727dff6666686da0504d89ae0a6e055a013",
-    "tokenizer.json": "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c",
-    "tokenizer_config.json": "4ec77d44f62efeb38d7e044a1db318f6a939438425312dfa333b8382dbad98df",
-    "special_tokens_map.json": "2b7379f3ae813529281a5c602bc5a11c1d4e0a99107aaa597fe936c1e813ca52",
-    "model.safetensors": "5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c",
-}
 
 # Score every position after the first token of each independent passage.
 # Keep these passages out of calibration, prompt fixtures and kernel tuning.
@@ -47,52 +36,15 @@ PASSAGES = (
 )
 
 
-def validate(models, size, download):
-    if size == "SmolLM2":
-        files = SMOL_HASHES
-        repo = "HuggingFaceTB/SmolLM2-135M-Instruct"
-    else:
-        repo = f"Qwen/Qwen2.5-{size}-Instruct"
-        files = {}
-        for entry in Path(__file__).with_name("SHA256SUMS").read_text().splitlines():
-            digest, relative = entry.split()
-            if relative.startswith(size + "/"):
-                files[Path(relative).name] = digest
-        if not files:
-            raise ValueError(f"no checksums for {size}")
-    if download:
-        snapshot_download(
-            repo,
-            revision=REVISIONS[size],
-            local_dir=models / size,
-            allow_patterns=list(files),
-        )
-    # Transformers may prefer a single stale file over the requested index,
-    # or follow an adapter configuration to a different base model.
-    folder = models / size
-    actual = {p.name for p in folder.glob("model*.safetensors*")}
-    if actual - files.keys() or (folder / "adapter_config.json").exists():
-        raise ValueError(f"unexpected checkpoint or adapter in {folder}")
-    source = hashlib.sha256()
-    for name, digest in sorted(files.items()):
-        path = folder / name
-        if path.is_symlink() or not path.is_file():
-            raise ValueError(f"missing or nonregular {size}/{name}")
-        checksum = hashlib.sha256()
-        with path.open("rb") as f:
-            while chunk := f.read(1024 * 1024):
-                checksum.update(chunk)
-                if name.endswith(".safetensors"):
-                    source.update(chunk)
-        if checksum.hexdigest() != digest:
-            raise ValueError(f"checksum mismatch for {size}/{name}")
-    return source.hexdigest()
-
-
-def load_model(path, precision):
+def load_model(path, precision, *, device="cuda"):
     # Each precision starts from the original pinned checkpoint.
     model = AutoModelForCausalLM.from_pretrained(
-        path, dtype=torch.float16, attn_implementation="eager", local_files_only=True
+        path,
+        dtype=torch.float16,
+        attn_implementation="eager",
+        local_files_only=True,
+        use_safetensors=True,
+        trust_remote_code=False,
     ).eval()
     if precision != "fp16":
         for layer in model.model.layers:
@@ -110,7 +62,7 @@ def load_model(path, precision):
                 for part in projection.weight.split(512):
                     _, _, restored = quantize(part.detach().numpy(), precision)
                     part.copy_(torch.from_numpy(restored))
-    return model.cuda()
+    return model.to(device)
 
 
 def reference(model, ids, file, *, packed):

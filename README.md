@@ -527,7 +527,7 @@ the p95 between nonempty updates sent to the local channel.
 ## Generate text
 
 Use a local checkpoint directory containing the files in the [Qwen manifest](tools/reference/SHA256SUMS)
-or the [SmolLM2 manifest](tools/reference/quality.py).
+or the [SmolLM2 manifest](tools/reference/model_snapshot.py).
 The [T4 setup](#reproduce-the-checks-on-a-t4) below downloads both pinned snapshots.
 Make CUDA 12.8 NVRTC, cuBLAS and the CUDA headers available to the process.
 
@@ -615,7 +615,9 @@ Ignored tests need external files, NVRTC or a CUDA device.
 ### Continuous integration
 
 [Regression checks](.github/workflows/ci.yml) run on pull requests and pushes to
-`main`. The Linux runners check the Rust feature combinations and server CLI.
+`main`. Linux runners check the Rust feature combinations and server CLI.
+The `macos` job runs Clippy and the default tests on native Apple Silicon,
+then builds the release CLI and runs its help command without a model.
 The `cuda-compile` job runs on the same standard CPU runners. Reproduce it on
 Linux x86-64 with Rust, Python 3.11 and pip by running
 
@@ -649,6 +651,42 @@ shellcheck tools/reference/*.sh
 OMP_NUM_THREADS=2 python -m pytest -q tools/reference tools/bench
 actionlint
 ```
+
+### Real CPU inference
+
+The Linux `cpu-model` job runs ten release tests against the pinned
+SmolLM2-135M-Instruct checkpoint. From the repository root, use the CPU
+Python environment above and run
+
+```sh
+tools/reference/check-cpu-model.sh
+```
+
+On Apple Silicon, the [weekly and manual model workflow](.github/workflows/model-validation.yml)
+runs the eight portable tests. To reproduce them with Python 3.11 in a virtual
+environment, run
+
+```sh
+python3 -m pip install --only-binary=:all: "$(grep '^huggingface-hub==' tools/reference/requirements.txt)"
+tools/reference/check-cpu-model.sh --portable
+```
+
+The script downloads about 270 MB into a temporary directory. Set
+`VULK_MODELS` to a snapshot parent to reuse its `SmolLM2/` directory.
+Every run verifies the six [pinned hashes](tools/reference/model_snapshot.py)
+before loading the model. A missing directory triggers a download. An
+incomplete or modified directory fails validation. Use a dedicated snapshot
+with only the six pinned files and optional Hub `.cache` metadata. Only successful Linux
+pushes to `main` populate the shared model cache.
+
+Both suites cover tokenizer and checkpoint structure, finite logits,
+INT8 KV reset, greedy token IDs, worker reuse, streaming and CLI output.
+The full suite also checks packing and compares 49,152 logits on IDs
+`[1, 10, 42]` in FP16, INT8 and INT4 against fresh eager Transformers CPU
+references. Limits are 0.35 maximum absolute error and 3% relative L2.
+The reference generator checks the [greedy fixture](tests/fixtures/reference/SmolLM2.json)
+independently. Review the revision, IDs and decoded text together when
+updating the model. Generated tensors are temporary and separate from T4 fixtures.
 
 The workflow also validates the recorded Phase 9 and 9.1 CSVs. Dependency review
 blocks new high and critical advisories on pull requests. Dependabot proposes
