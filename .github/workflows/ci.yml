@@ -18,7 +18,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - &cargo-cache
@@ -69,12 +70,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - &cpu-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
           cache: pip
           cache-dependency-path: tools/reference/requirements*.txt
-      - name: Install CPU reference dependencies
+      - &cpu-dependencies
+        name: Install CPU reference dependencies
         env:
           PIP_CONSTRAINT: tools/reference/requirements-ci.txt
           PIP_ONLY_BINARY: ":all:"
@@ -92,6 +95,45 @@ jobs:
       - run: python tools/reference/compare_results.py boundaries docs/phase-9.1/boundaries.csv
       - run: python tools/reference/compare_results.py default docs/phase-9/default.csv --baseline 8.1 --candidate 9
       - run: python tools/reference/compare_results.py default docs/phase-9.1/default.csv
+
+  cpu-model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *cargo-cache
+      - *cpu-python
+      - *cpu-dependencies
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: snapshot
+        with:
+          path: ${{ runner.temp }}/models/SmolLM2
+          key: smollm2-${{ hashFiles('tools/reference/model_snapshot.py') }}
+      - name: Check SmolLM2 generation and numerical parity
+        env:
+          VULK_MODELS: ${{ runner.temp }}/models
+        run: tools/reference/check-cpu-model.sh
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.snapshot.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/models/SmolLM2
+          key: ${{ steps.snapshot.outputs.cache-primary-key }}
+
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *cargo-cache
+      - name: Verify the native Apple Silicon toolchain
+        run: |
+          rustc -vV | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$(uname -m)" = arm64
+          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release --bin vulk
+      - run: target/release/vulk --help
 
   workflow-lint:
     runs-on: ubuntu-24.04
