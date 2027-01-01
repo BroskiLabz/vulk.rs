@@ -7,7 +7,7 @@ from pathlib import Path
 
 from huggingface_hub import snapshot_download
 from huggingface_hub.errors import LocalEntryNotFoundError
-from requests.exceptions import ConnectionError, Timeout
+from requests.exceptions import ConnectionError, HTTPError, Timeout
 
 QWEN_REVISIONS = {
     "0.5B": "7ae557604adf67be50417f59c2c2f167def9a775",
@@ -77,10 +77,17 @@ def provision(models):
         try:
             validate(models, "SmolLM2", download)
             break
-        except (ConnectionError, Timeout, LocalEntryNotFoundError):
-            if attempt == 2:
+        except (ConnectionError, Timeout, LocalEntryNotFoundError, HTTPError) as error:
+            status = getattr(error.response, "status_code", None)
+            if attempt == 2 or (status and status < 500 and status not in (408, 429)):
                 raise
             time.sleep(2**attempt)
+    # An additional template or tokenizer file could override the pinned JSON.
+    for entry in folder.iterdir():
+        if entry.is_symlink() or (
+            entry.name not in SMOL_HASHES and entry.name != ".cache"
+        ):
+            raise ValueError(f"unexpected snapshot entry {entry}")
     print(
         f"SmolLM2 {REVISIONS['SmolLM2']} verified ({'download' if download else 'local'})"
     )

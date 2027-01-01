@@ -23,11 +23,11 @@ fi
 run_tests() {
     local target=$1 name
     shift
-    cargo test --locked --release --test "$target" -- --ignored --exact "$@" \
-        --test-threads=1 --show-output --color never | tee "$work/$target.log"
-    # libtest succeeds when an exact filter matches zero tests.
     for name in "$@"; do
-        grep -Fxq "test $name ... ok" "$work/$target.log" || {
+        cargo test --locked --release --test "$target" -- --ignored --exact "$name" \
+            --test-threads=1 --show-output --color never | tee "$work/$name.log"
+        # libtest succeeds when an exact filter matches zero tests.
+        grep -Fxq "test $name ... ok" "$work/$name.log" || {
             echo "Missing successful test $target::$name" >&2
             exit 1
         }
@@ -48,7 +48,7 @@ if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
         echo '```'
         rustc -V
         cat "$work/info"
-        grep -hE '^(SmolLM2 |short max=|test result:)' "$work"/*.log
+        grep -hE '^(SmolLM2 |short max=|test phase|test result:)' "$work"/*.log
         echo '```'
     } >> "$GITHUB_STEP_SUMMARY"
 fi

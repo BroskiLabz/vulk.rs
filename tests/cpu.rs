@@ -147,16 +147,19 @@ fn phase8_smol_streaming_consistency() -> Result<(), Box<dyn Error>> {
     let (dir, case) = smol::case();
     let mut worker = CpuGenerator::load(&dir, 64, Fp16)?;
     let mut text = String::new();
+    let mut chunks = 0;
     let result = worker.generate(
         &[Message::User(case.prompt)],
         12,
         &AtomicBool::new(false),
         |part| {
+            chunks += 1;
             text.push_str(part);
             Ok(())
         },
     )?;
     assert_eq!(result.request.output(), case.ids);
+    assert!(chunks > 1, "expected incremental output");
     assert_eq!(text, case.text);
     Ok(())
 }

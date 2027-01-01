@@ -675,7 +675,8 @@ The script downloads about 270 MB into a temporary directory. Set
 `VULK_MODELS` to a snapshot parent to reuse its `SmolLM2/` directory.
 Every run verifies the six [pinned hashes](tools/reference/model_snapshot.py)
 before loading the model. A missing directory triggers a download. An
-incomplete or modified directory fails validation. Only successful Linux
+incomplete or modified directory fails validation. Use a dedicated snapshot
+with only the six pinned files and optional Hub `.cache` metadata. Only successful Linux
 pushes to `main` populate the shared model cache.
 
 Both suites cover tokenizer and checkpoint structure, finite logits,

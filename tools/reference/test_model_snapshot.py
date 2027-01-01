@@ -19,13 +19,16 @@ def models(tmp_path, monkeypatch):
 
 
 def test_verified_snapshot_is_reusable_offline(models):
+    snapshot.provision(models)
     assert (
         snapshot.validate(models, "SmolLM2", False)
         == snapshot.SMOL_HASHES["model.safetensors"]
     )
 
 
-@pytest.mark.parametrize("bad", ["missing", "symlink", "corrupt", "adapter", "extra"])
+@pytest.mark.parametrize(
+    "bad", ["missing", "symlink", "corrupt", "adapter", "extra", "template"]
+)
 def test_reject_invalid_snapshot(models, bad):
     folder = models / "SmolLM2"
     tokenizer = folder / "tokenizer.json"
@@ -38,13 +41,18 @@ def test_reject_invalid_snapshot(models, bad):
         (folder / "model.safetensors").write_bytes(b"bad")
     elif bad == "adapter":
         (folder / "adapter_config.json").touch()
+    elif bad == "template":
+        (folder / "chat_template.jinja").touch()
     else:
         (folder / "model-0001.safetensors").touch()
     with pytest.raises(ValueError, match="nonregular|checksum mismatch|unexpected"):
-        snapshot.validate(models, "SmolLM2", False)
+        snapshot.provision(models)
 
 
-def test_pinned_download_and_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("status, attempts", [(None, 3), (503, 3), (429, 3), (404, 1)])
+def test_pinned_download_and_retry(tmp_path, monkeypatch, status, attempts):
+    from requests import Response
+
     calls = []
     monkeypatch.setattr(snapshot.time, "sleep", lambda _: None)
 
@@ -54,9 +62,13 @@ def test_pinned_download_and_retry(tmp_path, monkeypatch):
         assert local_dir == tmp_path / "SmolLM2"
         assert set(allow_patterns) == set(snapshot.SMOL_HASHES)
         calls.append(repo)
+        if status:
+            response = Response()
+            response.status_code = status
+            raise snapshot.HTTPError(response=response)
         raise snapshot.Timeout()
 
     monkeypatch.setattr(snapshot, "snapshot_download", offline)
-    with pytest.raises(snapshot.Timeout):
+    with pytest.raises(snapshot.HTTPError if status else snapshot.Timeout):
         snapshot.provision(tmp_path)
-    assert len(calls) == 3
+    assert len(calls) == attempts
