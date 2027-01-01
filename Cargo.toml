@@ -12,7 +12,7 @@ nccl = ["cuda", "cudarc/nccl"]
 server = ["cuda", "dep:axum", "tokio/rt-multi-thread", "tokio/macros", "tokio/time", "tokio/signal", "tokio/net", "tokio/io-util", "dep:futures-util", "dep:tracing", "dep:tracing-subscriber", "dep:subtle"]
 
 [dependencies]
-rand_chacha = "0.9"
+rand_chacha = "0.10"
 rand_core = { version = "0.9", features = ["os_rng"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"], optional = true }
 tokio = { version = "1", features = ["sync"], optional = true }
