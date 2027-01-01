@@ -176,7 +176,8 @@ def test(fn, heads, dim, n, t, writer, *, sweep=False, contiguous=False):
     else:
         controls.append(("gather_sdpa", efficient))
     for label, op in controls + extra:
-        y = op().float()
+        # scan() returns its reusable FP32 scratch, so float() alone aliases replay.
+        y = op().float().clone()
         if label == "8":
             split = y
         if label == "parts8":
@@ -196,8 +197,14 @@ def test(fn, heads, dim, n, t, writer, *, sweep=False, contiguous=False):
         with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
             for _ in range(16):
                 result = op()
+        if label in ("scan", "parts8"):
+            scratch.fill_(float("nan"))
+        if label != "scan":
+            out.fill_(float("nan"))
         graph.replay()
-        assert torch.equal(result.float(), y)
+        assert torch.equal(result.float(), y), (label, "replay drift")
+        if label == "scan":
+            assert torch.equal(merge().float(), split), "replayed scan drift"
         start, end = (
             torch.cuda.Event(enable_timing=True),
             torch.cuda.Event(enable_timing=True),
@@ -223,7 +230,8 @@ if __name__ == "__main__":
     parser.add_argument("--sweep", action="store_true")
     parser.add_argument("--contiguous", action="store_true")
     args = parser.parse_args()
-    assert __debug__ and torch.cuda.get_device_capability() == (7, 5)
+    if not __debug__ or torch.cuda.get_device_capability() != (7, 5):
+        raise RuntimeError("use a T4 with Python assertions enabled")
     torch.manual_seed(92)
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(

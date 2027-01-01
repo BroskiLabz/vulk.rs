@@ -55,7 +55,8 @@ if [[ ${VULK_SANITIZE:-0} == 1 ]]; then
         # Check all project kernels that access shared memory. Avoid instrumenting
         # billions of internal cuBLAS operations in the race detector.
         if [[ $tool == racecheck ]]; then
-            for kernel in paged_gqa paged_gqa_half rms_norm residual_norm greedy greedy_tiles greedy_finish rank_tiles sample_ranked sample_speculative; do
+            for kernel in paged_gqa paged_gqa_half paged_gqa_tile paged_gqa_tile4 \
+                paged_gqa_parts paged_gqa_parts4 rms_norm residual_norm greedy greedy_tiles greedy_finish rank_tiles sample_ranked sample_speculative; do
                 opts+=" --kernel-name kne=$kernel"
             done
             # The focused split-decode probe covers both widths. Avoid tracing

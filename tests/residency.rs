@@ -4,7 +4,11 @@
 #[path = "common/deployment.rs"]
 mod deployment;
 use deployment::*;
-use std::{env, path::PathBuf, time::Instant};
+use std::{
+    env,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 use vulk::{
     cuda::Cuda,
     distributed::{Parallelism, Placement},
@@ -36,6 +40,18 @@ fn pressure_options(kv_precision: KvPrecision, policy: OffloadPolicy) -> Executi
         },
         ..ExecutionOptions::optimized()
     }
+}
+
+fn pressure_median(mut times: [Duration; 4]) -> Duration {
+    times.sort();
+    times[1] + (times[2] - times[1]) / 2
+}
+
+#[test]
+fn pressure_median_averages_middle_samples() {
+    let ms = Duration::from_millis;
+    assert_eq!(pressure_median([ms(8), ms(1), ms(9), ms(2)]), ms(5));
+    assert_eq!(pressure_median([ms(0); 4]), ms(0));
 }
 
 #[test]
@@ -80,7 +96,9 @@ fn phase9_pressure() -> Result<()> {
             assert_eq!(m.payload_bytes, memory.payload());
             assert_eq!(m.scale_bytes, memory.scales());
             let mut times = Vec::new();
+            let mut warmup = None;
             for round in 0..5 {
+                let before = engine.metrics();
                 let a = engine.submit_ids_with(ids.clone(), settings(), None)?;
                 let b = engine.submit_ids_with(
                     ids.clone(),
@@ -92,10 +110,36 @@ fn phase9_pressure() -> Result<()> {
                 )?;
                 let start = Instant::now();
                 while engine.step()? {}
-                if round > 0 {
-                    times.push(start.elapsed());
-                }
+                let elapsed = start.elapsed();
                 let rows = [answer(a, false)?, answer(b, true)?];
+                let end = engine.metrics();
+                if round == 0 {
+                    warmup = Some(end);
+                } else {
+                    times.push(elapsed);
+                    let full = rows
+                        .iter()
+                        .filter(|row| row.ids.len() == 12 && row.finish == Finish::Length)
+                        .count();
+                    let short = rows
+                        .iter()
+                        .filter(|row| row.ids.len() < 12 && row.finish == Finish::Length)
+                        .count();
+                    println!(
+                        "pressure_round {}",
+                        serde_json::json!({
+                            "model":size, "pages":pages, "kv":kv.to_string(), "policy":format!("{policy:?}"),
+                            "round":round, "elapsed_us":elapsed.as_micros(), "completed":end.completed-before.completed,
+                            "full":full, "early_length":short, "preemptions":end.preemptions-before.preemptions,
+                            "replay":end.replayed_positions-before.replayed_positions,
+                            "capacity_misses":end.kv.capacity_misses-before.kv.capacity_misses,
+                            "offload_bytes":end.kv.offload_bytes-before.kv.offload_bytes,
+                            "restore_bytes":end.kv.restore_bytes-before.kv.restore_bytes,
+                            "transfer_us":(end.kv.transfer_time-before.kv.transfer_time).as_micros()
+                        })
+                    );
+                    assert_eq!(full, 2);
+                }
                 assert!(rows.iter().all(|r| r.ids.len() == 12));
                 if let Some(old) = &expected {
                     assert_eq!(old, &rows);
@@ -103,8 +147,18 @@ fn phase9_pressure() -> Result<()> {
                     expected = Some(rows);
                 }
             }
-            times.sort();
+            let median = pressure_median(times.try_into().unwrap());
             let m = engine.metrics();
+            let warm = warmup.unwrap();
+            // At most 120 events, below the 1,024-sample retention limit.
+            let mut gaps: Vec<_> = m
+                .visible_gap
+                .samples()
+                .skip(warm.visible_gap.samples().len())
+                .collect();
+            gaps.sort();
+            let gap95 = (!gaps.is_empty()).then(|| gaps[(95 * gaps.len()).div_ceil(100) - 1]);
+            assert_eq!(m.completed - warm.completed, 8);
             assert_eq!(
                 (m.completed, m.preemptions, m.failed, m.rejected),
                 (10, if pages == 64 { 5 } else { 0 }, 0, 0)
@@ -145,6 +199,14 @@ fn phase9_pressure() -> Result<()> {
                         let after = engine.metrics();
                         assert_eq!(after.reused_positions - before.reused_positions, saved);
                         assert_eq!(after.prefilled - before.prefilled, n as u64 - saved);
+                        println!(
+                            "prefix_scope {}",
+                            serde_json::json!({
+                                "model":size, "kv":kv.to_string(), "prompt":n, "scope":scope,
+                                "skipped":after.reused_positions-before.reused_positions,
+                                "prefilled":after.prefilled-before.prefilled
+                            })
+                        );
                     }
                 }
             } else if policy == OffloadPolicy::Off {
@@ -157,14 +219,16 @@ fn phase9_pressure() -> Result<()> {
             if let Some(target) = cfg.gap_target
                 && policy == OffloadPolicy::Auto
             {
-                assert!(m.visible_gap.percentile(95).unwrap() <= target);
+                assert!(gap95.unwrap() <= target);
             }
             println!(
-                "pressure {size} pages={pages} kv={kv} policy={policy:?} median={:?} replay={} gap95={:?} kv={:?}",
-                times[2],
-                m.replayed_positions,
-                m.visible_gap.percentile(95),
-                m.kv
+                "pressure_summary {}",
+                serde_json::json!({
+                    "model":size, "pages":pages, "kv":kv.to_string(), "policy":format!("{policy:?}"),
+                    "median_ns":median.as_nanos(), "measured_rounds":4, "gap95_ns":gap95.map(|t|t.as_nanos()),
+                    "replay":m.replayed_positions-warm.replayed_positions,
+                    "preemptions":m.preemptions-warm.preemptions, "completed":m.completed-warm.completed
+                })
             );
         }
     }

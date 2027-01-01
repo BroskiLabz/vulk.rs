@@ -166,6 +166,11 @@ impl Timings {
         }
         self.0.push_back(value);
     }
+    /// Retained measurements in chronological order, up to the latest 1,024.
+    pub fn samples(&self) -> impl ExactSizeIterator<Item = Duration> + '_ {
+        self.0.iter().copied()
+    }
+
     pub fn percentile(&self, p: usize) -> Option<Duration> {
         if self.0.is_empty() || !(1..=100).contains(&p) {
             return None;

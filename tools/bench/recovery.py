@@ -13,6 +13,7 @@ from statistics import median
 from zipfile import ZipFile
 
 import context_summary
+import receipts
 import summarize
 from regression import p95
 from telemetry import GREEDY_SAMPLER, check_traces
@@ -45,6 +46,8 @@ def read_record(path):
         receipt = record.pop("checksum")
         if receipt != checksum(record):
             raise ValueError(f"changed invocation {path.name}")
+        if "group" in record:
+            check_traces(record)
     elif hashlib.sha256(raw).hexdigest() not in archived_digests():
         raise ValueError(f"unverified invocation {path.name}")
     return record
@@ -79,18 +82,24 @@ def check_sampler(record):
         raise ValueError("unexpected archived sampler")
 
 
-def orders(seed, confirm=False):
+def orders(seed, confirm=False, same_head=False):
     # Each model and prompt cohort runs once in each direction. Rotate the
     # middle build so the candidate isn't always the second server.
     rng = random.Random(seed)
     forward = [("base", "run", "llama"), ("run", "llama", "base")]
     block = forward + [x[::-1] for x in forward]
     rng.shuffle(block)
+    if same_head:
+        block = [tuple(b for b in row if b != "llama") for row in block]
     return block if confirm else block + [x[::-1] for x in block]
 
 
-def validate(records, seed, confirm=False):
-    expected = [(p, b) for p, order in enumerate(orders(seed, confirm)) for b in order]
+def validate(records, seed, confirm=False, same_head=False):
+    expected = [
+        (p, b)
+        for p, order in enumerate(orders(seed, confirm, same_head))
+        for b in order
+    ]
     if [(r["pair"], r["build"]) for r in records] != expected:
         raise ValueError("missing, duplicated or out-of-order invocation")
     if len({r["device"] for r in records}) != 1:
@@ -107,7 +116,7 @@ def validate(records, seed, confirm=False):
         if prompts.setdefault(r["pair"] % 4, r["prompts"]) != r["prompts"]:
             raise ValueError("mismatched prompts")
 
-    if len({digest for digest, _ in binaries.values()}) != 3:
+    if len({digest for digest, _ in binaries.values()}) != len(binaries):
         raise ValueError("identical binaries")
     if binaries["base"][1][1:] != binaries["run"][1][1:]:
         raise ValueError("server configurations differ")
@@ -156,7 +165,7 @@ def contexts(pool, model, inputs, command, device, process, warmups):
             )
 
 
-def mixed(pool, inputs, cohort):
+def mixed(pool, inputs, cohort, device, process):
     import context
 
     for trial in range(-1, 3):
@@ -164,14 +173,16 @@ def mixed(pool, inputs, cohort):
             inputs[f"multi-1-{cohort}-{trial}"][:1]
             + inputs[f"multi-0-{cohort}-{trial}"][:7]
         )
-        data = context.measure(
-            pool,
-            "vulk",
-            prompts,
-            [768] + [128] * 7,
-            32,
-            offsets_ms=range(0, 80, 10),
-        )
+        with context.bench.monitor(context.bench.nv, device, process) as trace:
+            data = context.measure(
+                pool,
+                "vulk",
+                prompts,
+                [768] + [128] * 7,
+                32,
+                offsets_ms=range(0, 80, 10),
+            )
+            data["telemetry"] = trace
         if trial >= 0:
             yield dict(
                 trial=trial,
@@ -180,30 +191,35 @@ def mixed(pool, inputs, cohort):
             )
 
 
-def run(root, seed, models, confirm=None):
+def run(root, seed, models, confirm=None, same_head=False):
     import os
 
     import compare as bench
     import context
 
-    device_id = int(os.environ["CUDA_VISIBLE_DEVICES"])
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
     bench.nv.nvmlInit()
     nv = bench.nv
-    device = nv.nvmlDeviceGetHandleByIndex(device_id)
-    inputs, tests = bench.prepare()
+    device = bench.gpu_handle(nv)
+    inputs, tests = bench.prepare(prose_only=same_head)
     prompts = [row[2] for row in tests if row[0] == "prose"]
     assert len(prompts) == 32
     for cohort in range(4):
         for trial in range(-1, 3):
             start = (trial + cohort + 1) % 4 * 8
             inputs[f"prose-0-{cohort}-{trial}"] = prompts[start : start + 8]
-    long_inputs, _ = bench.prepare(context.CASES)
+    long_inputs, _ = bench.prepare(context.CASES, prompts_only=True)
     root.mkdir(exist_ok=True, parents=True)
+    experiment = receipts.manifest(
+        root,
+        confirm,
+        receipts.snapshot(bench, models, inputs, long_inputs, seed, same_head),
+    )
     with ThreadPoolExecutor(32) as pool:
         for model in models:
             for group in [confirm] if confirm else ("single", "multi"):
                 profiles = [group] if group == "single" else ["multi", "prose"]
-                for pair, order in enumerate(orders(seed, bool(confirm))):
+                for pair, order in enumerate(orders(seed, bool(confirm), same_head)):
                     cohort = pair % 4
                     group_inputs = [
                         prompt
@@ -222,6 +238,7 @@ def run(root, seed, models, confirm=None):
                         with Path(cmd[0]).open("rb") as f:
                             binary = hashlib.file_digest(f, "sha256").hexdigest()
                         info = {
+                            "manifest": receipts.digest(experiment),
                             "model": model,
                             "group": group,
                             "build": build,
@@ -232,6 +249,7 @@ def run(root, seed, models, confirm=None):
                             "prompts": [bench.digest(json.dumps(group_inputs))],
                             "device": nv.nvmlDeviceGetUUID(device),
                         }
+                        receipts.match_receipt(info, experiment)
                         if path.exists():
                             saved = read_record(path)
                             if not all(saved[k] == v for k, v in info.items()):
@@ -245,6 +263,7 @@ def run(root, seed, models, confirm=None):
                         with bench.server(
                             engine, model, group, root / (name + ".log"), args=cmd
                         ) as (proc, ready):
+                            bench.check_residency(nv, device, proc)
                             info["ready"] = ready
                             if engine == "llama":
                                 bench.check_llama(model, group_inputs, info)
@@ -279,8 +298,14 @@ def run(root, seed, models, confirm=None):
                                     )
                                 )
                             elif engine == "vulk":
-                                info["mixed"] = list(mixed(pool, long_inputs, cohort))
+                                info["mixed"] = list(
+                                    mixed(pool, long_inputs, cohort, device, proc)
+                                )
+                            bench.check_residency(nv, device, proc)
                         info["finished_ns"] = time.time_ns()
+                        check_traces(info)
+                        if receipts.file_hash(cmd[0]) != binary:
+                            raise ValueError("server changed during measurement")
                         info["checksum"] = checksum(info)
                         temp = path.with_suffix(".tmp")
                         temp.write_text(
@@ -288,6 +313,20 @@ def run(root, seed, models, confirm=None):
                         )
                         temp.replace(path)
                         print("done", name, time.strftime("%T"), flush=True)
+                    matched = [
+                        read_record(root / f"{model}-{group}-{pair}-{b}.json")
+                        for b in ("base", "run")
+                    ]
+                    list(receipts.compare_outputs(*matched))
+                    if group == "single":
+                        list(target_rows(matched, model))
+                    else:
+                        list(arrival_rows(matched, model))
+    receipts.manifest(
+        root,
+        confirm,
+        receipts.snapshot(bench, models, inputs, long_inputs, seed, same_head),
+    )
 
 
 def compare_pairs(records, profile, index, reference):
@@ -410,7 +449,13 @@ def target_rows(runs, model):
         )
 
 
-def reduce(root, seed, models, confirm=None):
+def reduce(root, seed, models, confirm=None, same_head=False):
+    experiment = receipts.manifest(root, confirm)
+    if (experiment is None and same_head) or (
+        experiment is not None and experiment["same_head"] != same_head
+    ):
+        raise ValueError("wrong experiment type")
+    parity_rows = []
     comparisons = []
     targets = []
     arrivals = []
@@ -420,10 +465,17 @@ def reduce(root, seed, models, confirm=None):
     for model in models:
         for group in [confirm] if confirm else ("single", "multi"):
             runs = []
-            for pair, order in enumerate(orders(seed, bool(confirm))):
+            for pair, order in enumerate(orders(seed, bool(confirm), same_head)):
                 for build in order:
                     path = root / f"{model}-{group}-{pair}-{build}.json"
                     r = read_record(path)
+                    if experiment is not None or "manifest" in r:
+                        receipts.match_receipt(r, experiment)
+                    elif (
+                        hashlib.sha256(path.read_bytes()).hexdigest()
+                        not in archived_digests()
+                    ):
+                        raise ValueError("current records require a manifest")
                     if (r["model"], r["group"], r["seed"]) != (model, group, seed):
                         raise ValueError("unexpected run")
                     devices.add(r["device"])
@@ -433,7 +485,14 @@ def reduce(root, seed, models, confirm=None):
                     ):
                         raise ValueError("device or binary changed across workloads")
                     runs.append(r)
-            validate(runs, seed, bool(confirm))
+            validate(runs, seed, bool(confirm), same_head)
+            if experiment is not None:
+                left, right = (
+                    [r for r in runs if r["build"] == build]
+                    for build in ("base", "run")
+                )
+                for a, b in zip(left, right, strict=True):
+                    parity_rows.extend(receipts.compare_outputs(a, b))
             for r in runs:
                 # Archived 9.2.1 runs lack timestamps. A new comparison must
                 # sample every server, including both sides of each pair.
@@ -443,7 +502,7 @@ def reduce(root, seed, models, confirm=None):
                 if True in traced:
                     if group == "single" and r["build"] != "llama":
                         assert [w["input"] for w in r["warmups"]] == [2048, 3968]
-                    check_traces(r)
+                    check_traces(r, historical=experiment is None)
                 if r["build"] == "llama":
                     check_sampler(r)
                     profiles = ["single"] if group == "single" else ["multi", "prose"]
@@ -459,7 +518,7 @@ def reduce(root, seed, models, confirm=None):
                         assert x["output"] == 32
             for profile in [group] + (["prose"] if group == "multi" else []):
                 for index in range(len(summarize.CASES[profile])):
-                    for reference in ("base", "llama"):
+                    for reference in ["base"] if same_head else ["base", "llama"]:
                         comparisons.append(
                             compare_pairs(runs, profile, index, reference)
                         )
@@ -472,9 +531,48 @@ def reduce(root, seed, models, confirm=None):
         summarize.write(root / "arrivals.csv", arrivals)
     if targets:
         summarize.write(root / "targets.csv", targets)
+    if parity_rows:
+        summarize.write(root / "parity.csv", parity_rows)
+    if same_head:
+        # Relative experiment only. Frozen release gates belong to the three-server run.
+        return
+    gates = []
+
+    def gate(row, name, value, limit, passed):
+        gates.append(
+            {
+                "model": row["model"],
+                "profile": row.get("profile", "context"),
+                "input": row["input"],
+                "output": row.get("output", 32),
+                "clients": row.get("clients", 1),
+                "reference": row.get("reference", "absolute"),
+                "metric": name,
+                "value": value,
+                "limit": limit,
+                "passed": passed,
+            }
+        )
+
+    for row in targets:
+        gate(row, "first_ms", row["first_ms"], row["limit_ms"], row["first_pass"])
+        gate(row, "stream_tps", row["stream_tps"], row["floor_tps"], row["stream_pass"])
     failures = [r for r in targets if not (r["first_pass"] and r["stream_pass"])]
     for r in comparisons:
         if r["reference"] == "base":
+            gate(r, "throughput_ratio", r["ratio"], 0.98, r["ratio"] >= 0.98)
+            for key in ("p95_first_ms", "p95_gap_ms"):
+                limit = r["ref_" + key] * 1.05
+                gate(r, key, r[key], limit, r[key] <= limit)
+            if r["input"] == 2048:
+                limit = 0.75 * (1.47175 if r["model"] == "0.5B" else 5.328292)
+                gate(
+                    r,
+                    "joules_per_output",
+                    r["joules_per_output"],
+                    limit,
+                    r["joules_per_output"] <= limit,
+                )
             if r["ratio"] < 0.98 or any(
                 r[k] > r["ref_" + k] * 1.05 for k in ("p95_first_ms", "p95_gap_ms")
             ):
@@ -483,12 +581,12 @@ def reduce(root, seed, models, confirm=None):
                 1.47175 if r["model"] == "0.5B" else 5.328292
             ):
                 failures.append(r)
-        elif (
-            r["input"] == 128
-            and (r["model"] == "0.5B" or r["clients"] > 1)
-            and min(r["ratio"], r["candidate_first"], r["reference_first"]) <= 1
-        ):
-            failures.append(r)
+        elif r["input"] == 128 and (r["model"] == "0.5B" or r["clients"] > 1):
+            for key in ("ratio", "candidate_first", "reference_first"):
+                gate(r, key, r[key], 1.0, r[key] > 1)
+            if min(r["ratio"], r["candidate_first"], r["reference_first"]) <= 1:
+                failures.append(r)
+    summarize.write(root / "gates.csv", gates)
     if failures:
         raise SystemExit(f"{len(failures)} profiles need review, see {root}")
 
@@ -508,7 +606,12 @@ if __name__ == "__main__":
         choices=("single", "multi"),
         help="repeat one balanced block separately from the full release run",
     )
+    parser.add_argument(
+        "--same-head",
+        action="store_true",
+        help="pair baseline with unset, independently of the release run",
+    )
     args = parser.parse_args()
     root = args.root / f"confirm-{args.confirm}" if args.confirm else args.root
     action = run if args.action == "run" else reduce
-    action(root, args.seed, args.models, args.confirm)
+    action(root, args.seed, args.models, args.confirm, args.same_head)

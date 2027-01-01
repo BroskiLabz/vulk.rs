@@ -314,6 +314,26 @@ fn phase9_long_graph_transitions() -> Result<()> {
                     assert_eq!(reused, reference);
                     assert_eq!(mixed, reference);
                 }
+                // Compare IDs across builds only for identical schedules.
+                use sha2::{Digest, Sha256};
+                for (schedule, row) in [
+                    ("cold", &reference),
+                    ("reused", &reused),
+                    ("mixed", &mixed),
+                    ("short", &short),
+                ] {
+                    let mut hash = Sha256::new();
+                    for id in &row.ids {
+                        hash.update(id.to_le_bytes());
+                    }
+                    let digest: [u8; 32] = hash.finalize().into();
+                    println!("id_parity {size} {n} {attention} {graphs} {schedule} {digest:?}");
+                }
+                println!(
+                    "cold_path {size} {n} attention={attention} graphs={graphs} direct_steps={} graph_replays={}",
+                    after.execution.direct - before.execution.direct,
+                    after.execution.graph_replays - before.execution.graph_replays
+                );
                 results.push((reference, reused, mixed, short));
                 let m = engine.metrics();
                 assert!(m.mixed_steps > before.mixed_steps);

@@ -324,6 +324,7 @@ fn runtime_quality(
         for ids in documents {
             assert!((2..=capacity + 1).contains(&ids.len()));
             let limit = check.limit(ids.len());
+            let mut observed = Vec::new();
             assert!((1..=capacity).contains(&limit));
             let mut start = 0;
             while start < limit {
@@ -335,7 +336,30 @@ fn runtime_quality(
                 if decode && !single {
                     batch.push(chunk, start, pages, false)?;
                     assert!(fp.packed(&batch)?.is_none());
+                    let before = gpu.direct_tiles();
                     assert!(candidate.packed(&batch)?.is_none());
+                    if matches!(check, QualityCheck::Window(3968)) {
+                        // Only successful direct launches from this cold prefix count.
+                        let after = gpu.direct_tiles();
+                        let launches = [after[0] - before[0], after[1] - before[1]];
+                        let layers = candidate.layers();
+                        let wide = size == "3B" && start >= 2048 && gpu.prefill_enabled();
+                        let expected = if start < 256 {
+                            [0, 0]
+                        } else if wide {
+                            [0, layers]
+                        } else {
+                            [layers, 0]
+                        };
+                        assert_eq!(launches, expected, "{size} chunk {start}");
+                        if matches!(start, 1920 | 2048 | 3840) {
+                            observed.push(start);
+                            println!(
+                                "direct_tiles model={size} prompt=3968 start={start} regular={} wide={}",
+                                launches[0], launches[1]
+                            );
+                        }
+                    }
                     start = end;
                     continue;
                 }
@@ -360,6 +384,9 @@ fn runtime_quality(
                     }
                 }
                 start = end;
+            }
+            if matches!(check, QualityCheck::Window(3968)) {
+                assert_eq!(observed, [1920, 2048, 3840]);
             }
         }
         assert_eq!(
@@ -400,9 +427,9 @@ fn runtime_quality(
             serde_json::json!({"model":size,"weights":weight.to_string(),"kv":kv.to_string(),"split":split,"metrics":totals.summary()?})
         );
     }
-    if size == "3B" && step == 128 && attention {
+    if matches!(size.as_str(), "3B" | "0.5B") && step == 128 && attention {
         // The short decode check prefills only up to position 2047.
-        gpu.check_long_routes(!matches!(check, QualityCheck::Decode), decode);
+        gpu.check_long_routes(size == "3B", !matches!(check, QualityCheck::Decode), decode);
     }
     assert!(misses.is_empty(), "attention quality misses {misses:?}");
     Ok(())
