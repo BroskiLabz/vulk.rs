@@ -110,9 +110,9 @@ done
 
 ### Paired HTTP runs
 
-Use fresh directories for each experiment. Existing per-server JSON files
-are skipped so an interrupted run can resume with the same inputs and
-binaries. Server logs stay alongside each file. Leave assertions enabled.
+Use fresh directories for each experiment. compare.py stops on an existing
+record. Use recovery.py for verified resume. Server logs stay alongside
+each file. Leave assertions enabled.
 
 ```bash
 for mode in quality speed prose; do
@@ -356,7 +356,7 @@ python run/tools/bench/attention_probe.py --sweep --contiguous >contiguous.csv
     done
   done
 )
-# Reserve an idle GPU for the timed runs and stop other validation jobs.
+# Prepare builds.json as described below. Reserve an idle GPU and stop other jobs.
 sha256sum base/target/release/vulk-server run/target/release/vulk-server bin/llama-server > servers.sha256
 python run/tools/bench/recovery.py run results --models 3B 0.5B
 sha256sum -c servers.sha256
@@ -462,3 +462,40 @@ temperature in Celsius and GPU utilization. Parallel arrays record power
 in watts, memory MHz and the raw NVML clock event mask. An unsupported
 mask is null. The reducer checks timestamps and array lengths and rejects
 mixing traced and legacy runs. Never discard a run based on its clocks.
+
+### Verified comparisons
+
+Place `builds.json` beside the `base` and `run` directories. Supply one
+entry per executable with its SHA-256 in `binary`, source revision (include
+the patch hash for a dirty tree) in `revision`, compiler and options in
+`flags`, and the build-time experiment in `experiment` (null for unset).
+Include a `llama` entry for the three-server release run. The runner checks
+the hashes, fingerprints the models, tokenizers, workloads, GGUFs and Python
+sources, and records the environment in `manifest.json`. Keep that file
+with the raw results. Confirmation requires the original manifest and
+allows a subset of its models on another GPU. Use a fresh output directory
+for the older compare.py commands.
+
+For a separate same-source pair, set `base` to `baseline`, leave `run`
+unset and omit the llama entry. Use identical release flags. Pass
+`--same-head` to both recovery commands in a different results directory.
+This comparison reports timing and output parity separately from the
+frozen 9.2 and llama.cpp gates. Single-client deterministic response
+differences stop the run after timing. See `parity.csv` for batched changes.
+HTTP text hashes cannot establish original token identity. The transition
+test records ID digests by model, schedule, length and graph mode.
+
+Expose one GPU. The runner resolves CUDA device zero to its NVML UUID and
+checks server residency before warmup. The sampler waits 100 ms between
+observations. Allow at most 300 ms from start to first sample, between
+samples and from last sample to finish. Two extra periods allow for host
+scheduling and NVML calls. Offsets have 0.1 ms rounding tolerance. Current
+runs must pass coverage checks on collection and replay. Historical ZIP
+records keep their original checks only when their bytes match the archive.
+
+The pressure test excludes round zero from latency, gap and counter
+summaries. Retain all four measured rounds. The median averages the two
+middle durations. Trusted-scope checks report skipped and prefilled
+positions independently. Keep direct tile launches and graph replays
+separate. A cold 2,048-token input ends with the chunk starting at 1,920.
+The first eligible wide chunk starts at 2,048 on the 3B model.

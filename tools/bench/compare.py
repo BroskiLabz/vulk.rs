@@ -16,7 +16,7 @@ from pathlib import Path
 
 import psutil
 import pynvml as nv
-from telemetry import GREEDY_SAMPLER, monitor
+from telemetry import GREEDY_SAMPLER, check_residency, gpu_handle, monitor
 from tokenizers import Tokenizer
 
 PORT = 18942
@@ -40,7 +40,7 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def prepare(profiles=None, *, prompts_only=False):
+def prepare(profiles=None, *, prompts_only=False, prose_only=False):
     tok = Tokenizer.from_file("models/0.5B/tokenizer.json")
     assert (
         Path("models/0.5B/tokenizer.json").read_bytes()
@@ -89,10 +89,10 @@ def prepare(profiles=None, *, prompts_only=False):
     if prompts_only:
         return examples, []
 
-    import pyarrow.parquet as pq
-
     tests = []
-    for subset, sha in ARC.items():
+    for subset, sha in () if prose_only else ARC.items():
+        import pyarrow.parquet as pq
+
         path = Path(subset + ".parquet")
         assert hashlib.sha256(path.read_bytes()).hexdigest() == sha
         records = pq.read_table(path).to_pylist()
@@ -234,7 +234,7 @@ def server(engine, size, group, log, *, args=None):
         try:
             while proc.poll() is None and CLOCK() - start < 180:
                 try:
-                    call("/ready" if engine == "vulk" else "/health")
+                    call("/health" if engine == "llama" else "/ready")
                     break
                 except (OSError, RuntimeError):
                     time.sleep(0.1)
@@ -268,6 +268,7 @@ def request(prompt, n, barrier=None):
     pieces, times = [], []
     usage = finish = None
     done = False
+    generated = []
     try:
         if barrier:
             barrier.wait(timeout=20)
@@ -275,7 +276,7 @@ def request(prompt, n, barrier=None):
         h.request("POST", "/v1/completions", raw, {"Content-Type": "application/json"})
         resp = h.getresponse()
         if resp.status != 200:
-            raise RuntimeError((resp.status, resp.read(240)))
+            raise RuntimeError(("completion status", resp.status))
         for line in resp:
             if not line.startswith(b"data:"):
                 continue
@@ -284,11 +285,13 @@ def request(prompt, n, barrier=None):
                 break
             packet = json.loads(line[5:])
             if "error" in packet:
-                raise RuntimeError(packet["error"])
+                raise RuntimeError("server returned a streaming error")
             if packet.get("usage"):
                 usage = packet["usage"]
             for choice in packet["choices"]:
                 finish = choice.get("finish_reason") or finish
+                if choice.get("token_ids") is not None:
+                    generated.extend(choice["token_ids"])
                 if choice.get("text"):
                     pieces.append(choice["text"])
                     times.append(CLOCK() - start)
@@ -297,6 +300,7 @@ def request(prompt, n, barrier=None):
             raise RuntimeError((done, usage, finish))
         return {
             "text": "".join(pieces),
+            **({"token_ids": generated} if generated else {}),
             "prompt": usage["prompt_tokens"],
             "output": usage["completion_tokens"],
             "reason": finish,
@@ -373,7 +377,7 @@ def measure(
                 n,
                 "length",
             ) or not r["first"]:
-                raise ValueError((length, n, r))
+                raise ValueError((length, n, r["prompt"], r["output"], r["reason"]))
             text = r.pop("text")
             if group == "prose":
                 ids = tok.encode(text, add_special_tokens=False).ids
@@ -436,9 +440,8 @@ def check_llama(size, inputs, out):
 
 def run(args):
     nv.nvmlInit()
-    index = int(os.environ.get("CUDA_VISIBLE_DEVICES", "0"))
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(index)
-    device = nv.nvmlDeviceGetHandleByIndex(index)
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
+    device = gpu_handle(nv)
     examples, tests = prepare()
     groups = list(CASES)
     if args.mode == "prose":
@@ -464,16 +467,20 @@ def run(args):
                         label = args.output / f"{size}-{group}-{pair}-{engine}"
                         path = Path(f"{label}.json")
                         if path.exists():
-                            continue
+                            raise FileExistsError(
+                                f"{path} exists, use recovery.py for verified resume"
+                            )
                         if nv.nvmlDeviceGetComputeRunningProcesses(device):
-                            raise RuntimeError(f"GPU {index} is busy")
+                            raise RuntimeError("GPU is busy")
                         baseline = nv.nvmlDeviceGetMemoryInfo(device).used
                         print("start", label, time.strftime("%T"), flush=True)
                         with server(engine, size, group, Path(f"{label}.log")) as (
                             proc,
                             ready,
                         ):
+                            check_residency(nv, device, proc)
                             out = {
+                                "device": nv.nvmlDeviceGetUUID(device),
                                 "model": size,
                                 "engine": engine,
                                 "group": group,

@@ -78,9 +78,8 @@ def main(args):
     if not __debug__:
         raise RuntimeError("run with assertions enabled")
     bench.nv.nvmlInit()
-    device = bench.nv.nvmlDeviceGetHandleByIndex(
-        int(os.environ.get("CUDA_VISIBLE_DEVICES", "0"))
-    )
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
+    device = bench.gpu_handle(bench.nv)
     bench.CASES = CASES
     examples, _ = bench.prepare()
     if args.mode == "mixed":
@@ -106,9 +105,13 @@ def main(args):
                 assert not bench.nv.nvmlDeviceGetComputeRunningProcesses(device)
                 print("starting", label, flush=True)
                 with (
-                    bench.server(engine, size, group, Path(label + ".log")),
+                    bench.server(engine, size, group, Path(label + ".log")) as (
+                        proc,
+                        _,
+                    ),
                     Path(label + ".jsonl").open("x") as out,
                 ):
+                    bench.check_residency(bench.nv, device, proc)
                     cmd = command(engine, size, group)
                     cases = CASES[group]
                     indices = list(range(len(cases)))

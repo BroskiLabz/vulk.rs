@@ -289,3 +289,78 @@ def test_stream_checks_event_interval(gap):
     check_stream(row)
     with pytest.raises(ValueError, match="timing"):
         check_stream(dict(row, gaps_ms=[gap]))
+
+
+def test_paired_default_is_balanced_and_excludes_llama():
+    pairs = orders(921, same_head=True)
+    assert pairs.count(("base", "run")) == pairs.count(("run", "base")) == 4
+    for a, b in zip(pairs[:4], pairs[4:], strict=True):
+        assert a == b[::-1]
+    validate([r for r in records() if r["build"] != "llama"], 921, same_head=True)
+
+
+def test_manifest_confirms_subset_and_rejects_stale_build(tmp_path):
+    from receipts import manifest
+
+    root = tmp_path / "confirm-single"
+    root.mkdir()
+    main = {
+        "models": {"3B": "one", "0.5B": "two"},
+        "builds": {"run": "a"},
+        "workloads": "fixed",
+    }
+    manifest(tmp_path, None, main)
+    subset = dict(main, models={"3B": "one"})
+    assert manifest(root, "single", subset) == subset
+    for changed in (
+        dict(subset, builds={"run": "b"}),
+        dict(subset, models={"3B": "changed"}),
+        dict(subset, workloads="mixed"),
+    ):
+        with pytest.raises(ValueError, match="confirmation"):
+            manifest(root, "single", changed)
+    with pytest.raises(ValueError, match="stale"):
+        manifest(tmp_path, None, dict(main, builds={"run": "b"}))
+
+
+def test_post_timing_parity_preserves_batched_divergence():
+    from receipts import compare_outputs
+
+    def record(group, digest, token=7):
+        row = {"sha256": digest * 32, "output": 128, "token_ids": [token]}
+        case = {"input": 128, "output": 128, "runs": [[2.5, [row]]]}
+        return {
+            "model": "3B",
+            "group": group,
+            "pair": 0,
+            "prompts": ["fixed"],
+            group: [case],
+            "context": [],
+            "prose": [],
+            "mixed": [],
+        }
+
+    a = record("single", "01")
+    (same,) = compare_outputs(a, a)
+    assert same["changed"] == 0
+    for b in (record("single", "02"), record("single", "01", 9)):
+        with pytest.raises(ValueError, match="response drift"):
+            list(compare_outputs(a, b))
+    (batch,) = compare_outputs(record("multi", "01"), record("multi", "02"))
+    assert batch["changed"] == 1
+
+
+def test_new_experiment_keeps_build_metadata_outside_results(tmp_path):
+    from receipts import manifest
+
+    current = {"builds": {"base": "a", "run": "b"}}
+    (tmp_path / "builds.json").write_text("{}")
+    root = tmp_path / "output"
+    root.mkdir()
+    assert manifest(root, None, current) == current
+    assert manifest(root, None) == current
+    stale = tmp_path / "stale"
+    stale.mkdir()
+    (stale / "3B-single-0-run.json").write_text("{}")
+    with pytest.raises(ValueError, match="without original manifest"):
+        manifest(stale, None, current)

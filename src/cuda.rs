@@ -284,18 +284,35 @@ impl Cuda {
     }
 
     #[cfg(test)]
-    pub(crate) fn check_long_routes(&self, wide_prefill: bool, decode: bool) {
+    pub(crate) fn prefill_enabled(&self) -> bool {
+        self.experiment.prefill
+    }
+
+    #[cfg(test)]
+    pub(crate) fn direct_tiles(&self) -> [usize; 2] {
+        self.routes.lock().unwrap().tiles
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_long_routes(&self, large: bool, wide_prefill: bool, decode: bool) {
         let routes = self.routes.lock().unwrap();
-        println!("attention routes {routes:?}");
+        println!(
+            "attention routes {routes:?} experiment={:?}",
+            self.experiment
+        );
         assert!(routes.tiles[0] > 0);
-        assert_eq!(routes.tiles[1] > 0, wide_prefill && self.experiment.prefill);
+        assert_eq!(
+            routes.tiles[1] > 0,
+            large && wide_prefill && self.experiment.prefill
+        );
         if decode {
-            assert!(routes.scans[usize::from(self.experiment.decode)] > 0);
-            assert_eq!(routes.scans[usize::from(!self.experiment.decode)], 0);
+            let wide = large && self.experiment.decode;
+            assert!(routes.scans[usize::from(wide)] > 0);
+            assert_eq!(routes.scans[usize::from(!wide)], 0);
         }
         assert_eq!(routes.fallback, [0, 0], "MLP override fell back");
         for count in routes.accepted {
-            assert_eq!(count > 0, self.experiment.mlp);
+            assert_eq!(count > 0, large && self.experiment.mlp);
         }
     }
 
