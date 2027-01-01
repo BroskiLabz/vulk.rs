@@ -7,4 +7,4 @@ huggingface-hub==0.36.2
 tokenizers==0.22.2
 nvidia-cuda-nvrtc-cu12==12.8.93
 nvidia-cuda-runtime-cu12==12.8.90
-nvidia-cublas-cu12==12.8.4.1
+nvidia-cublas-cu12==12.9.3.13
