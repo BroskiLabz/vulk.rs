@@ -60,7 +60,7 @@ impl Greedy {
         // writes a single ID, on the stream that owns all three buffers.
         unsafe {
             gpu.stream
-                .launch_builder(&gpu.greedy)
+                .launch_builder(&gpu.ops.greedy)
                 .arg(&logits)
                 .arg(&self.legal)
                 .arg(&n)

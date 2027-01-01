@@ -610,13 +610,28 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
 ```
 
 The all-features command also runs the host layout, capacity and RoPE tests.
-Tests marked ignored need external files or a CUDA device. Run the suite below to include them.
+Ignored tests need external files, NVRTC or a CUDA device.
 
 ### Continuous integration
 
 [Regression checks](.github/workflows/ci.yml) run on pull requests and pushes to
 `main`. The Linux runners check the Rust feature combinations and server CLI.
-CUDA kernels still need the T4 checks below. To reproduce the Python checks
+The `cuda-compile` job runs on the same standard CPU runners. Reproduce it on
+Linux x86-64 with Rust, Python 3.11 and pip by running
+
+```sh
+tools/reference/check-nvrtc.sh
+```
+
+The script installs only the pinned CUDA 12.8 NVRTC and runtime wheels into a
+temporary directory. It uses the server's compiler and headers to build the
+production bundle and the test bundle with `quality.cu`. Both must emit
+`sm_75` PTX with the expected kernel names. Compiler errors point to the
+original files under `kernels/`. No driver, GPU or model downloads are needed.
+Module loading, launch arguments, numerical results and performance still
+need the T4 checks below.
+
+To reproduce the Python checks
 on Linux x86-64 with Python 3.11, ShellCheck and actionlint installed, run
 
 ```sh
