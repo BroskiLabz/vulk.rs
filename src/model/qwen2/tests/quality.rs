@@ -342,19 +342,25 @@ fn runtime_quality(
                     if matches!(check, QualityCheck::Window(3968)) {
                         // Only successful direct launches from this cold prefix count.
                         let after = gpu.direct_tiles();
-                        let flash_launches = gpu.direct_flash() - flash_before;
+                        let after_flash = gpu.direct_flash();
+                        let flash_launches = [
+                            after_flash[0] - flash_before[0],
+                            after_flash[1] - flash_before[1],
+                        ];
                         let launches = [after[0] - before[0], after[1] - before[1]];
                         let layers = candidate.layers();
-                        let flash = size == "3B" && start >= 256 && gpu.flash_enabled();
-                        let wide = size == "3B" && start >= 2048 && gpu.prefill_enabled();
-                        let (expected, expected_flash) = if start < 256 {
-                            ([0, 0], 0)
-                        } else if flash {
-                            ([0, 0], layers)
-                        } else if wide {
-                            ([0, layers], 0)
+                        let flash_mode = if size == "3B" && start >= 256 {
+                            gpu.flash_mode()
                         } else {
-                            ([layers, 0], 0)
+                            None
+                        };
+                        let wide = size == "3B" && start >= 2048 && gpu.prefill_enabled();
+                        let (expected, expected_flash) = match flash_mode {
+                            Some(crate::cuda::Flash::Group4) => ([0, 0], [0, layers]),
+                            Some(crate::cuda::Flash::Single) => ([0, 0], [layers, 0]),
+                            None if start < 256 => ([0, 0], [0, 0]),
+                            None if wide => ([0, layers], [0, 0]),
+                            None => ([layers, 0], [0, 0]),
                         };
                         assert_eq!(launches, expected, "{size} chunk {start}");
                         assert_eq!(flash_launches, expected_flash, "{size} chunk {start}");
@@ -363,8 +369,8 @@ fn runtime_quality(
                         }
                         if matches!(start, 256 | 1920 | 2048 | 3840) {
                             println!(
-                                "direct_tiles model={size} prompt=3968 start={start} regular={} wide={} flash={flash_launches}",
-                                launches[0], launches[1]
+                                "direct_tiles model={size} prompt=3968 start={start} regular={} wide={} flash={} flash4={}",
+                                launches[0], launches[1], flash_launches[0], flash_launches[1]
                             );
                         }
                     }
