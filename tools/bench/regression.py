@@ -175,6 +175,51 @@ def tails(root):
             assert hashes[0] == hashes[1]
 
 
+def _finite(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _check_context(run, build, legacy):
+    label = f"{build} {run['model']} {run['mode']} trial {run['trial']}"
+    rows, seconds = run["rows"], run["seconds"]
+    if len(rows) != run["clients"] or not _finite(seconds) or seconds <= 0:
+        raise ValueError(f"{label}: invalid request count or duration")
+    for i, row in enumerate(rows):
+        request = f"{label} request {i}"
+        first, last, total = (row.get(k) for k in ("first", "last", "total"))
+        if not (
+            all(map(_finite, (first, last, total)))
+            and 0 < first < last <= total <= seconds
+        ):
+            raise ValueError(f"{request}: invalid stream times")
+        if legacy:
+            if "gaps_ms" in row:
+                raise ValueError(f"{request}: unexpected gaps in the 9.1 control")
+            continue
+        gaps = row.get("gaps_ms")
+        # Each gap was rounded independently to 0.001 ms.
+        if (
+            not isinstance(gaps, list)
+            or type(row.get("events")) is not int
+            or len(gaps) != row["events"] - 1
+            or any(not _finite(g) or g < 0 for g in gaps)
+            or abs(math.fsum(gaps) - 1000 * (last - first)) > 0.0005 * len(gaps) + 1e-8
+        ):
+            raise ValueError(f"{request}: missing or inconsistent gaps_ms")
+    if run["mode"] == "mixed":
+        metrics = run["metrics"]
+        if (
+            metrics.get("completed") != len(rows)
+            or metrics.get("output_tokens") != run["output"] * len(rows)
+            or metrics.get("prompt_tokens") != sum(run["input"])
+            or any(
+                metrics.get(k)
+                for k in ("reused_tokens", "preemptions", "failed", "replayed_tokens")
+            )
+        ):
+            raise ValueError(f"{label}: inconsistent mixed counters")
+
+
 def context(root):
     groups = defaultdict(list)
     prompts = {}
@@ -215,6 +260,10 @@ def context(root):
     for key, trials in groups.items():
         size, clients, length, build, mode = key
         assert sorted(r["trial"] for r in trials) == [0, 1, 2]
+        # The ordinary 9.1 control predates gap logging. Its mixed run has gaps.
+        legacy = build == "9.1" and mode == "normal"
+        for run in trials:
+            _check_context(run, build, legacy)
         if mode == "mixed":
             data = {
                 "first_ms": 1000
@@ -223,7 +272,11 @@ def context(root):
             }
         else:
             data = context_summary.summarize(trials)
-        gaps = [g for r in trials for e in r["rows"] for g in e.get("gaps_ms", [])]
+        gaps = (
+            []
+            if legacy
+            else [g for r in trials for e in r["rows"] for g in e["gaps_ms"]]
+        )
         yield dict(
             model=size,
             clients=clients,
