@@ -1,24 +1,18 @@
 # Kaggle T4 GPU CI Runbook
 
-Phase 5 adds manual, batch-kernel GPU validation and counterbalanced performance regression checks using free Kaggle `GPU T4 x2` sessions orchestrated from standard GitHub Actions runners. The seven existing PR checks on `Protect Main` remain unchanged; Kaggle jobs never run on pull requests or fork events.
+The [Kaggle workflow](../.github/workflows/gpu-kaggle.yml) runs only on manual dispatch. The seven existing PR checks stay in place. The `reference` job runs offline tests for the dispatcher, worker, verifier and paired benchmark.
 
-## Current status
-
-The workflow [gpu-kaggle.yml](../.github/workflows/gpu-kaggle.yml) is **ready but unconfigured**:
-
-- `workflow_dispatch` only (no scheduled cron yet, so nothing fails while Kaggle is unconfigured).
-- No `KAGGLE_API_TOKEN` secret or `kaggle-t4-*` GitHub Environments exist yet.
-- Offline unit tests for the dispatcher, worker helpers, output verifier, and counterbalanced `paired.py` run in the existing `reference` CI job on every PR.
+Run a live smoke test and A/A calibration before using this workflow for release decisions. A successful notebook means the worker saved its results. Check the separate verification job for the verdict.
 
 ## One-time setup (when ready to enable)
 
-1. Confirm your Kaggle account is phone-verified (required for `enable_internet: true`), has weekly GPU quota available (30 hrs/week baseline, resets Saturday 00:00 UTC), and aligns with Kaggle's Acceptable Use Policy for bounded batch ML/inference testing.
+1. Confirm that Kaggle allows internet and GPU access for the account and check its remaining quota.
    - Never run a GitHub self-hosted runner or reverse tunnel inside Kaggle.
 2. In GitHub **Settings → Actions → Variables**, add repository variable `KAGGLE_KERNEL_SLUG` set to `<your-kaggle-username>/vulk-rs-t4-ci`.
 3. In GitHub **Settings → Environments**, create:
    - `kaggle-t4-manual` with required reviewer approval and secret `KAGGLE_API_TOKEN`.
    - `kaggle-t4-scheduled` (only when enabling weekly cron) restricted to deployment branch `main`, with secret `KAGGLE_API_TOKEN`.
-4. Do **not** add `KAGGLE_API_TOKEN` as a repository-wide secret or pass any GitHub/Hugging Face tokens into Kaggle. The worker fetches public immutable 40-char commit SHAs from GitHub directly.
+4. Keep the Kaggle token in the environment. The worker checks out public GitHub commits without credentials and verifies the full ID of each checkout. Use 64 lowercase hex digits for this repository, even if the form still says 40. SHA-1 repositories take 40. Both perf inputs must use the same format.
 
 ## First live verification checklist (Step 5.1)
 
@@ -26,7 +20,7 @@ Run `Kaggle T4 validation` manually with `profile: smoke` first and confirm:
 
 - `kaggle==2.2.6` accepts `KAGGLE_API_TOKEN` without `kaggle.json`.
 - `"machine_shape": "NvidiaTeslaT4"`, `"is_private": true`, `"enable_internet": true`, and `"kernel_type": "script"` land on SM `7.5` Tesla T4 hardware (not P100).
-- Whether `rustup` is preinstalled on Kaggle's current base image (if missing, add a pinned/checksum-verified installer step in `tools/ci/kaggle_worker.py` rather than an unverified pipe-to-shell).
+- Check which Rust toolchain the worker used. If `rustup` is absent, the worker checks the [Linux x86-64 installer digest](https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init.sha256) against a pinned value before running it.
 - Free `/tmp` disk space (`>= 12 GiB` for `smoke`, `>= 25 GiB` for model profiles, `>= 28 GiB` for `perf` / `quant-kv`).
 - Whether `compute-sanitizer` is preinstalled before relying on `profile: sanitize`.
 - Real cold runtime for `smoke` and `correctness` (determines whether a private checksum-verified model dataset is worth adding later).
@@ -45,13 +39,26 @@ Run `Kaggle T4 validation` manually with `profile: smoke` first and confirm:
 
 Multi-hour soak runs remain excluded from automated schedules.
 
+## Paired performance protocol
+
+Use an even number of pairs from 4 through 12. For A/A, use the same full commit ID for both inputs and set `allow_identical`. The worker uses the workflow revision's benchmark and reducer for both disposable checkouts. It adds a read-only timing accessor in each one. The checkout hashes identify the engine revisions before instrumentation.
+
+- Run the same three models and batches 1, 8 and 32 in each invocation. Each batch has one warmup and five measured trials. Stop the timer before reading and comparing all 12 generated IDs for every measured request. Use only the fixed public test prompt.
+- Keep `default.csv` compatible with Phase 9, including the rolling p95. The new p95s use just the five timed trials of each batch. Each batch contributes `5 × batch` first-token observations and `55 × batch` inter-token gaps. The report also records median batch duration.
+- Sample the selected GPU by UUID every 10 ms. Use only samples inside each timed interval. Require at least two samples, increasing timestamps and no gap over 30 ms, including either edge. A sample is a clock observation. The driver can repeat readings, and polling can affect latency. Check this overhead during A/A calibration.
+- Retain every pair. Inspect the raw trial logs and GPU traces under `out/logs/paired/`, the schedule and binary hashes in `out/logs/paired-manifest.json`, and the per-trial and per-batch comparisons in `out/logs/paired-report.json`. The verifier rebuilds positive and inconclusive verdicts from these files. Checksums and replay catch inconsistencies but cannot authenticate a dishonest producer.
+- Standalone `paired.py` still accepts existing execution binaries. That mode checks whole invocations per pair. Only `--timed-trials` with the shared test emits the evidence required by CI.
+
 ## Verdicts and recovery
 
-- **`PASS` (exit 0)**: Checksums, schema, T4 SM 7.5 identity, CUDA 12.8 versions, non-zero cargo test counts, and profile checks passed.
-- **`FAIL` / `INVALID` (exit 1)**: Test failure, performance regression (`throughput ratio < 0.97` or `p95 latency ratio > 1.05`), GPU UUID drift, or corrupted/tampered output artifact.
-- **`INCONCLUSIVE` (exit 2)**: Median SM clock drifted more than 10% between baseline and candidate (power-cap/thermal skew). Review `hardware.csv` and `paired-report.json` before treating the run as either pass or regression.
-- **Interrupted polling**: Re-run `workflow_dispatch` with `profile: collect` (and optional `kernel_version`) to download outputs without consuming extra GPU quota.
-- **Preflight refusal**: If a previous batch session is still `QUEUED`/`RUNNING`, `kaggle_dispatch.py` refuses to stack a second session. Wait for completion or cancel it on Kaggle.
+| Result | Meaning |
+|---|---|
+| `PASS` (0) | Required checks, hardware, artifacts and applicable gates passed. |
+| `FAIL` (1) | A check failed, the median paired throughput ratio fell below 0.97 or a rolling or batch p95 ratio exceeded 1.05. Ratios use candidate divided by baseline. |
+| `INVALID` (1) | Missing or malformed samples, GPU mismatch or unequal generated IDs invalidate the comparison. A failed artifact check also exits 1. |
+| `INCONCLUSIVE` (2) | A trial, pair or pooled comparison exceeded 10% SM drift. Divide the absolute difference in median clocks by the larger median. Keep the measurements and investigate the clock imbalance before interpreting performance. |
+
+The dispatcher refuses to stack a second active session. It polls and collects the version returned by the push. After an interruption, dispatch `collect` with the original `kernel_version` and commit IDs to recover that run without launching a GPU job. Omitting the version selects the latest output.
 
 ## Enabling weekly automated `correctness`
 

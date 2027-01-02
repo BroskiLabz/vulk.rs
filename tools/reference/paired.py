@@ -3,6 +3,7 @@
 import argparse
 import csv
 import hashlib
+import io
 import json
 import math
 import os
@@ -14,6 +15,7 @@ from pathlib import Path
 from statistics import median
 
 from compare_results import METRICS, MODELS, paired
+from paired_windows import BATCHES, SAMPLE_MS, TRIALS, batch_latency, timed_trials
 
 TELEMETRY_QUERY = (
     "timestamp,uuid,name,driver_version,clocks.sm,clocks.mem,"
@@ -57,6 +59,11 @@ def build_schedule(baseline_label, candidate_label, pairs, *, seed=None):
     """Build an ordered list of (first, second) label pairs."""
     if not baseline_label or not candidate_label or baseline_label == candidate_label:
         raise ValueError("need distinct non-empty baseline and candidate labels")
+    if any(
+        not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", label)
+        for label in (baseline_label, candidate_label)
+    ):
+        raise ValueError("invalid trial label")
     if pairs < 3:
         raise ValueError("need at least three paired trials")
     if seed is not None:
@@ -94,20 +101,33 @@ def parse_gpu_telemetry(text):
     reader = csv.DictReader(lines)
     if not reader.fieldnames:
         raise ValueError("no telemetry header found")
-    field_map = {name.strip(): name for name in reader.fieldnames}
+    field_map = {
+        name.split("[", 1)[0].strip().replace("clocks.current.", "clocks."): name
+        for name in reader.fieldnames
+    }
+    if len(field_map) != len(reader.fieldnames):
+        raise ValueError("duplicate telemetry columns")
     required = ("uuid", "clocks.sm", "memory.used")
     if any(col not in field_map for col in required):
         raise ValueError(f"missing telemetry columns: {required}")
     samples = []
     for row in reader:
+        if None in row or None in row.values():
+            raise ValueError("malformed GPU sample")
+        uuid = row[field_map["uuid"]].strip()
         sm_mhz = _parse_float(row[field_map["clocks.sm"]])
         memory_mib = _parse_float(row[field_map["memory.used"]])
-        if sm_mhz is None or memory_mib is None:
-            continue
+        if (
+            not uuid.startswith("GPU-")
+            or not uuid[4:]
+            or not sm_mhz
+            or memory_mib is None
+        ):
+            raise ValueError("missing GPU UUID, SM clock or memory usage")
         samples.append(
             {
                 "timestamp": row.get(field_map.get("timestamp", ""), "").strip(),
-                "uuid": row[field_map["uuid"]].strip(),
+                "uuid": uuid,
                 "name": row.get(field_map.get("name", ""), "").strip(),
                 "driver_version": row.get(
                     field_map.get("driver_version", ""), ""
@@ -153,8 +173,8 @@ def evaluate_telemetry(
             "reason": "missing telemetry samples for one or both phases",
             "uuids": [],
         }
-    uuids = sorted({s["uuid"] for s in base + cand if s["uuid"]})
-    if len(uuids) != 1:
+    uuids = sorted({s["uuid"] for s in base + cand})
+    if len(uuids) != 1 or not uuids[0]:
         return {
             "status": "INVALID",
             "reason": f"expected exactly one GPU UUID, observed {uuids}",
@@ -185,6 +205,151 @@ def evaluate_telemetry(
     }
 
 
+def _assess_pair(number, phases, labels, max_drift):
+    base, cand = labels
+    pair = evaluate_telemetry(
+        {phase: phases[phase][0] for phase in labels},
+        base,
+        cand,
+        max_clock_drift=max_drift,
+    )
+    pair["pair"] = number
+    if pair["status"] == "INVALID" or phases[base][1] is None:
+        return pair
+    left, right = phases[base][1], phases[cand][1]
+    pair["batch_latency"] = {base: batch_latency(left), cand: batch_latency(right)}
+    pair["trials"] = []
+    for key, (before, baseline) in left.items():
+        after, candidate = right[key]
+        if before["ids"] != after["ids"]:
+            raise ValueError(f"output ID mismatch in pair {number} {key}")
+        timing = evaluate_telemetry(
+            {base: baseline, cand: candidate}, base, cand, max_clock_drift=max_drift
+        )
+        model, batch, trial = key
+        pair["trials"].append(dict(model=model, batch=batch, trial=trial, **timing))
+        if timing["status"] != "VALID":
+            pair["status"] = timing["status"]
+    return pair
+
+
+def _compare_batch_latency(comparison, pairs, labels):
+    """Apply the same 5% gate to each warmup-free p95 as to the legacy p95."""
+    base, cand = labels
+    for model in MODELS:
+        for batch in BATCHES:
+            for key in ("p95_first_ms", "p95_itl_ms"):
+                ratios = []
+                for pair in pairs:
+                    stats = pair["batch_latency"]
+                    a = stats[base][model][str(batch)][key]
+                    b = stats[cand][model][str(batch)][key]
+                    ratios.append(b / a)
+                metric = f"{key}_b{batch}"
+                ratio = median(ratios)
+                comparison["measurements"][model][metric] = {
+                    "median_ratio": ratio,
+                    "ratios": ratios,
+                }
+                if ratio > 1.05:
+                    comparison["regressions"].append((model, metric))
+
+
+def replay(output, manifest):
+    """Read raw trial files without modifying them. Used by both the runner and CI."""
+    base, cand = labels = manifest["baseline_label"], manifest["candidate_label"]
+    n = manifest["pairs"]
+    limit = manifest["max_clock_drift"]
+    order = build_schedule(base, cand, n, seed=manifest["seed"])
+    if [list(pair) for pair in order] != manifest["schedule"]:
+        raise ValueError("incorrect schedule")
+    invocations = manifest["invocations"]
+    if len(invocations) != n * 2:
+        raise ValueError("incorrect number of invocations")
+    rows, pairs = [], []
+    pooled = {base: [], cand: []}
+    gpu_ids = set()
+    previous_end = 0
+    for i, phases in enumerate(order, start=1):
+        traces = {}
+        for j, phase in enumerate(phases):
+            inv = invocations[2 * (i - 1) + j]
+            if (
+                inv["pair"],
+                inv["order_index"],
+                inv["phase"],
+                inv["binary_sha256"],
+            ) != (
+                i,
+                j,
+                phase,
+                manifest["binaries"][phase],
+            ):
+                raise ValueError("invocation identity mismatch")
+            log = (output / f"{i}-{phase}.log").read_text().splitlines()
+            rates = measurements(log)
+            for model, values in rates.items():
+                rows.append(dict(pair=str(i), phase=phase, model=model, **values))
+            samples = parse_gpu_telemetry((output / f"{i}-{phase}.gpu.csv").read_text())
+            gpu_ids.update(s["uuid"] for s in samples)
+            if manifest.get("gpu_uuid") and gpu_ids != {manifest["gpu_uuid"]}:
+                raise ValueError("GPU UUID differs from the selected device")
+            windows = None
+            if manifest["timed_trials"]:
+                if not previous_end <= inv["started_ns"] < inv["finished_ns"]:
+                    raise ValueError("overlapping or reversed invocations")
+                previous_end = inv["finished_ns"]
+                windows = timed_trials(log, samples, inv)
+                samples = [s for _, timed in windows.values() for s in timed]
+                # Check the rate as well as the number and identity of timed trials.
+                for model in MODELS:
+                    for batch in BATCHES:
+                        elapsed = median(
+                            windows[model, batch, t][0]["elapsed_ns"] for t in TRIALS
+                        )
+                        rate = rates[model][f"ids_s_b{batch}"]
+                        if abs(rate - batch * 12e9 / elapsed) > 0.005001:
+                            raise ValueError("trial times disagree with throughput")
+            traces[phase] = samples, windows
+            pooled[phase].extend(samples)
+        pairs.append(_assess_pair(i, traces, labels, limit))
+    telemetry = evaluate_telemetry(pooled, base, cand, max_clock_drift=limit)
+    telemetry["pairs"] = pairs
+    telemetry["worst_clock_drift_ratio"] = max(
+        (
+            entry.get("clock_drift_ratio", 0)
+            for pair in pairs
+            for entry in (pair, *pair.get("trials", []))
+        ),
+        default=0,
+    )
+    if len(gpu_ids) != 1 or any(p["status"] == "INVALID" for p in pairs):
+        telemetry.update(
+            status="INVALID", reason="inconsistent GPU UUID", uuids=sorted(gpu_ids)
+        )
+    elif any(p["status"] == "INCONCLUSIVE" for p in pairs):
+        telemetry["status"] = "INCONCLUSIVE"
+    comparison = paired(rows, base, cand, n)
+    if manifest["timed_trials"] and telemetry["status"] != "INVALID":
+        _compare_batch_latency(comparison, pairs, labels)
+    verdict = telemetry["status"]
+    if verdict == "VALID":
+        verdict = "FAIL" if comparison["regressions"] else "PASS"
+    report = {
+        "verdict": verdict,
+        "telemetry": telemetry,
+        "comparison": comparison,
+        **comparison,
+    }
+    table = io.StringIO()
+    writer = csv.DictWriter(
+        table, ["pair", "phase", "model", *METRICS], lineterminator="\n"
+    )
+    writer.writeheader()
+    writer.writerows(rows)
+    return report, table.getvalue()
+
+
 def run(args):
     gpu = os.environ["CUDA_VISIBLE_DEVICES"]
     baseline_label = getattr(args, "baseline_label", "9")
@@ -194,7 +359,7 @@ def run(args):
     max_clock_drift = getattr(args, "max_clock_drift", 0.10)
     allow_identical = getattr(args, "allow_identical", False)
 
-    if not gpu.isdecimal():
+    if not (gpu.isdecimal() or re.fullmatch(r"GPU-[0-9a-fA-F-]+", gpu)):
         raise ValueError("select one physical GPU via CUDA_VISIBLE_DEVICES")
     if not math.isfinite(cooldown_seconds) or cooldown_seconds < 0:
         raise ValueError("cooldown must be finite and non-negative")
@@ -217,103 +382,63 @@ def run(args):
     (args.output / "binaries.json").write_text(
         json.dumps(fingerprints, allow_nan=False, indent=2) + "\n"
     )
-    rows = []
+    timed = getattr(args, "timed_trials", False)
     invocations = []
-    samples_by_phase = {baseline_label: [], candidate_label: []}
-    with (args.output / "default.csv").open("x", newline="") as table:
-        writer = csv.DictWriter(
-            table, ["pair", "phase", "model", *METRICS], lineterminator="\n"
-        )
-        writer.writeheader()
-        for i, order in enumerate(schedule, start=1):
-            for position, phase in enumerate(order):
-                if (i > 1 or position > 0) and cooldown_seconds > 0:
-                    time.sleep(cooldown_seconds)
-                binary = binaries[phase]
-                name = args.output / f"{i}-{phase}"
-                started_ns = time.time_ns()
-                print(time.time(), name, flush=True)
-                with open(f"{name}.gpu.csv", "x") as clocks:
-                    monitor = subprocess.Popen(
-                        [
-                            "nvidia-smi",
-                            "-i",
-                            gpu,
-                            f"--query-gpu={TELEMETRY_QUERY}",
-                            "--format=csv,nounits",
-                            "-l",
-                            "1",
-                        ],
-                        stdout=clocks,
-                    )
-                    try:
-                        with open(f"{name}.log", "x") as log:
-                            subprocess.run(
-                                [
-                                    binary.resolve(),
-                                    "phase9_default_latency",
-                                    "--exact",
-                                    "--ignored",
-                                    "--nocapture",
-                                    "--test-threads=1",
-                                ],
-                                stdout=log,
-                                stderr=subprocess.STDOUT,
-                                check=True,
-                            )
-                        if monitor.poll() is not None:
-                            raise RuntimeError("GPU monitor failed")
-                    finally:
-                        monitor.terminate()
-                        monitor.wait()
-                finished_ns = time.time_ns()
-                samples = parse_gpu_telemetry(Path(f"{name}.gpu.csv").read_text())
-                samples_by_phase[phase].extend(samples)
-                invocations.append(
-                    {
-                        "pair": i,
-                        "order_index": position,
-                        "phase": phase,
-                        "binary_sha256": fingerprints[phase],
-                        "started_ns": started_ns,
-                        "finished_ns": finished_ns,
-                        "samples": len(samples),
-                    }
+    for i, order in enumerate(schedule, start=1):
+        for position, phase in enumerate(order):
+            if (i > 1 or position > 0) and cooldown_seconds > 0:
+                time.sleep(cooldown_seconds)
+            binary = binaries[phase]
+            name = args.output / f"{i}-{phase}"
+            started_ns = time.time_ns()
+            print(time.time(), name, flush=True)
+            with open(f"{name}.gpu.csv", "x") as clocks:
+                clocks.write(TELEMETRY_QUERY + "\n")
+                clocks.flush()
+                monitor = subprocess.Popen(
+                    [
+                        "nvidia-smi",
+                        "-i",
+                        gpu,
+                        f"--query-gpu={TELEMETRY_QUERY}",
+                        "--format=csv,noheader,nounits",
+                        "-lms",
+                        str(SAMPLE_MS if timed else 1000),
+                    ],
+                    stdout=clocks,
+                    env={**os.environ, "TZ": "UTC"},
                 )
-                with open(f"{name}.log") as f:
-                    for model, values in measurements(f).items():
-                        row = dict(pair=str(i), phase=phase, model=model, **values)
-                        rows.append(row)
-                        writer.writerow(row)
-                table.flush()
-
-    telemetry = evaluate_telemetry(
-        samples_by_phase,
-        baseline_label,
-        candidate_label,
-        max_clock_drift=max_clock_drift,
-    )
-    comparison = paired(rows, baseline_label, candidate_label, args.pairs)
-    if telemetry["status"] == "INVALID":
-        verdict = "INVALID"
-        exit_code = 1
-    elif telemetry["status"] == "INCONCLUSIVE":
-        verdict = "INCONCLUSIVE"
-        exit_code = 2
-    elif comparison["regressions"]:
-        verdict = "FAIL"
-        exit_code = 1
-    else:
-        verdict = "PASS"
-        exit_code = 0
-
-    report = {
-        "verdict": verdict,
-        "telemetry": telemetry,
-        "comparison": comparison,
-        "regressions": comparison["regressions"],
-        "measurements": comparison["measurements"],
-    }
+                try:
+                    with open(f"{name}.log", "x") as log:
+                        subprocess.run(
+                            [
+                                binary.resolve(),
+                                "phase9_default_latency",
+                                "--exact",
+                                "--ignored",
+                                "--nocapture",
+                                "--test-threads=1",
+                            ],
+                            stdout=log,
+                            stderr=subprocess.STDOUT,
+                            check=True,
+                        )
+                    if monitor.poll() is not None:
+                        raise RuntimeError("GPU monitor failed")
+                finally:
+                    monitor.terminate()
+                    monitor.wait()
+            finished_ns = time.time_ns()
+            invocations.append(
+                {
+                    "pair": i,
+                    "order_index": position,
+                    "phase": phase,
+                    "binary_sha256": fingerprints[phase],
+                    "started_ns": started_ns,
+                    "finished_ns": finished_ns,
+                }
+            )
     manifest = {
         "baseline_label": baseline_label,
         "candidate_label": candidate_label,
@@ -322,17 +447,28 @@ def run(args):
         "cooldown_seconds": cooldown_seconds,
         "allow_identical": allow_identical,
         "schedule": [list(order) for order in schedule],
+        "timed_trials": timed,
+        "gpu_uuid": gpu if gpu.startswith("GPU-") else None,
+        "max_clock_drift": max_clock_drift,
         "binaries": fingerprints,
         "invocations": invocations,
     }
     (args.output / "manifest.json").write_text(
         json.dumps(manifest, allow_nan=False, indent=2) + "\n"
     )
+    try:
+        report, table = replay(args.output, manifest)
+        (args.output / "default.csv").write_text(table)
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        report = {
+            "verdict": "INVALID",
+            "telemetry": {"status": "INVALID", "reason": str(exc)},
+        }
     (args.output / "report.json").write_text(
         json.dumps(report, allow_nan=False, indent=2) + "\n"
     )
     print(json.dumps(report, allow_nan=False))
-    return exit_code
+    return {"PASS": 0, "INCONCLUSIVE": 2}.get(report["verdict"], 1)
 
 
 if __name__ == "__main__":
@@ -347,4 +483,9 @@ if __name__ == "__main__":
     p.add_argument("--cooldown-seconds", type=float, default=0.0)
     p.add_argument("--max-clock-drift", type=float, default=0.10)
     p.add_argument("--allow-identical", action="store_true")
+    p.add_argument(
+        "--timed-trials",
+        action="store_true",
+        help="require the shared CI trial log format",
+    )
     raise SystemExit(run(p.parse_args()))

@@ -11,9 +11,15 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 
 EMBEDDED_CONFIG = None
+PERF_SOURCES = {}
+
+# Static x86_64 Linux installer. Check the archive digest before executing it.
+RUSTUP_URL = "https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init"
+RUSTUP_SHA256 = "20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c"
 
 CARGO_SUMMARY_RE = re.compile(
     r"test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;"
@@ -151,28 +157,45 @@ def _run(
 
 
 def _fetch_repo(repo_url: str, sha: str, dest: Path, deadline: float) -> None:
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sha):
+        raise ValueError("expected a full lowercase Git ID")
+    fmt = "sha256" if len(sha) == 64 else "sha1"
     dest.mkdir(parents=True, exist_ok=True)
-    _run(["git", "init", "-q"], cwd=dest, deadline=deadline)
+    _run(["git", "init", "-q", f"--object-format={fmt}"], cwd=dest, deadline=deadline)
     _run(["git", "remote", "add", "origin", repo_url], cwd=dest, deadline=deadline)
     _run(["git", "fetch", "--depth", "1", "origin", sha], cwd=dest, deadline=deadline)
     _run(
         ["git", "checkout", "-q", "--detach", "FETCH_HEAD"], cwd=dest, deadline=deadline
     )
+    _, head = _run(["git", "rev-parse", "HEAD"], cwd=dest, deadline=deadline)
+    if head.strip() != sha:
+        raise RuntimeError("checkout does not match requested commit")
 
 
 def _ensure_rust(channel: str, env: dict[str, str], deadline: float) -> str:
     cargo_bin = Path.home() / ".cargo" / "bin"
     env["PATH"] = f"{cargo_bin}:{env.get('PATH', '')}"
     if shutil.which("rustup", path=env["PATH"]) is None:
-        raise RuntimeError(
-            "rustup is not preinstalled in this Kaggle image; install step requires Step 5.1 confirmation"
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "rustup-init"
+            with urllib.request.urlopen(RUSTUP_URL, timeout=60) as response:
+                data = response.read(32 * 1024 * 1024)
+            if hashlib.sha256(data).hexdigest() != RUSTUP_SHA256:
+                raise RuntimeError("rustup-init checksum mismatch")
+            exe.write_bytes(data)
+            exe.chmod(0o700)
+            _run(
+                [str(exe), "-y", "--no-modify-path", "--default-toolchain", "none"],
+                env=env,
+                deadline=deadline,
+            )
     _run(
         [
             "rustup",
             "toolchain",
             "install",
             channel,
+            "--no-self-update",
             "--profile",
             "minimal",
             "--component",
@@ -296,6 +319,25 @@ def _probe_cuda_versions(
     return info["nvrtc"], info["cublas_major"]
 
 
+def _prepare_perf(src: Path, benchmark: str) -> None:
+    """Use the same integration test in both disposable checkouts.
+
+    A read-only accessor lets the test snapshot one completed trial without
+    changing the engine's rolling 1024-observation distributions.
+    """
+    with (src / "tests/paired_latency.rs").open("x", encoding="utf-8") as test:
+        test.write(benchmark)
+    with (src / "src/engine.rs").open("a", encoding="utf-8") as engine:
+        engine.write("""
+impl Timings {
+    pub fn recent_ns(&self, n: usize) -> Vec<u128> {
+        assert!(n <= self.0.len());
+        self.0.iter().skip(self.0.len() - n).map(Duration::as_nanos).collect()
+    }
+}
+""")
+
+
 def _execute_profile(
     cfg: dict,
     repo_dir: Path,
@@ -309,7 +351,8 @@ def _execute_profile(
     env = dict(cuda_env)
     env["VULK_MODELS"] = str(models_dir)
     env["VULK_REFERENCE"] = str(work_dir / "reference")
-    env["CUDA_VISIBLE_DEVICES"] = "0,1" if profile == "dual" else "0"
+    if profile != "perf":
+        env["CUDA_VISIBLE_DEVICES"] = "0,1" if profile == "dual" else "0"
     checks: list[dict] = []
     logs: dict[str, str] = {}
     telemetry: dict | None = None
@@ -414,7 +457,12 @@ def _execute_profile(
         repo_url = f"https://github.com/{cfg['repository']}.git"
         _fetch_repo(repo_url, cfg["baseline_sha"], base_dir, deadline)
 
+        for name, source in PERF_SOURCES.items():
+            if name.endswith(".py"):
+                (work_dir / name).write_text(source, encoding="utf-8")
+
         def build_exec_bin(src_dir: Path) -> Path:
+            _prepare_perf(src_dir, PERF_SOURCES["paired_latency.rs"])
             _, out = _run(
                 [
                     "cargo",
@@ -423,7 +471,7 @@ def _execute_profile(
                     "--release",
                     "--all-features",
                     "--test",
-                    "execution",
+                    "paired_latency",
                     "--no-run",
                     "--message-format=json",
                 ],
@@ -437,7 +485,7 @@ def _execute_profile(
                 msg = json.loads(line)
                 if (
                     msg.get("reason") == "compiler-artifact"
-                    and msg.get("target", {}).get("name") == "execution"
+                    and msg.get("target", {}).get("name") == "paired_latency"
                 ):
                     exe = msg.get("executable")
                     if exe:
@@ -449,10 +497,11 @@ def _execute_profile(
         paired_out = work_dir / "paired"
         cmd = [
             str(py),
-            "tools/reference/paired.py",
+            str(work_dir / "paired.py"),
             str(base_bin),
             str(cand_bin),
             str(paired_out),
+            "--timed-trials",
             "--pairs",
             str(cfg["pairs"]),
             "--baseline-label",
@@ -470,18 +519,25 @@ def _execute_profile(
         rc, out = _run(cmd, cwd=repo_dir, env=env, deadline=deadline, check=False)
         dt = time.monotonic() - t0
         logs["logs/paired_default_latency.log"] = out
-        report_path = paired_out / "report.json"
-        if report_path.is_file():
-            report = json.loads(report_path.read_text(encoding="utf-8"))
-            overall = report.get("verdict", "FAIL")
-            telemetry = report.get("telemetry")
-            logs["logs/paired-report.json"] = report_path.read_text(encoding="utf-8")
-        else:
+        # Copy only the fixed artifact names. Retain partial diagnostics on failure.
+        for phase in ("baseline", "candidate"):
+            for i in range(1, cfg["pairs"] + 1):
+                for suffix in ("log", "gpu.csv"):
+                    f = paired_out / f"{i}-{phase}.{suffix}"
+                    if f.is_file():
+                        logs[f"logs/paired/{f.name}"] = f.read_text(encoding="utf-8")
+        for filename, rel in (
+            ("report.json", "logs/paired-report.json"),
+            ("manifest.json", "logs/paired-manifest.json"),
+            ("default.csv", "default.csv"),
+        ):
+            if (paired_out / filename).is_file():
+                logs[rel] = (paired_out / filename).read_text(encoding="utf-8")
+        report = json.loads(logs.get("logs/paired-report.json", "{}"))
+        overall = report.get("verdict", "FAIL")
+        telemetry = report.get("telemetry")
+        if {"PASS": 0, "INCONCLUSIVE": 2, "INVALID": 1, "FAIL": 1}.get(overall) != rc:
             overall = "FAIL"
-        if (paired_out / "default.csv").is_file():
-            logs["default.csv"] = (paired_out / "default.csv").read_text(
-                encoding="utf-8"
-            )
         checks.append(
             {
                 "name": "paired_default_latency",
@@ -490,8 +546,6 @@ def _execute_profile(
                 "duration_seconds": dt,
             }
         )
-        if rc == 0 and overall != "PASS":
-            overall = "FAIL"
 
     return checks, logs, overall, telemetry
 
@@ -536,6 +590,7 @@ def run_worker(cfg: dict) -> int:
             )
         manifest.update(
             gpu_name=gpus[0]["name"],
+            gpu_uuid=gpus[0]["uuid"],
             gpu_count=len(gpus),
             compute_capability=gpus[0]["compute_capability"],
             driver_version=gpus[0]["driver_version"],
@@ -562,6 +617,8 @@ def run_worker(cfg: dict) -> int:
             manifest["nvrtc"] = nvrtc
             manifest["cublas_major"] = cublas_major
             cuda_env = _cuda12_env(repo_dir, py, env, deadline)
+            # CUDA and nvidia-smi can enumerate multi-GPU hosts differently.
+            cuda_env["CUDA_VISIBLE_DEVICES"] = gpus[0]["uuid"]
             _provision_models(
                 py, repo_dir, work_dir / "models", cfg["models"], cuda_env, deadline
             )
@@ -613,4 +670,6 @@ if __name__ == "__main__":
         raise SystemExit(
             "EMBEDDED_CONFIG not set; render this script via kaggle_dispatch.py"
         )
-    raise SystemExit(run_worker(EMBEDDED_CONFIG))
+    # Kaggle must finish saving artifacts even for a failed or inconclusive
+    # check. The secret-free verifier translates results.json to the CI exit code.
+    run_worker(EMBEDDED_CONFIG)

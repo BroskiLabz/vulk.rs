@@ -10,13 +10,14 @@ import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9_-]*$")
 REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
 SUM_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
@@ -130,7 +131,24 @@ def _reject_non_finite(token: str):
 
 
 def _loads_strict(text: str):
-    return json.loads(text, parse_constant=_reject_non_finite)
+    def finite(token):
+        value = float(token)
+        if not math.isfinite(value):
+            _reject_non_finite(token)
+        return value
+
+    def distinct(items):
+        result = dict(items)
+        if len(result) != len(items):
+            raise ValueError("duplicate JSON key")
+        return result
+
+    return json.loads(
+        text,
+        parse_constant=_reject_non_finite,
+        parse_float=finite,
+        object_pairs_hook=distinct,
+    )
 
 
 def assert_no_secret_keys(obj) -> None:
@@ -175,11 +193,15 @@ def validate_config(
             raise ValueError(f"invalid baseline SHA: {base!r}")
     else:
         if not SHA_RE.fullmatch(cand):
-            raise ValueError("candidate_sha must be a 40-char lowercase hex SHA")
+            raise ValueError(
+                "candidate_sha must be a full lowercase Git SHA (40 or 64 hex digits)"
+            )
 
     if profile == "perf":
-        if not SHA_RE.fullmatch(base):
-            raise ValueError("perf profile requires a 40-char lowercase baseline_sha")
+        if not SHA_RE.fullmatch(base) or len(base) != len(cand):
+            raise ValueError(
+                "perf requires a full baseline_sha in the same Git object format"
+            )
         if base == cand and not allow_identical:
             raise ValueError(
                 "baseline_sha and candidate_sha are identical; pass --allow-identical for A/A calibration"
@@ -259,6 +281,20 @@ def render_bundle(
     payload = json.dumps(cfg, sort_keys=True, ensure_ascii=True, allow_nan=False)
     replacement = f"EMBEDDED_CONFIG = json.loads({payload!r})"
     rendered = template.replace(sentinel, replacement, 1)
+    if cfg["profile"] == "perf":
+        tools = Path(__file__).resolve().parents[1]
+        sources = {
+            p.name: p.read_text(encoding="utf-8")
+            for p in [
+                tools / "ci/paired_latency.rs",
+                tools / "reference/compare_results.py",
+                tools / "reference/paired.py",
+                tools / "reference/paired_windows.py",
+            ]
+        }
+        rendered = rendered.replace(
+            "PERF_SOURCES = {}", f"PERF_SOURCES = {sources!r}", 1
+        )
     compile(rendered, "kaggle_worker.py", "exec")
 
     bundle_dir.mkdir(parents=True, exist_ok=True)
@@ -343,7 +379,10 @@ def poll_kernel(
     max_transient_errors: int = 5,
 ) -> dict:
     if run_status is None:
-        run_status = lambda s: _run_kaggle(["kernels", "status", s], timeout=60)
+
+        def run_status(s):
+            return _run_kaggle(["kernels", "status", s], timeout=60)
+
     started = monotonic()
     running_at = None
     interval = initial_interval
@@ -452,19 +491,82 @@ def _render_summary(manifest: dict, results: dict, verified_files: int) -> str:
                 f"Telemetry: `{_safe_md_cell(telemetry.get('status', 'n/a'))}`",
             ]
         )
+        if "worst_clock_drift_ratio" in telemetry:
+            lines.append(
+                f"Worst paired SM drift {telemetry['worst_clock_drift_ratio']:.2%}"
+            )
         if "clock_drift_ratio" in telemetry:
             lines.append(
-                f"SM clock drift: {telemetry['clock_drift_ratio'] * 100:.2f}% "
+                f"Pooled SM clock drift {telemetry['clock_drift_ratio'] * 100:.2f}% "
                 f"(baseline {telemetry.get('baseline_median_sm_mhz')} MHz, "
                 f"candidate {telemetry.get('candidate_median_sm_mhz')} MHz)"
             )
     return "\n".join(lines) + "\n"
 
 
+def _verify_perf(root, cfg, manifest, results):
+    # Never load Python from a result artifact or a candidate checkout.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "reference"))
+    try:
+        from paired import replay
+    finally:
+        sys.path.pop(0)
+
+    def read(name):
+        return (root / name).read_text(encoding="utf-8")
+
+    run = _loads_strict(read("logs/paired-manifest.json"))
+    if cfg["profile"] == "collect":
+        cfg = validate_config(
+            profile="perf",
+            candidate_sha=manifest["candidate_sha"],
+            baseline_sha=manifest["baseline_sha"],
+            kernel_slug=cfg["kernel_slug"],
+            pairs=run["pairs"],
+            cooldown_seconds=run["cooldown_seconds"],
+            allow_identical=run["allow_identical"],
+        )
+    required = {
+        "baseline_label": "baseline",
+        "candidate_label": "candidate",
+        "timed_trials": True,
+        "gpu_uuid": manifest["gpu_uuid"],
+        "max_clock_drift": 0.10,
+        **{k: cfg[k] for k in ("pairs", "seed", "cooldown_seconds", "allow_identical")},
+    }
+    if any(run.get(k) != v or type(run[k]) is not type(v) for k, v in required.items()):
+        raise ValueError("paired settings disagree with dispatch")
+    binaries = run["binaries"]
+    if (
+        set(binaries) != {"baseline", "candidate"}
+        or not all(re.fullmatch("[a-f0-9]{64}", h) for h in binaries.values())
+        or (not cfg["allow_identical"] and len(set(binaries.values())) != 2)
+    ):
+        raise ValueError("invalid paired binaries")
+    report, table = replay(root / "logs/paired", run)
+    saved = _loads_strict(read("logs/paired-report.json"))
+    if (
+        json.dumps(report, sort_keys=True, allow_nan=False)
+        != json.dumps(saved, sort_keys=True, allow_nan=False)
+        or report["verdict"] != results["status"]
+        or report["telemetry"] != results.get("telemetry")
+        or report["telemetry"]["uuids"] != [manifest["gpu_uuid"]]
+        or read("default.csv") != table
+    ):
+        raise ValueError("paired replay disagrees with reported results")
+
+
 def verify_output_dir(root: Path, cfg: dict) -> dict:
     """Strictly verify downloaded untrusted Kaggle output bundle."""
     if not root.is_dir() or root.is_symlink():
         raise ValueError(f"output root must be a real directory: {root}")
+
+    # The CLI preserves /kaggle/working/out as a subdirectory. Also accept
+    # a directly supplied bundle, without ignoring siblings outside out/.
+    if (root / "out").is_dir():
+        if (root / "out").is_symlink() or set(root.iterdir()) != {root / "out"}:
+            raise ValueError("unexpected sibling or symlink at output root")
+        root = root / "out"
 
     actual_files: set[str] = set()
     total_bytes = 0
@@ -540,11 +642,16 @@ def verify_output_dir(root: Path, cfg: dict) -> dict:
         collected_profile = manifest.get("profile")
         if collected_profile not in PROFILES or collected_profile == "collect":
             raise ValueError(f"invalid collected profile: {collected_profile!r}")
+        if results.get("profile") != collected_profile:
+            raise ValueError("collected profile mismatch")
+        for key in ("candidate_sha", "baseline_sha"):
+            if cfg.get(key) and cfg[key] != manifest.get(key):
+                raise ValueError(f"{key} mismatch in collected manifest")
         required_checks = PROFILES[collected_profile]["required_checks"]
         min_gpus = PROFILES[collected_profile]["min_gpus"]
 
     gpu_name = str(manifest.get("gpu_name", ""))
-    if "T4" not in gpu_name:
+    if gpu_name not in ("Tesla T4", "NVIDIA Tesla T4"):
         raise ValueError(f"expected Tesla T4 hardware, observed {gpu_name!r}")
     if manifest.get("compute_capability") != [7, 5]:
         raise ValueError(
@@ -595,6 +702,14 @@ def verify_output_dir(root: Path, cfg: dict) -> dict:
         if any(check["status"] != "PASS" for check in checks):
             raise ValueError("results.status is PASS but a check did not pass")
 
+    if manifest["profile"] == "perf" and status in ("PASS", "INCONCLUSIVE"):
+        if (
+            any(check["status"] != status for check in checks)
+            or set(required_checks) != seen_names
+        ):
+            raise ValueError("perf checks disagree with results")
+        _verify_perf(root, cfg, manifest, results)
+
     summary = _render_summary(manifest, results, len(expected_hashes))
     exit_code = 0 if status == "PASS" else 2 if status == "INCONCLUSIVE" else 1
     return {
@@ -615,6 +730,8 @@ def _collect_outputs(slug: str, version: int | None, out_dir: Path) -> None:
             "kernels",
             "output",
             target,
+            "--file-pattern",
+            r"^out/",
             "-p",
             str(out_dir),
             "-o",
@@ -724,18 +841,24 @@ def main(argv: list[str] | None = None) -> int:
                     f"{redact_secrets((push_out + push_err).strip())}"
                 )
             print(redact_secrets(push_out.strip()), flush=True)
+            version_match = re.search(
+                r"^Kernel version (\d+) successfully pushed\.", push_out, re.MULTILINE
+            )
+            if not version_match:
+                raise RuntimeError("Kaggle did not confirm a pushed version")
+            version = int(version_match[1])
 
         outcome = poll_kernel(
-            slug,
+            f"{slug}/{version}",
             queue_timeout=cfg["queue_timeout"],
             exec_timeout=cfg["api_timeout"],
         )
         print(json.dumps(outcome, allow_nan=False), flush=True)
         if outcome["status"] != "COMPLETE":
-            logs = _fetch_logs(slug, None)
+            logs = _fetch_logs(slug, version)
             print(f"::group::Kaggle logs ({outcome['status']})\n{logs}\n::endgroup::")
             return 1
-        _collect_outputs(slug, None, args.output)
+        _collect_outputs(slug, version, args.output)
         return 0
 
     if args.cmd == "verify":

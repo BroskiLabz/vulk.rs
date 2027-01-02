@@ -143,7 +143,7 @@ def test_run_supports_allow_identical_and_writes_manifest(tmp_path: Path, monkey
             return None
 
         def terminate(self):
-            self._stdout.write(_gpu_csv(self._uuid, self._sm_clock))
+            self._stdout.write(_gpu_csv(self._uuid, self._sm_clock).split("\n", 1)[1])
             self._stdout.flush()
 
         def wait(self):
@@ -157,7 +157,8 @@ def test_run_supports_allow_identical_and_writes_manifest(tmp_path: Path, monkey
     ]
     state = {"scale": 1.0, "clock_cand": 1200, "uuid_cand": "GPU-A"}
 
-    def fake_popen(cmd, stdout):
+    def fake_popen(cmd, stdout, env):
+        assert env["TZ"] == "UTC" and "noheader" in cmd[4]
         assert "clocks.mem" in cmd[3]
         is_cand = expected_phases[len(calls)] == "cand"
         clock = state["clock_cand"] if is_cand else 1200
@@ -199,3 +200,59 @@ def test_run_supports_allow_identical_and_writes_manifest(tmp_path: Path, monkey
     calls.clear()
     args.output = tmp_path / "out-uuid"
     assert paired.run(args) == 1
+
+
+@pytest.mark.parametrize(
+    "uuid, clock", [("", 1200), ("N/A", 1200), ("GPU-A", 0), ("GPU-A", "[N/A]")]
+)
+def test_bad_required_sample_is_not_dropped(uuid, clock):
+    valid = _gpu_csv("GPU-A", 1200)
+    bad = _gpu_csv(uuid, clock).splitlines()[1]
+    with pytest.raises(ValueError):
+        paired.parse_gpu_telemetry(valid + bad + "\n")
+
+
+def test_opposing_clock_shifts_cannot_cancel(tmp_path, monkeypatch):
+    import json
+
+    # Both pooled medians are 1050. Each individual pair differs by 25%.
+    args = SimpleNamespace(
+        baseline=tmp_path / "base",
+        candidate=tmp_path / "cand",
+        baseline_label="base",
+        candidate_label="cand",
+        pairs=4,
+        output=tmp_path / "out",
+    )
+    args.baseline.write_bytes(b"a")
+    args.candidate.write_bytes(b"b")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    samples = iter([1200, 900] * 4)
+
+    class Monitor:
+        def __init__(self, cmd, stdout, **kwargs):
+            rows = _gpu_csv("GPU-A", next(samples)).splitlines()
+            if any("noheader" in str(x) for x in cmd):
+                rows = rows[1:]
+            stdout.write("\n".join(rows) + "\n")
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self):
+            return 0
+
+    def fake_run(cmd, stdout, **kwargs):
+        stdout.write(_sample_log())
+
+    monkeypatch.setattr(paired.subprocess, "Popen", Monitor)
+    monkeypatch.setattr(paired.subprocess, "run", fake_run)
+    assert paired.run(args) == 2
+    report = json.loads((args.output / "report.json").read_text())
+    assert report["verdict"] == "INCONCLUSIVE"
+    assert report["telemetry"]["clock_drift_ratio"] == 0
+    assert report["telemetry"]["worst_clock_drift_ratio"] == 0.25
+    assert [p["pair"] for p in report["telemetry"]["pairs"]] == [1, 2, 3, 4]
