@@ -556,6 +556,36 @@ def _verify_perf(root, cfg, manifest, results):
         raise ValueError("paired replay disagrees with reported results")
 
 
+def _check_duration(row):
+    duration = row.get("duration_seconds")
+    if (
+        type(duration) not in (int, float)
+        or not math.isfinite(duration)
+        or duration < 0
+    ):
+        raise ValueError("invalid duration_seconds")
+
+
+def _verify_smoke(root, check):
+    from kaggle_worker import parse_cargo_test_counts
+
+    name = check["name"]
+    for field in ("passed", "failed", "ignored"):
+        count = check.get(field)
+        if type(count) is not int or count < 0:
+            raise ValueError(f"invalid {field} count for {name}")
+    if not check["passed"]:
+        raise ValueError(f"cargo_test check {name} ran zero tests")
+    if check["failed"]:
+        raise ValueError(f"cargo_test check {name} reported failures")
+    log = root / "logs" / f"{name}.log"
+    if not log.is_file():
+        raise ValueError(f"missing cargo test log for {name}")
+    counts = parse_cargo_test_counts(log.read_text(encoding="utf-8"))
+    if any(check[k] != v for k, v in counts.items()):
+        raise ValueError(f"cargo test log disagrees with counts for {name}")
+
+
 def verify_output_dir(root: Path, cfg: dict) -> dict:
     """Strictly verify downloaded untrusted Kaggle output bundle."""
     if not root.is_dir() or root.is_symlink():
@@ -625,7 +655,10 @@ def verify_output_dir(root: Path, cfg: dict) -> dict:
     results = _loads_strict((root / "results.json").read_text(encoding="utf-8"))
     if not isinstance(manifest, dict) or not isinstance(results, dict):
         raise TypeError("manifest.json and results.json must be JSON objects")
-    if manifest.get("schema_version") != 1 or results.get("schema_version") != 1:
+    if any(
+        type(r.get("schema_version")) is not int or r["schema_version"] != 1
+        for r in (manifest, results)
+    ):
         raise ValueError("unsupported artifact schema_version")
 
     profile = cfg["profile"]
@@ -657,25 +690,21 @@ def verify_output_dir(root: Path, cfg: dict) -> dict:
         raise ValueError(
             f"expected compute_capability [7, 5], observed {manifest.get('compute_capability')!r}"
         )
-    if int(manifest.get("gpu_count", 0)) < min_gpus:
+    if type(manifest.get("gpu_count")) is not int or manifest["gpu_count"] < min_gpus:
         raise ValueError(f"expected at least {min_gpus} T4 GPU(s)")
     if manifest.get("nvrtc") != [12, 8]:
         raise ValueError(f"expected NVRTC [12, 8], observed {manifest.get('nvrtc')!r}")
     cublas = manifest.get("cublas_major")
-    if cublas is not None and cublas != 1208:
+    if type(cublas) is not int or cublas != 1208:
         raise ValueError(f"expected cuBLAS 1208x, observed {cublas!r}")
 
     status = results.get("status")
     if status not in VALID_VERDICTS:
         raise ValueError(f"invalid results status: {status!r}")
-    duration = results.get("duration_seconds")
-    if (
-        not isinstance(duration, (int, float))
-        or not math.isfinite(duration)
-        or duration < 0
-    ):
-        raise ValueError("invalid duration_seconds in results")
-
+    _check_duration(results)
+    expected_kind = {"smoke": "cargo_test", "perf": "benchmark"}.get(
+        manifest["profile"], "script"
+    )
     checks = results.get("checks")
     if not isinstance(checks, list) or not checks:
         raise ValueError("results.checks must be a non-empty list")
@@ -683,18 +712,19 @@ def verify_output_dir(root: Path, cfg: dict) -> dict:
     for check in checks:
         if not isinstance(check, dict) or not check.get("name"):
             raise ValueError("invalid check entry")
-        name = str(check["name"])
+        name = check["name"]
+        if name not in required_checks or name in seen_names:
+            raise ValueError(f"unexpected or duplicate check: {name!r}")
         seen_names.add(name)
+        _check_duration(check)
         cstatus = check.get("status")
         if cstatus not in VALID_VERDICTS:
             raise ValueError(f"invalid check status for {name}: {cstatus!r}")
-        if check.get("kind") == "cargo_test" and cstatus == "PASS":
-            passed = check.get("passed", 0)
-            failed = check.get("failed", 0)
-            if not isinstance(passed, int) or passed <= 0:
-                raise ValueError(f"cargo_test check {name} ran zero tests")
-            if not isinstance(failed, int) or failed != 0:
-                raise ValueError(f"cargo_test check {name} reported failures")
+        if cstatus == "PASS":
+            if check.get("kind") != expected_kind:
+                raise ValueError(f"unexpected kind for {name}")
+            if expected_kind == "cargo_test":
+                _verify_smoke(root, check)
 
     if status == "PASS":
         if missing_checks := set(required_checks) - seen_names:

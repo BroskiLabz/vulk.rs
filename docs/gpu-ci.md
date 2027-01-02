@@ -43,11 +43,14 @@ Multi-hour soak runs remain excluded from automated schedules.
 
 Use an even number of pairs from 4 through 12. For A/A, use the same full commit ID for both inputs and set `allow_identical`. The worker uses the workflow revision's benchmark and reducer for both disposable checkouts. It adds a read-only timing accessor in each one. The checkout hashes identify the engine revisions before instrumentation.
 
+- Save the planned order and executable hashes before starting. Check the selected executable before and after every invocation, outside the timed interval. Replay requires the configured gap between the end of one invocation and the start of the next. This checks elapsed wall time. It cannot establish that the GPU was idle.
 - Run the same three models and batches 1, 8 and 32 in each invocation. Each batch has one warmup and five measured trials. Stop the timer before reading and comparing all 12 generated IDs for every measured request. Use only the fixed public test prompt.
 - Keep `default.csv` compatible with Phase 9, including the rolling p95. The new p95s use just the five timed trials of each batch. Each batch contributes `5 × batch` first-token observations and `55 × batch` inter-token gaps. The report also records median batch duration.
 - Sample the selected GPU by UUID every 10 ms. Use only samples inside each timed interval. Require at least two samples, increasing timestamps and no gap over 30 ms, including either edge. A sample is a clock observation. The driver can repeat readings, and polling can affect latency. Check this overhead during A/A calibration.
 - Retain every pair. Inspect the raw trial logs and GPU traces under `out/logs/paired/`, the schedule and binary hashes in `out/logs/paired-manifest.json`, and the per-trial and per-batch comparisons in `out/logs/paired-report.json`. The verifier rebuilds positive and inconclusive verdicts from these files. Checksums and replay catch inconsistencies but cannot authenticate a dishonest producer.
 - Standalone `paired.py` still accepts existing execution binaries. That mode checks whole invocations per pair. Only `--timed-trials` with the shared test emits the evidence required by CI.
+
+For smoke runs, the verifier checks the two Cargo summaries in `out/logs/` against the reported counts. Each required test command must pass at least one test and report zero failures. A missing log, a repeated check or a different check kind invalidates a claimed pass.
 
 ## Verdicts and recovery
 

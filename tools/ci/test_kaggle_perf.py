@@ -293,6 +293,18 @@ def test_perf_round_trip(tmp_path, monkeypatch, case, status):
             dispatch.verify_output_dir(raw, cfg)
 
 
+def test_replay_requires_elapsed_cooldown(tmp_path, monkeypatch):
+    _, raw, _ = _exercise(tmp_path, monkeypatch, "steady")
+    logs = raw / "out/logs"
+    run = json.loads((logs / "paired-manifest.json").read_text())
+    # Each synthetic invocation lasts six seconds, starting eight seconds apart.
+    run["cooldown_seconds"] = 2.0
+    paired.replay(logs / "paired", run)
+    run["cooldown_seconds"] = 2.001
+    with pytest.raises(ValueError, match="cooldown"):
+        paired.replay(logs / "paired", run)
+
+
 def test_pinned_installer_refuses_wrong_checksum(tmp_path, monkeypatch):
     runs = []
     monkeypatch.setattr(worker.shutil, "which", lambda *a, **kw: None)

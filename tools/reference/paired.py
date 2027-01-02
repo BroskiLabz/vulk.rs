@@ -269,7 +269,15 @@ def replay(output, manifest):
     rows, pairs = [], []
     pooled = {base: [], cand: []}
     gpu_ids = set()
-    previous_end = 0
+    previous_end = None
+    cooldown = manifest["cooldown_seconds"]
+    if (
+        type(cooldown) not in (float, int)
+        or not math.isfinite(cooldown)
+        or cooldown < 0
+    ):
+        raise ValueError("invalid cooldown")
+    cooldown_ns = round(cooldown * 1_000_000_000)
     for i, phases in enumerate(order, start=1):
         traces = {}
         for j, phase in enumerate(phases):
@@ -295,10 +303,13 @@ def replay(output, manifest):
             if manifest.get("gpu_uuid") and gpu_ids != {manifest["gpu_uuid"]}:
                 raise ValueError("GPU UUID differs from the selected device")
             windows = None
+            start, end = inv["started_ns"], inv["finished_ns"]
+            if type(start) is not int or type(end) is not int or not 0 < start < end:
+                raise ValueError("invalid invocation timestamps")
+            if previous_end is not None and start - previous_end < cooldown_ns:
+                raise ValueError("overlapping invocations or shortened cooldown")
+            previous_end = end
             if manifest["timed_trials"]:
-                if not previous_end <= inv["started_ns"] < inv["finished_ns"]:
-                    raise ValueError("overlapping or reversed invocations")
-                previous_end = inv["finished_ns"]
                 windows = timed_trials(log, samples, inv)
                 samples = [s for _, timed in windows.values() for s in timed]
                 # Check the rate as well as the number and identity of timed trials.
@@ -371,10 +382,12 @@ def run(args):
         baseline_label: args.baseline,
         candidate_label: args.candidate,
     }
-    fingerprints = {
-        label: hashlib.sha256(path.read_bytes()).hexdigest()
-        for label, path in binaries.items()
-    }
+
+    def fingerprint(path):
+        with path.open("rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest()
+
+    fingerprints = {key: fingerprint(path) for key, path in binaries.items()}
     if not allow_identical and len(set(fingerprints.values())) != 2:
         raise ValueError("identical binaries")
 
@@ -384,12 +397,38 @@ def run(args):
     )
     timed = getattr(args, "timed_trials", False)
     invocations = []
+    manifest = {
+        "baseline_label": baseline_label,
+        "candidate_label": candidate_label,
+        "pairs": args.pairs,
+        "seed": seed,
+        "cooldown_seconds": cooldown_seconds,
+        "allow_identical": allow_identical,
+        "schedule": [list(order) for order in schedule],
+        "timed_trials": timed,
+        "gpu_uuid": gpu if gpu.startswith("GPU-") else None,
+        "max_clock_drift": max_clock_drift,
+        "binaries": fingerprints,
+        "invocations": invocations,
+    }
+
+    def save_manifest():
+        draft = args.output / "manifest.tmp"
+        draft.write_text(json.dumps(manifest, allow_nan=False, indent=2) + "\n")
+        draft.replace(args.output / "manifest.json")
+
+    def check_binary(label):
+        if fingerprint(binaries[label]) != fingerprints[label]:
+            raise ValueError(f"{label} binary changed during paired run")
+
+    save_manifest()
     for i, order in enumerate(schedule, start=1):
         for position, phase in enumerate(order):
             if (i > 1 or position > 0) and cooldown_seconds > 0:
                 time.sleep(cooldown_seconds)
             binary = binaries[phase]
             name = args.output / f"{i}-{phase}"
+            check_binary(phase)
             started_ns = time.time_ns()
             print(time.time(), name, flush=True)
             with open(f"{name}.gpu.csv", "x") as clocks:
@@ -429,6 +468,7 @@ def run(args):
                     monitor.terminate()
                     monitor.wait()
             finished_ns = time.time_ns()
+            check_binary(phase)
             invocations.append(
                 {
                     "pair": i,
@@ -439,23 +479,7 @@ def run(args):
                     "finished_ns": finished_ns,
                 }
             )
-    manifest = {
-        "baseline_label": baseline_label,
-        "candidate_label": candidate_label,
-        "pairs": args.pairs,
-        "seed": seed,
-        "cooldown_seconds": cooldown_seconds,
-        "allow_identical": allow_identical,
-        "schedule": [list(order) for order in schedule],
-        "timed_trials": timed,
-        "gpu_uuid": gpu if gpu.startswith("GPU-") else None,
-        "max_clock_drift": max_clock_drift,
-        "binaries": fingerprints,
-        "invocations": invocations,
-    }
-    (args.output / "manifest.json").write_text(
-        json.dumps(manifest, allow_nan=False, indent=2) + "\n"
-    )
+            save_manifest()
     try:
         report, table = replay(args.output, manifest)
         (args.output / "default.csv").write_text(table)

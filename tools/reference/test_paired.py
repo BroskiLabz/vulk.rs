@@ -1,5 +1,6 @@
 """Tests for counterbalanced paired benchmark execution and telemetry validation."""
 
+import json
 import math
 from pathlib import Path
 from types import SimpleNamespace
@@ -166,6 +167,8 @@ def test_run_supports_allow_identical_and_writes_manifest(tmp_path: Path, monkey
         return FakeMonitor(stdout, uuid, clock)
 
     def fake_run(cmd, stdout, stderr, check):
+        if state.get("replace"):
+            Path(cmd[0]).write_bytes(b"changed")
         calls.append(Path(cmd[0]).name)
         is_cand = Path(cmd[0]) == binary_b.resolve()
         stdout.write(_sample_log(state["scale"] if is_cand else 1.0))
@@ -201,6 +204,16 @@ def test_run_supports_allow_identical_and_writes_manifest(tmp_path: Path, monkey
     args.output = tmp_path / "out-uuid"
     assert paired.run(args) == 1
 
+    # Replacing a binary mid-run must preserve the initial plan but no verdict.
+    state.update(replace=True, uuid_cand="GPU-A")
+    calls.clear()
+    args.output = tmp_path / "out-replaced"
+    with pytest.raises(ValueError, match="binary changed"):
+        paired.run(args)
+    plan = json.loads((args.output / "manifest.json").read_text())
+    assert [p for order in plan["schedule"] for p in order] == expected_phases
+    assert len(calls) == 1 and not (args.output / "report.json").exists()
+
 
 @pytest.mark.parametrize(
     "uuid, clock", [("", 1200), ("N/A", 1200), ("GPU-A", 0), ("GPU-A", "[N/A]")]
@@ -213,8 +226,6 @@ def test_bad_required_sample_is_not_dropped(uuid, clock):
 
 
 def test_opposing_clock_shifts_cannot_cancel(tmp_path, monkeypatch):
-    import json
-
     # Both pooled medians are 1050. Each individual pair differs by 25%.
     args = SimpleNamespace(
         baseline=tmp_path / "base",

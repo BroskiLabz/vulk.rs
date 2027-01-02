@@ -17,6 +17,12 @@ SHA_B = "b" * 40
 SLUG = "example-owner/vulk-rs-t4-ci"
 
 
+SMOKE_LOGS = {
+    f"logs/{name}.log": f"test result: ok. {count} passed; 0 failed; 0 ignored;\n"
+    for count, name in enumerate(dispatch.PROFILES["smoke"]["required_checks"], 1)
+}
+
+
 def _write_bundle(root: Path, *, manifest=None, results=None, extra_files=None):
     root.mkdir(parents=True, exist_ok=True)
     if manifest is None:
@@ -61,6 +67,7 @@ def _write_bundle(root: Path, *, manifest=None, results=None, extra_files=None):
             ],
         }
     files = {
+        **SMOKE_LOGS,
         "manifest.json": json.dumps(manifest, indent=2) + "\n",
         "results.json": json.dumps(results, indent=2) + "\n",
     }
@@ -480,6 +487,45 @@ def test_verify_output_dir_valid_and_negative_controls(tmp_path: Path):
     assert verdict_inc["status"] == "INCONCLUSIVE"
 
 
+@pytest.mark.parametrize(
+    "target,key,value",
+    [
+        ("manifest", "schema_version", True),
+        ("manifest", "gpu_count", True),
+        ("manifest", "cublas_major", None),
+        ("results", "duration_seconds", False),
+        ("check", "kind", "script"),
+        ("check", "passed", True),
+        ("check", "failed", False),
+        ("check", "passed", 2),
+        ("check", "ignored", -1),
+        ("check", "duration_seconds", -1),
+        ("check", "duplicate", None),
+        ("check", "name", "unrequested"),
+        ("check", "missing_log", None),
+    ],
+)
+def test_smoke_evidence(tmp_path, monkeypatch, target, key, value):
+    cfg = dispatch.validate_config(
+        profile="collect", candidate_sha="", baseline_sha="", kernel_slug=SLUG
+    )
+    _write_bundle(tmp_path)
+    verified = dispatch.verify_output_dir(tmp_path, cfg)
+    manifest, results = verified["manifest"], verified["results"]
+    checks = results["checks"]
+    if key == "duplicate":
+        checks.append(checks[0].copy())
+    elif key == "missing_log":
+        monkeypatch.delitem(SMOKE_LOGS, f"logs/{checks[0]['name']}.log")
+        (tmp_path / f"logs/{checks[0]['name']}.log").unlink()
+    else:
+        row = {"manifest": manifest, "results": results, "check": checks[0]}[target]
+        row[key] = value
+    _write_bundle(tmp_path, manifest=manifest, results=results)
+    with pytest.raises(ValueError):
+        dispatch.verify_output_dir(tmp_path, cfg)
+
+
 def test_worker_helpers_and_roundtrip_bundle(tmp_path: Path):
     text = (
         "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 92 filtered out\n"
@@ -559,9 +605,7 @@ def test_worker_helpers_and_roundtrip_bundle(tmp_path: Path):
             },
         ],
     }
-    worker.write_outputs_with_checksums(
-        out_dir, manifest, results, {"logs/a.log": "hello\n"}
-    )
+    worker.write_outputs_with_checksums(out_dir, manifest, results, SMOKE_LOGS)
     cfg = dispatch.validate_config(
         profile="smoke",
         candidate_sha=SHA_A,
