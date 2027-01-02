@@ -4,7 +4,7 @@ import io
 import json
 import runpy
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -49,9 +49,7 @@ def _trial_log(begin, *, drift=False, wrong_id=False, slow=False):
                     mhz = 900 if drift and first else 1200
                     if ms < 0:
                         mhz = 300
-                    stamp = datetime.fromtimestamp(
-                        (at + ms * 1_000_000) / 1e9, timezone.utc
-                    )
+                    stamp = datetime.fromtimestamp((at + ms * 1_000_000) / 1e9, UTC)
                     samples.append(
                         f"{stamp:%Y/%m/%d %H:%M:%S.%f}, GPU-A,Tesla T4,580,{mhz},5001,67,60,70,99,2048"
                     )

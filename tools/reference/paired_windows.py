@@ -1,7 +1,7 @@
 """Match the timed Phase 9 trials in one invocation to nvidia-smi samples."""
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from itertools import pairwise, product
 from math import ceil
 from statistics import median
@@ -16,7 +16,7 @@ TRIALS = range(1, 6)
 
 def timestamp_ns(text):
     # The monitor runs with TZ=UTC. nvidia-smi emits millisecond timestamps.
-    value = datetime.strptime(text, "%Y/%m/%d %H:%M:%S.%f").replace(tzinfo=timezone.utc)
+    value = datetime.strptime(text, "%Y/%m/%d %H:%M:%S.%f").replace(tzinfo=UTC)
     return int(value.timestamp()) * 1_000_000_000 + value.microsecond * 1000
 
 
