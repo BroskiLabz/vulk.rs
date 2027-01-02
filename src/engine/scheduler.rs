@@ -271,7 +271,11 @@ impl Submission {
                 self.request.cancel();
                 stats.cancelled += 1;
             }
-            Ok(_) => stats.completed += 1,
+            Ok(_) => {
+                stats.completed += 1;
+                #[cfg(test)]
+                stats.probe.end_to_end.record(self.arrival.elapsed());
+            }
             Err(_) => stats.failed += 1,
         }
         let _ = self.result.try_send(reason.map(|finish| Generation {
@@ -868,6 +872,9 @@ impl Scheduler {
                 self.stats.top_p += u64::from(cfg.top_p < 1.);
                 if let Some(prev) = job.last_token.replace(now) {
                     self.stats.itl.record(now - prev);
+                } else {
+                    #[cfg(test)]
+                    self.stats.probe.first_token.record(now - job.sub.arrival);
                 }
             }
             if let Some(permit) = permit {
@@ -922,6 +929,26 @@ impl Scheduler {
                 metrics: &mut self.stats.execution,
             },
         )?;
+        #[cfg(test)]
+        {
+            let elapsed = verifying.elapsed();
+            let mut phases = 0;
+            for (work, job) in self.work.iter().zip(&self.active) {
+                phases |= if work.replay {
+                    1
+                } else if job.sub.request.output().is_empty() {
+                    2
+                } else {
+                    4
+                };
+            }
+            match phases {
+                1 => self.stats.probe.replay += elapsed,
+                2 => self.stats.probe.prefill += elapsed,
+                4 => self.stats.probe.decode += elapsed,
+                _ => self.stats.probe.mixed += elapsed,
+            }
+        }
         if self.work.iter().any(|work| work.scores.len() > 1) {
             self.stats.speculation.verification_time += verifying.elapsed();
         }

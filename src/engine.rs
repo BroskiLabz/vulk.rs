@@ -153,14 +153,49 @@ pub struct Metrics {
     pub oldest: Duration,
     pub pages: PageStats,
     pub ttft: Timings,
+    #[cfg(test)]
+    pub(crate) probe: TestTimings,
     pub itl: Timings,
     pub visible_gap: Timings,
     pub queue_delay: Timings,
 }
+
+/// Synchronized executor wall time. Never charge a mixed step to only one phase.
+#[cfg(test)]
 #[derive(Default, Clone, Debug)]
-pub struct Timings(VecDeque<Duration>);
+pub(crate) struct TestTimings {
+    pub first_token: Timings,
+    pub end_to_end: Timings,
+    pub prefill: Duration,
+    pub decode: Duration,
+    pub replay: Duration,
+    pub mixed: Duration,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct Timings(VecDeque<Duration>, #[cfg(test)] u64);
 impl Timings {
+    #[cfg(test)]
+    pub(crate) fn new_samples(&self, before: &Self) -> Vec<u64> {
+        self.since_ns(before, (self.1 - before.1) as usize)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn since_ns(&self, before: &Self, count: usize) -> Vec<u64> {
+        assert_eq!(self.1 - before.1, count as u64);
+        assert!(count <= self.0.len());
+        self.0
+            .iter()
+            .skip(self.0.len() - count)
+            .map(|d| d.as_nanos() as u64)
+            .collect()
+    }
+
     fn record(&mut self, value: Duration) {
+        #[cfg(test)]
+        {
+            self.1 += 1;
+        }
         if self.0.len() == 1024 {
             self.0.pop_front();
         }
@@ -467,12 +502,13 @@ impl<'gpu> Engine<'gpu> {
         options: ExecutionOptions,
         spec: SpeculationConfig,
     ) -> Result<Self, GenerationError> {
-        Self::load_inner(gpu, dir, cfg, options, spec, None)
+        Self::load_inner(gpu, dir, Config::load(dir)?, cfg, options, spec, None)
     }
 
     pub(crate) fn load_inner(
         gpu: &'gpu Cuda,
         dir: &Path,
+        config: Config,
         cfg: EngineConfig,
         options: ExecutionOptions,
         spec: SpeculationConfig,
@@ -480,18 +516,16 @@ impl<'gpu> Engine<'gpu> {
     ) -> Result<Self, GenerationError> {
         cfg.check()?;
         options.check(&spec)?;
+        spec.check_target(&config, options, split.is_none())?;
         let scores = spec.scores(cfg);
-        let (gpu, owner) = gpu.acquire(options.graphs)?;
-        let config = Config::load(dir)?;
         let tokenizer = Tokenizer::load(dir, &config)?;
         let metadata = config.clone();
-        let primary = config.eos_token_id();
         let vocab = config.vocab_size();
-        let settings = fs::read(dir.join("generation_config.json")).map_err(ModelError::Io)?;
         // Check the embedding extent before allocating a mask from untrusted metadata.
         crate::model::Checkpoint::open(dir, &config)?;
         let legal = tokenizer.legal_ids(vocab);
-        let eos = generation::stop_ids(&settings, primary, &legal)?;
+        let eos = generation::model_stops(dir, &config, &legal)?;
+        let (gpu, owner) = gpu.acquire(options.graphs)?;
         let draft = if spec.model().is_some() {
             let bytes = match &split {
                 Some((_, p)) => Qwen2::stage_required(&config, &p.stages[0])?,
@@ -604,6 +638,12 @@ impl<'gpu> Engine<'gpu> {
 
     pub fn client(&self) -> Client {
         Client::single(self.scheduler.shared.clone())
+    }
+    #[cfg(test)]
+    pub(crate) fn synchronize_for_measurement(&self) -> Result<(), CudaError> {
+        // Graph-enabled workers can own a different CUDA stream from the caller.
+        self.gpu.stream().synchronize()?;
+        Ok(())
     }
     pub fn submit_ids(&self, ids: Vec<u32>, limit: usize) -> Result<Response, GenerationError> {
         self.client().submit_ids(ids, limit)

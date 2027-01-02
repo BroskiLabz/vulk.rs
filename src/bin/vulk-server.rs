@@ -16,7 +16,7 @@ use vulk::{
 };
 
 const USAGE: &str =
-    "vulk-server --model DIR [--model-name NAME] [--host IP] [--port N] [--device N | --devices I,J]
+    "vulk-server --model DIR|FILE.gguf [--model-name NAME] [--host IP] [--port N] [--device N | --devices I,J]
     [--parallelism auto|single|data|pipeline] [--routing adaptive|round-robin|least-loaded]
     [--split-layer N] [--transfer auto|host|peer|nccl]
     [--weight-precision fp16|int8|int4|packed-int8|packed-int4|mixed-int4-int8] [--quant-group-size 32|64|128]

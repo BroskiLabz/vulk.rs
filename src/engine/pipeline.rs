@@ -193,6 +193,7 @@ fn dual_return_failure_quarantines_both_stages() -> Result<(), Box<dyn std::erro
     let mut engine = Engine::load_inner(
         &first,
         &path,
+        Config::load(&path)?,
         cfg,
         options,
         SpeculationConfig::Off,

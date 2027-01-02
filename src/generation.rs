@@ -83,17 +83,43 @@ struct Settings {
     eos_token_id: Stops,
 }
 
+fn parse_stops(json: &[u8]) -> Result<Vec<u32>, ModelError> {
+    Ok(
+        match serde_json::from_slice::<Settings>(json)?.eos_token_id {
+            Stops::One(id) => vec![id],
+            Stops::Many(ids) => ids,
+        },
+    )
+}
+
+#[cfg(any(test, feature = "cuda"))]
 pub(crate) fn stop_ids(json: &[u8], primary: u32, legal: &[u8]) -> Result<Vec<u32>, ModelError> {
-    let ids = match serde_json::from_slice::<Settings>(json)?.eos_token_id {
-        Stops::One(id) => vec![id],
-        Stops::Many(ids) => ids,
-    };
+    validate_stops(parse_stops(json)?, primary, legal)
+}
+
+fn validate_stops(ids: Vec<u32>, primary: u32, legal: &[u8]) -> Result<Vec<u32>, ModelError> {
     if !ids.contains(&primary) || ids.iter().any(|&id| legal.get(id as usize) != Some(&1)) {
         return Err(ModelError::Config(
             "generation EOS IDs disagree with model/tokenizer",
         ));
     }
     Ok(ids)
+}
+
+fn read_stops(path: &Path, config: &Config) -> Result<Vec<u32>, ModelError> {
+    match config.gguf_stops() {
+        Some(ids) => Ok(ids.to_vec()),
+        None => parse_stops(&fs::read(path.join("generation_config.json"))?),
+    }
+}
+
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) fn model_stops(
+    path: &Path,
+    config: &Config,
+    legal: &[u8],
+) -> Result<Vec<u32>, ModelError> {
+    validate_stops(read_stops(path, config)?, config.eos_token_id(), legal)
 }
 
 struct Session {
@@ -107,19 +133,19 @@ struct Session {
 impl Session {
     fn load<M, E: Into<GenerationError>>(
         dir: &Path,
+        config: Config,
         capacity: usize,
         open: impl FnOnce(Config) -> Result<M, E>,
     ) -> Result<(Self, M), GenerationError> {
-        let config = Config::load(dir)?;
         KvLayout::new(&config, capacity)?;
         let tokenizer = Tokenizer::load(dir, &config)?;
-        let settings = fs::read(dir.join("generation_config.json")).map_err(ModelError::Io)?;
         let vocab = config.vocab_size();
         let primary = config.eos_token_id();
+        let stops = read_stops(dir, &config)?;
         // Verify the checkpoint dimensions before allocating a model-sized mask.
         let model = open(config).map_err(Into::into)?;
         let legal = tokenizer.legal_ids(vocab);
-        let eos = stop_ids(&settings, primary, &legal)?;
+        let eos = validate_stops(stops, primary, &legal)?;
         Ok((
             Self {
                 tokenizer,
@@ -157,6 +183,42 @@ pub struct Generator<'gpu> {
     healthy: bool,
 }
 
+/// Validate file metadata and storage options before creating a CUDA context.
+/// A GGUF plan owns the handle that was used to validate the index.
+#[cfg(feature = "cuda")]
+pub struct GeneratorPlan<'a> {
+    dir: &'a Path,
+    config: Config,
+    capacity: usize,
+    precision: WeightPrecision,
+    kv_precision: crate::model::KvPrecision,
+}
+
+#[cfg(feature = "cuda")]
+impl<'a> GeneratorPlan<'a> {
+    pub fn new(
+        dir: &'a Path,
+        capacity: usize,
+        precision: WeightPrecision,
+        kv_precision: crate::model::KvPrecision,
+    ) -> Result<Self, GenerationError> {
+        let config = Config::load(dir)?;
+        config.check_storage(precision, kv_precision)?;
+        KvLayout::with_precision(&config, capacity, kv_precision)?;
+        Ok(Self {
+            dir,
+            config,
+            capacity,
+            precision,
+            kv_precision,
+        })
+    }
+
+    pub fn load(self, gpu: &Cuda) -> Result<Generator<'_>, GenerationError> {
+        Generator::from_plan(gpu, self)
+    }
+}
+
 #[cfg(feature = "cuda")]
 impl<'gpu> Generator<'gpu> {
     pub fn load(gpu: &'gpu Cuda, dir: &Path, capacity: usize) -> Result<Self, GenerationError> {
@@ -185,7 +247,18 @@ impl<'gpu> Generator<'gpu> {
         precision: WeightPrecision,
         kv_precision: crate::model::KvPrecision,
     ) -> Result<Self, GenerationError> {
-        let (session, model) = Session::load(dir, capacity, |config| {
+        GeneratorPlan::new(dir, capacity, precision, kv_precision)?.load(gpu)
+    }
+
+    fn from_plan(gpu: &'gpu Cuda, plan: GeneratorPlan<'_>) -> Result<Self, GenerationError> {
+        let GeneratorPlan {
+            dir,
+            config,
+            capacity,
+            precision,
+            kv_precision,
+        } = plan;
+        let (session, model) = Session::load(dir, config, capacity, |config| {
             if kv_precision != crate::model::KvPrecision::Fp16 {
                 let options = crate::engine::ExecutionOptions {
                     precision,
@@ -288,7 +361,9 @@ impl CpuGenerator {
         precision: WeightPrecision,
         kv_precision: crate::model::KvPrecision,
     ) -> Result<Self, GenerationError> {
-        let (session, model) = Session::load(dir, capacity, |config| {
+        let config = Config::load(dir)?;
+        config.check_storage(precision, kv_precision)?;
+        let (session, model) = Session::load(dir, config, capacity, |config| {
             CpuModel::open(dir, config, capacity, precision, kv_precision)
         })?;
         Ok(Self { session, model })
