@@ -296,6 +296,17 @@ impl Cuda {
     }
 
     #[cfg(test)]
+    pub(crate) fn chunk2_enabled(&self) -> bool {
+        self.experiment.chunk2
+    }
+
+    #[cfg(test)]
+    pub(crate) fn direct_mlp(&self) -> ([usize; 2], [usize; 2]) {
+        let routes = self.routes.lock().unwrap();
+        (routes.accepted, routes.fallback)
+    }
+
+    #[cfg(test)]
     pub(crate) fn flash_mode(&self) -> Option<attention::Flash> {
         self.experiment.flash_mode()
     }
@@ -321,7 +332,8 @@ impl Cuda {
             let slot = mode.slot();
             assert!(routes.flash[slot] > 0);
             assert_eq!(routes.flash[1 - slot], 0);
-            assert_eq!(routes.tiles, [0, 0]);
+            assert_eq!(routes.tiles[0] > 0, self.experiment.chunk2);
+            assert_eq!(routes.tiles[1], 0);
         } else {
             assert_eq!(routes.flash, [0, 0]);
             assert!(routes.tiles[0] > 0);

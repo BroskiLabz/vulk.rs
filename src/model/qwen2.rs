@@ -708,7 +708,7 @@ impl Layer {
         let fused = matches!(self.attention, AttentionProjections::Fused { .. });
         let tiled = gpu.experimental_mlp()
             && t == 128
-            && w.packed.as_ref().is_some_and(|b| b.plan.tiles != 0);
+            && w.packed.as_ref().is_some_and(|b| b.plan.mlp_tiles);
         let mut project = |x: CudaView<'_, f16>,
                            weight: &LinearWeight,
                            width,
