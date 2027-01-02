@@ -86,15 +86,15 @@ def paired(rows, rate=True):
         # Ratios exactly on the threshold can round a few ulps past it.
         return pct < -3 - 1e-10 if rate else pct > 5 + 1e-10
 
-    return dict(
-        median_pct=estimate,
-        regressed=regressed(estimate),
-        gate_unstable=any(regressed(v) != regressed(estimate) for v in omitted),
-        by_order=split,
-        opposite_sign=split["AB"] * split["BA"] < 0,
-        omit_one_range=[min(omitted), max(omitted)],
-        sign_unstable=any((v > 0) != (estimate > 0) for v in omitted),
-    )
+    return {
+        "median_pct": estimate,
+        "regressed": regressed(estimate),
+        "gate_unstable": any(regressed(v) != regressed(estimate) for v in omitted),
+        "by_order": split,
+        "opposite_sign": split["AB"] * split["BA"] < 0,
+        "omit_one_range": [min(omitted), max(omitted)],
+        "sign_unstable": any((v > 0) != (estimate > 0) for v in omitted),
+    }
 
 
 def checked(group, rows):
@@ -150,13 +150,12 @@ def checked(group, rows):
                 raise ValueError("unexpected replay")
             if group.endswith("false") and row["offload_bytes"]:
                 raise ValueError("transfer with offload disabled")
-            if group.endswith("true"):
-                # Auto can spill a full prompt or fall back to replay.
-                if (row["offload_bytes"], row["replay"]) not in (
-                    (32 * row["page_bytes"], 0),
-                    (0, 512),
-                ):
-                    raise ValueError("incomplete auto offload or replay")
+            # Auto can spill a full prompt or fall back to replay.
+            if group.endswith("true") and (row["offload_bytes"], row["replay"]) not in (
+                (32 * row["page_bytes"], 0),
+                (0, 512),
+            ):
+                raise ValueError("incomplete auto offload or replay")
         elif group.startswith("context-") and int(group.split("-")[1]) != row["input"]:
             raise ValueError("incorrect context")
     return rows[1:]
@@ -288,12 +287,12 @@ def telemetry(path, uuid, start_ns, end_ns):
         b - a > MAX_GAP_NS for a, b in itertools.pairwise([start_ns, *inside, end_ns])
     ):
         raise ValueError("GPU trace has a coverage gap")
-    return dict(
-        samples=len(rows),
-        median_sm_mhz=median(float(r[6]) for r in rows),
-        peak_mib=max(int(r[9]) for r in rows),
-        max_temp_c=max(int(r[5]) for r in rows),
-    )
+    return {
+        "samples": len(rows),
+        "median_sm_mhz": median(float(r[6]) for r in rows),
+        "peak_mib": max(int(r[9]) for r in rows),
+        "max_temp_c": max(int(r[5]) for r in rows),
+    }
 
 
 def call(path, obj=None, timeout=180):
@@ -345,17 +344,17 @@ def completion(body, barrier):
         elapsed = time.perf_counter_ns() - begin
         if not usage or not stamps or finish not in ("stop", "length"):
             raise RuntimeError("missing completion metadata")
-        return dict(
-            start_ns=start_ns,
-            monotonic_ns=begin,
-            output=usage["completion_tokens"],
-            input=usage["prompt_tokens"],
-            finish=finish,
-            times_ns=stamps,
-            elapsed_ns=elapsed,
-            cached=(usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
-            text_sha256=hashlib.sha256("".join(pieces).encode()).hexdigest(),
-        )
+        return {
+            "start_ns": start_ns,
+            "monotonic_ns": begin,
+            "output": usage["completion_tokens"],
+            "input": usage["prompt_tokens"],
+            "finish": finish,
+            "times_ns": stamps,
+            "elapsed_ns": elapsed,
+            "cached": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
+            "text_sha256": hashlib.sha256("".join(pieces).encode()).hexdigest(),
+        }
     finally:
         conn.close()
 
@@ -568,21 +567,22 @@ def serving(kind, size, ids, llama, prefix):
     if expected_hash != EXPECTED_HASH:
         raise ValueError("unexpected reference tokenizer output")
     body = json.dumps(
-        dict(
-            model="qwen",
-            prompt=text,
-            max_tokens=len(EXPECTED),
-            temperature=0,
-            top_p=1,
-            stream=True,
-            stream_options={"include_usage": True},
-        )
+        {
+            "model": "qwen",
+            "prompt": text,
+            "max_tokens": len(EXPECTED),
+            "temperature": 0,
+            "top_p": 1,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
     ).encode()
     trials = []
     with server(kind, size, llama, prefix.with_suffix(".log")) as info:
         if kind == "llama":
             tokens = call(
-                "/tokenize", dict(content=text, add_special=False, parse_special=True)
+                "/tokenize",
+                {"content": text, "add_special": False, "parse_special": True},
             )
             if tokens["tokens"] != ids:
                 raise ValueError("llama.cpp tokenizer mismatch")
@@ -599,27 +599,27 @@ def serving(kind, size, ids, llama, prefix):
                     last = max(r["monotonic_ns"] + r["elapsed_ns"] for r in replies)
                     elapsed = last - first
                     trials.append(
-                        dict(
-                            batch=batch,
-                            trial=trial,
-                            warmup=trial == 0,
-                            start_ns=begin,
-                            end_ns=begin + elapsed,
-                            elapsed_ns=elapsed,
-                            requests=replies,
-                        )
+                        {
+                            "batch": batch,
+                            "trial": trial,
+                            "warmup": trial == 0,
+                            "start_ns": begin,
+                            "end_ns": begin + elapsed,
+                            "elapsed_ns": elapsed,
+                            "requests": replies,
+                        }
                     )
         if kind == "llama":
             # This native probe is separate from timed OpenAI SSE requests.
             reply = call(
                 "/completion",
-                dict(
-                    prompt=ids,
-                    n_predict=len(EXPECTED),
-                    temperature=0,
-                    return_tokens=True,
-                    cache_prompt=False,
-                ),
+                {
+                    "prompt": ids,
+                    "n_predict": len(EXPECTED),
+                    "temperature": 0,
+                    "return_tokens": True,
+                    "cache_prompt": False,
+                },
             )
             info["probe_ids"] = reply["tokens"]
             info["probe_evaluated"] = reply["tokens_evaluated"]
@@ -643,6 +643,7 @@ def engine(kind, size, binary, prefix):
     }
     proc = subprocess.run(
         [str(binary), TEST, "--ignored", "--exact", "--nocapture", "--test-threads=1"],
+        check=False,
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -919,8 +920,10 @@ def report(output, results):
         lines += [
             "### KV pressure and prefix reuse",
             "",
-            "| Format | Pages and auto | Completed | Capacity stops | Preemptions | Replayed IDs | "
-            "Replay ms | Transfer ms | Moved MiB |",
+            (
+                "| Format | Pages and auto | Completed | Capacity stops | Preemptions | Replayed IDs | "
+                "Replay ms | Transfer ms | Moved MiB |"
+            ),
             "|---|---|---:|---:|---:|---:|---:|---:|---:|",
         ]
         for kind, workloads in result["pressure"].items():
@@ -933,8 +936,10 @@ def report(output, results):
                 )
         lines += [
             "",
-            "Admission probes are separate from measured completions. Transfer time covers host "
-            "submission and fencing. Auto has an extra host budget, reported in summary.json.",
+            (
+                "Admission probes are separate from measured completions. Transfer time covers host "
+                "submission and fencing. Auto has an extra host budget, reported in summary.json."
+            ),
             "Skipped positions totalled across 12 groups in cold, repeat, other-scope and unscoped order.",
             "",
         ]
@@ -977,7 +982,7 @@ def main():
     }
     save(
         args.output / "schedule.json",
-        dict(seed=args.seed, plan=plan, binaries=hashes, uuid=uuid),
+        {"seed": args.seed, "plan": plan, "binaries": hashes, "uuid": uuid},
     )
     for group in plan:
         run_pair(args, group, uuid)

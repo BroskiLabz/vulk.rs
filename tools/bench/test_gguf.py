@@ -24,64 +24,64 @@ def group(name):
     )
     ids = [5] * 32 if context else bench.EXPECTED.copy()
     return [
-        dict(
-            trial=i,
-            batch=batch,
-            warmup=i == 0,
-            elapsed_ns=1 if not i else 1_000_000,
-            input=n,
-            output=len(ids),
-            completed=batch,
-            length_stops=batch,
-            capacity_stops=0,
-            start_ns=1 + i * 1000000,
-            end_ns=1000001 + i * 1000000,
-            rejected=0,
-            failed=0,
-            cancelled=0,
-            skipped=0,
-            pool_bytes=64 if pressure else 68,
-            page_bytes=1,
-            host_capacity=0,
-            pinned_bytes=0,
-            offload_bytes=0,
-            restore_bytes=0,
-            transfer_ns=0,
-            replay_exec_ns=0,
-            ids=[ids[:] for _ in range(batch)],
-            itl_ns=[1] * (batch * (len(ids) - 1)),
-            first_ns=[1 if not i else 1000 * batch] * batch,
-            first_token_ns=[1] * batch,
-            end_to_end_ns=[3] * batch,
-            visible_gap_ns=[2],
-            prefilled=batch * n,
-            prefill_exec_ns=3,
-            decode_exec_ns=2,
-            mixed_exec_ns=0,
-            preemptions=int(pressure),
-            replay=512 * int(pressure),
-            admission_probe_rejections=int(pressure and i == 0),
-        )
+        {
+            "trial": i,
+            "batch": batch,
+            "warmup": i == 0,
+            "elapsed_ns": 1 if not i else 1_000_000,
+            "input": n,
+            "output": len(ids),
+            "completed": batch,
+            "length_stops": batch,
+            "capacity_stops": 0,
+            "start_ns": 1 + i * 1000000,
+            "end_ns": 1000001 + i * 1000000,
+            "rejected": 0,
+            "failed": 0,
+            "cancelled": 0,
+            "skipped": 0,
+            "pool_bytes": 64 if pressure else 68,
+            "page_bytes": 1,
+            "host_capacity": 0,
+            "pinned_bytes": 0,
+            "offload_bytes": 0,
+            "restore_bytes": 0,
+            "transfer_ns": 0,
+            "replay_exec_ns": 0,
+            "ids": [ids[:] for _ in range(batch)],
+            "itl_ns": [1] * (batch * (len(ids) - 1)),
+            "first_ns": [1 if not i else 1000 * batch] * batch,
+            "first_token_ns": [1] * batch,
+            "end_to_end_ns": [3] * batch,
+            "visible_gap_ns": [2],
+            "prefilled": batch * n,
+            "prefill_exec_ns": 3,
+            "decode_exec_ns": 2,
+            "mixed_exec_ns": 0,
+            "preemptions": int(pressure),
+            "replay": 512 * int(pressure),
+            "admission_probe_rejections": int(pressure and i == 0),
+        }
         for i in range(count + 1)
     ]
 
 
 def record():
-    return dict(
-        groups={k: group(k) for k in bench.TRIALS},
-        input_ids=[42],
-        load_ns=123,
-        weight_bytes=1234,
-        workspace_bytes=100,
-        captures=1,
-        capture_failures=0,
-        peak_host_kib=512,
-        tokenizer=dict(tokenizer_ready_ns=100, encoding_ns=[1, 2]),
-        prefix=[
-            [dict(skipped=s, prefilled=n - s, ids=[[4]]) for s in [0, k, 0, 0]]
+    return {
+        "groups": {k: group(k) for k in bench.TRIALS},
+        "input_ids": [42],
+        "load_ns": 123,
+        "weight_bytes": 1234,
+        "workspace_bytes": 100,
+        "captures": 1,
+        "capture_failures": 0,
+        "peak_host_kib": 512,
+        "tokenizer": {"tokenizer_ready_ns": 100, "encoding_ns": [1, 2]},
+        "prefix": [
+            [{"skipped": s, "prefilled": n - s, "ids": [[4]]} for s in [0, k, 0, 0]]
             for n, k in [(256, 240), (257, 256)]
         ],
-    )
+    }
 
 
 def pairs(ab, ba):
@@ -100,24 +100,24 @@ def trace(path, times):
 
 def http_trials():
     return [
-        dict(
-            batch=n,
-            warmup=i == 0,
-            trial=i,
-            elapsed_ns=5000,
-            requests=[
-                dict(
-                    input=1,
-                    cached=0,
-                    output=12,
-                    text_sha256=bench.EXPECTED_HASH,
-                    finish="length",
-                    times_ns=[1000, 4000],
-                    elapsed_ns=5000,
-                )
+        {
+            "batch": n,
+            "warmup": i == 0,
+            "trial": i,
+            "elapsed_ns": 5000,
+            "requests": [
+                {
+                    "input": 1,
+                    "cached": 0,
+                    "output": 12,
+                    "text_sha256": bench.EXPECTED_HASH,
+                    "finish": "length",
+                    "times_ns": [1000, 4000],
+                    "elapsed_ns": 5000,
+                }
                 for _ in range(n)
             ],
-        )
+        }
         for n in (1, 8, 32)
         for i in range(6)
     ]
@@ -167,7 +167,9 @@ class Reducer(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             plan = bench.schedule(79)
-            bench.save(root / "schedule.json", dict(plan=plan, seed=79, uuid="uuid"))
+            bench.save(
+                root / "schedule.json", {"plan": plan, "seed": 79, "uuid": "uuid"}
+            )
             trials = http_trials()
             http = {
                 "startup_ms": 15,
@@ -185,25 +187,25 @@ class Reducer(unittest.TestCase):
                     metrics["http-" + kind] = http
                     bench.save(
                         path / f"http-{kind}.json",
-                        dict(
-                            startup_ms=15,
-                            trials=trials,
-                            input_ids=[42],
-                            probe_ids=bench.EXPECTED,
-                            probe_evaluated=1,
-                        ),
+                        {
+                            "startup_ms": 15,
+                            "trials": trials,
+                            "input_ids": [42],
+                            "probe_ids": bench.EXPECTED,
+                            "probe_evaluated": 1,
+                        },
                     )
                 telemetry = {}
                 for name in metrics:
                     trace(path / (name + ".csv"), [500, 1000, 1500, 2000])
-                    telemetry[name] = dict(
-                        start_ns=1,
-                        end_ns=2_000_000_001,
-                        samples=4,
-                        median_sm_mhz=1000,
-                        peak_mib=7890,
-                        max_temp_c=50,
-                    )
+                    telemetry[name] = {
+                        "start_ns": 1,
+                        "end_ns": 2_000_000_001,
+                        "samples": 4,
+                        "median_sm_mhz": 1000,
+                        "peak_mib": 7890,
+                        "max_temp_c": 50,
+                    }
                 comparisons = {
                     a: bench.compare_pair(entry["order"], metrics, a, b)
                     for a, b in bench.COMPARISONS
@@ -290,23 +292,23 @@ class Reducer(unittest.TestCase):
             bench.checked("pressure-64-false", rows)
 
     def test_http_counts_and_event_gaps(self):
-        snapshot = dict(
-            input=42,
-            cached=0,
-            output=12,
-            text_sha256="abc",
-            finish="length",
-            times_ns=[1000, 4000],
-            elapsed_ns=5000,
-        )
+        snapshot = {
+            "input": 42,
+            "cached": 0,
+            "output": 12,
+            "text_sha256": "abc",
+            "finish": "length",
+            "times_ns": [1000, 4000],
+            "elapsed_ns": 5000,
+        }
         trials = [
-            dict(
-                batch=n,
-                warmup=i == 0,
-                trial=i,
-                elapsed_ns=1 if not i else 5000,
-                requests=[snapshot.copy() for _ in range(n)],
-            )
+            {
+                "batch": n,
+                "warmup": i == 0,
+                "trial": i,
+                "elapsed_ns": 1 if not i else 5000,
+                "requests": [snapshot.copy() for _ in range(n)],
+            }
             for n in (1, 8, 32)
             for i in range(6)
         ]
