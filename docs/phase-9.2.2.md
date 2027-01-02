@@ -16,6 +16,8 @@ The later [five-build comparison](phase-9.2.2/t4-prefill.md) selected
 prefill alone for the T4 default. The tables below describe the original
 candidate with all three changes enabled.
 
+For the later default, see the [two-model validation and 3B repeat](phase-9.2.2/validation.md).
+
 ## Main run
 
 All 96 [server invocations](phase-9.2.2/runs.zip) used the same 70 W

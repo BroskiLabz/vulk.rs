@@ -1,6 +1,5 @@
 //! Checked launches. All buffers belong to one stream and outputs are exclusive views.
 use super::*;
-use driver::CudaModule;
 #[path = "cache.rs"]
 mod cache;
 pub(crate) use cache::LayerKv;
@@ -8,62 +7,37 @@ pub(crate) use cache::LayerKv;
 mod packed;
 pub(crate) use packed::DeviceBatch;
 
-pub(super) struct Kernels {
-    qkv_store: CudaFunction,
-    qkv_store_int8: CudaFunction,
-    int8_prefill: CudaFunction,
-    int8_attention: CudaFunction,
-    int8_half_attention: CudaFunction,
-    quantize_scatter: CudaFunction,
+kernel_set! {
+    attention: "paged_gqa",
+    square: "square",
+    greedy: "greedy",
+    dequantize: "dequantize",
+    quantized_product: "quantized_product",
+    quantized_gemm: "quantized_gemm",
+    qkv_store: "qkv_store",
+    qkv_store_int8: "qkv_store_int8",
+    int8_prefill: "paged_gqa_int8_prefill",
+    int8_attention: "paged_gqa_int8",
+    int8_half_attention: "paged_gqa_int8_half",
+    quantize_scatter: "quantize_scatter_kv",
     #[cfg(test)]
-    reconstruct: CudaFunction,
-    gate_up: CudaFunction,
-    residual_norm: CudaFunction,
-    half_attention: CudaFunction,
-    tile_attention: CudaFunction,
-    wide_tile: CudaFunction,
-    wide_scan: CudaFunction,
-    partial_attention: CudaFunction,
-    merge_attention: CudaFunction,
-    embedding: CudaFunction,
-    norm: CudaFunction,
-    add: CudaFunction,
-    rotary: CudaFunction,
-    swiglu: CudaFunction,
-    cast: CudaFunction,
-    gather: CudaFunction,
-    scatter: CudaFunction,
-}
-
-impl Kernels {
-    pub(super) fn load(module: &Arc<CudaModule>) -> Result<Self, CudaError> {
-        Ok(Self {
-            qkv_store: module.load_function("qkv_store")?,
-            qkv_store_int8: module.load_function("qkv_store_int8")?,
-            int8_prefill: module.load_function("paged_gqa_int8_prefill")?,
-            int8_attention: module.load_function("paged_gqa_int8")?,
-            int8_half_attention: module.load_function("paged_gqa_int8_half")?,
-            quantize_scatter: module.load_function("quantize_scatter_kv")?,
-            #[cfg(test)]
-            reconstruct: module.load_function("reconstruct_kv")?,
-            gate_up: module.load_function("gate_up")?,
-            residual_norm: module.load_function("residual_norm")?,
-            tile_attention: module.load_function("paged_gqa_tile")?,
-            wide_tile: module.load_function("paged_gqa_tile4")?,
-            wide_scan: module.load_function("paged_gqa_parts4")?,
-            partial_attention: module.load_function("paged_gqa_parts")?,
-            merge_attention: module.load_function("paged_gqa_merge")?,
-            half_attention: module.load_function("paged_gqa_half")?,
-            embedding: module.load_function("embedding")?,
-            norm: module.load_function("rms_norm")?,
-            add: module.load_function("add_rows")?,
-            rotary: module.load_function("rotary")?,
-            swiglu: module.load_function("swiglu")?,
-            gather: module.load_function("gather_rows")?,
-            scatter: module.load_function("scatter_kv")?,
-            cast: module.load_function("cast_half")?,
-        })
-    }
+    reconstruct: "reconstruct_kv",
+    gate_up: "gate_up",
+    residual_norm: "residual_norm",
+    tile_attention: "paged_gqa_tile",
+    wide_tile: "paged_gqa_tile4",
+    wide_scan: "paged_gqa_parts4",
+    partial_attention: "paged_gqa_parts",
+    merge_attention: "paged_gqa_merge",
+    half_attention: "paged_gqa_half",
+    embedding: "embedding",
+    norm: "rms_norm",
+    add: "add_rows",
+    rotary: "rotary",
+    swiglu: "swiglu",
+    gather: "gather_rows",
+    scatter: "scatter_kv",
+    cast: "cast_half",
 }
 
 /// Validated once for a maximum number of rows. Each launch selects a contiguous row range.
@@ -241,7 +215,7 @@ impl Cuda {
             1
         };
         let kernel = match (cache, half) {
-            (LayerKv::Fp16 { .. }, false) => &self.attention,
+            (LayerKv::Fp16 { .. }, false) => &self.ops.attention,
             (LayerKv::Fp16 { .. }, true) => &self.ops.half_attention,
             (LayerKv::Int8 { .. }, false) => &self.ops.int8_attention,
             (LayerKv::Int8 { .. }, true) if rows_per_block == 4 => &self.ops.int8_prefill,

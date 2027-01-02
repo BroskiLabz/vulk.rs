@@ -8,31 +8,16 @@ const WORDS: usize = 2 * (1 + MAX_TOP);
 // token_counts packs the prompt and banned flags above the generated count.
 const _: () = assert!(KvLayout::MAX_GENERATED <= u16::MAX as usize);
 
-pub(super) struct Kernels {
-    greedy_tiles: CudaFunction,
-    greedy_finish: CudaFunction,
-    counts: CudaFunction,
-    rank: CudaFunction,
-    merge: CudaFunction,
-    sample: CudaFunction,
-    speculative: CudaFunction,
+kernel_set! {
+    greedy_tiles: "greedy_tiles",
+    greedy_finish: "greedy_finish",
+    counts: "token_counts",
+    rank: "rank_tiles",
+    merge: "merge_ranks",
+    sample: "sample_ranked",
+    speculative: "sample_speculative",
     #[cfg(test)]
-    quality: CudaFunction,
-}
-impl Kernels {
-    pub fn load(m: &Arc<driver::CudaModule>) -> Result<Self, CudaError> {
-        Ok(Self {
-            greedy_tiles: m.load_function("greedy_tiles")?,
-            greedy_finish: m.load_function("greedy_finish")?,
-            counts: m.load_function("token_counts")?,
-            rank: m.load_function("rank_tiles")?,
-            merge: m.load_function("merge_ranks")?,
-            sample: m.load_function("sample_ranked")?,
-            speculative: m.load_function("sample_speculative")?,
-            #[cfg(test)]
-            quality: m.load_function("quality_rows")?,
-        })
-    }
+    quality: "quality_rows",
 }
 
 #[cfg(test)]

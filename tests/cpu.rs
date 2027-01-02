@@ -1,6 +1,8 @@
-//! Run the portable decoder without a CUDA installation or a model download.
+//! Portable decoder tests. Only ignored cases require real model snapshots.
 #[path = "common/snapshot.rs"]
 mod fixture;
+#[path = "common/smol.rs"]
+mod smol;
 use half::bf16;
 use std::{
     error::Error,
@@ -12,7 +14,7 @@ use vulk::{
     cpu::{CpuGenerator, CpuModel},
     generation::{Finish, GenerationError},
     model::{
-        KvPrecision,
+        KvPrecision, Message,
         WeightPrecision::{Fp16, Int4, Int8},
     },
     sampling::GenerationConfig,
@@ -109,6 +111,68 @@ fn cpu_single_owner_generation() -> Result<(), Box<dyn Error>> {
 
 #[test]
 #[ignore = "requires pinned SmolLM2 model"]
+fn phase8_smol_greedy_generation() -> Result<(), Box<dyn Error>> {
+    let (dir, case) = smol::case();
+    let mut worker = CpuGenerator::load(&dir, 64, Fp16)?;
+    let result = worker.generate(
+        &[Message::User(case.prompt)],
+        12,
+        &AtomicBool::new(false),
+        |_| Ok(()),
+    )?;
+    assert_eq!(result.request.output(), case.ids);
+    assert_eq!(result.finish, Finish::Eos);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pinned SmolLM2 model"]
+fn phase8_smol_generation_reuse() -> Result<(), Box<dyn Error>> {
+    let (dir, _) = smol::case();
+    let cancel = AtomicBool::new(false);
+    let other_ids = vec![3, 1, 25, 100, 783];
+    let fresh =
+        CpuGenerator::load(&dir, 64, Fp16)?
+            .generate_ids(other_ids.clone(), 4, &cancel, |_| Ok(()))?;
+    let mut worker = CpuGenerator::load(&dir, 64, Fp16)?;
+    let mut run = |ids| worker.generate_ids(ids, 4, &cancel, |_| Ok(()));
+    let first = run(vec![1, 10, 42])?;
+    let other = run(other_ids)?;
+    assert_ne!(first.request.output(), other.request.output());
+    assert_eq!(fresh.request.output(), other.request.output());
+    assert_eq!(fresh.finish, other.finish);
+    let replay = run(vec![1, 10, 42])?;
+    assert_eq!(first.request.output(), replay.request.output());
+    assert_eq!(first.request.valid_kv(), replay.request.valid_kv());
+    assert_eq!(first.finish, replay.finish);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pinned SmolLM2 model"]
+fn phase8_smol_streaming_consistency() -> Result<(), Box<dyn Error>> {
+    let (dir, case) = smol::case();
+    let mut worker = CpuGenerator::load(&dir, 64, Fp16)?;
+    let mut text = String::new();
+    let mut chunks = 0;
+    let result = worker.generate(
+        &[Message::User(case.prompt)],
+        12,
+        &AtomicBool::new(false),
+        |part| {
+            chunks += 1;
+            text.push_str(part);
+            Ok(())
+        },
+    )?;
+    assert_eq!(result.request.output(), case.ids);
+    assert!(chunks > 1, "expected incremental output");
+    assert_eq!(text, case.text);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pinned SmolLM2 model"]
 fn phase8_portable_smol() -> Result<(), Box<dyn Error>> {
     let dir = PathBuf::from(std::env::var("VULK_MODELS")?).join("SmolLM2");
     let mut model = CpuModel::load(&dir, 16, Fp16)?;
@@ -146,7 +210,15 @@ fn check_kv_reset(size: &str, kv: KvPrecision, context: usize) -> Result<(), Box
     let relative = (error / energy).sqrt();
     println!("{size} {kv} KV relative logit L2 {relative:.7}");
     assert!(relative > 0. && relative < 0.05, "relative L2 {relative}");
-    compressed.forward(&[1, 3])?;
-    assert_eq!(compressed.forward(&ids)?, logits);
+    // A stale row can give the right answer for A on both sides of A-B-A.
+    let other = [3, 1];
+    let reused = compressed.forward(&other)?.to_vec();
+    assert!(compressed.forward(&ids)? == logits, "replay logits changed");
+    drop(compressed);
+    let mut fresh = CpuModel::load_with_kv(&dir, context, Fp16, kv)?;
+    assert!(
+        fresh.forward(&other)? == reused,
+        "stale KV in second request"
+    );
     Ok(())
 }
