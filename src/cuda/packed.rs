@@ -596,10 +596,10 @@ fn long_attention_matches_independent_rows() -> Result<(), Box<dyn std::error::E
         let width = heads * dim;
         let pages = 1024usize;
         let len = pages * BLOCK * 2 * dim;
-        let mut device = DeviceBatch::new(&gpu, layout, pages, 256, len, 4)?;
+        let mut device = DeviceBatch::new(&gpu, layout, pages, 256, len, 5)?;
         let table = s.alloc_zeros::<f16>(dim * 8193)?;
         let mut ids = s.alloc_zeros(256)?;
-        let mut tmp = s.alloc_zeros::<f16>(2 * 4 * 8 * heads * (dim + 2))?;
+        let mut tmp = s.alloc_zeros::<f16>(2 * 5 * 8 * heads * (dim + 2))?;
         let mut batch = Batch::new(8193);
         for spans in [
             &[(2048usize, 1usize), (0, 3), (253, 61), (509, 17)][..],
@@ -613,7 +613,14 @@ fn long_attention_matches_independent_rows() -> Result<(), Box<dyn std::error::E
             &[(3968, 127)],
             &[(3840, 128)],
             &[(257, 256)],
+            &[(511, 1)],
+            &[(512, 1)],
+            &[(513, 1)],
+            &[(512, 1), (1023, 1)],
+            &[(512, 1), (513, 1), (1023, 1)],
             &[(512, 1), (1023, 1), (513, 1), (2048, 1)],
+            &[(512, 1), (513, 1), (1023, 1), (2048, 1), (3968, 1)],
+            &[(2062, 1)],
             &[(3968, 1), (3983, 1), (3998, 1)],
             &[(2049, 1), (4095, 1)],
             &[(2048, 128)],
@@ -655,7 +662,11 @@ fn long_attention_matches_independent_rows() -> Result<(), Box<dyn std::error::E
                 device.plan.fast = fast;
                 device.upload(&gpu, &batch, &table, &mut ids)?;
                 assert_eq!(device.plan.tiles != 0, fast && batch.ids.len() >= 64);
-                assert_eq!(device.plan.parts != 0, fast && batch.ids.len() <= 4);
+                let expect_parts = fast
+                    && batch.ids.len() <= 4
+                    && batch.sequences == batch.ids.len()
+                    && spans.iter().all(|&(s, _)| s >= 512);
+                assert_eq!(device.plan.parts != 0, expect_parts);
                 if device.plan.parts != 0 {
                     assert!(
                         gpu.attention_into(
@@ -705,18 +716,81 @@ fn long_attention_matches_independent_rows() -> Result<(), Box<dyn std::error::E
                 expected_delta,
                 "flash launch count for {spans:?}"
             );
+            let approx = expect_flash.is_some() || (device.plan.wide && device.plan.parts != 0);
             assert!(
                 expected.iter().zip(&actual).all(|(a, b)| {
                     a.is_finite()
                         && b.is_finite()
-                        && if expect_flash.is_some() {
+                        && if approx {
                             (a.to_f32() - b.to_f32()).abs() < 0.005
                         } else {
                             a == b
                         }
                 }),
-                "attention drift for {spans:?} D={dim} flash={expect_flash:?}"
+                "attention drift for {spans:?} D={dim} flash={expect_flash:?} wide={}",
+                device.plan.wide
             );
+        }
+        if (heads, dim) == (16, 128) && gpu.decode_enabled() {
+            // Unaligned page table offset (tables + 1, 4-byte aligned only) with partial final page (2063 tokens, 1 NaN slot).
+            let end = 2062usize;
+            let count = (end + 1).div_ceil(BLOCK);
+            let map = |i: usize| ((i * 17 + 7) % pages) as u32;
+            let mut tbl = vec![0u32; count + 1];
+            for i in 0..count {
+                tbl[i + 1] = map(i);
+            }
+            let data = |n: usize, step: usize| {
+                (0..n)
+                    .map(|i| f16::from_f32(((i * step) % 967) as f32 / 321. - 1.5))
+                    .collect::<Vec<_>>()
+            };
+            let mut keys = data(len, 211);
+            let mut values = data(len, 163);
+            let tail = (map(count - 1) as usize + 1) * BLOCK;
+            let unused = (tail - (count * BLOCK - (end + 1))) * 2 * dim..tail * 2 * dim;
+            keys[unused.clone()].fill(f16::NAN);
+            values[unused].fill(f16::NAN);
+            let cache = LayerKv::Fp16 {
+                k: s.clone_htod(&keys)?,
+                v: s.clone_htod(&values)?,
+            };
+            let q = s.clone_htod(&data(width, 97))?;
+            let mut out = s.alloc_zeros::<f16>(width)?;
+            let mut tmp = s.alloc_zeros::<f16>(2 * 4 * 8 * heads * (dim + 2))?;
+            batch.clear();
+            batch.push(&[1], end, (0..count).map(map), true)?;
+            device.plan.fast = false;
+            device.upload(&gpu, &batch, &table, &mut ids)?;
+            s.memcpy_htod(&vec![f16::NAN; width], &mut out)?;
+            gpu.attention_into(
+                &device.plan,
+                0,
+                q.as_view(),
+                &cache,
+                out.as_view_mut(),
+                Some((&mut tmp, &Timeline::default())),
+            )?;
+            let expected = s.clone_dtoh(&out)?;
+            device.plan.fast = true;
+            device.upload(&gpu, &batch, &table, &mut ids)?;
+            assert!(device.plan.wide && device.plan.parts == 8);
+            s.memcpy_htod(&tbl, &mut device.plan.pages.slice_mut(..tbl.len()))?;
+            s.memcpy_htod(&[1u32, end as u32], &mut device.plan.rows.slice_mut(..2))?;
+            s.memcpy_htod(&vec![f16::NAN; width], &mut out)?;
+            gpu.attention_into(
+                &device.plan,
+                0,
+                q.as_view(),
+                &cache,
+                out.as_view_mut(),
+                Some((&mut tmp, &Timeline::default())),
+            )?;
+            let actual = s.clone_dtoh(&out)?;
+            s.synchronize()?;
+            assert!(expected.iter().zip(&actual).all(|(a, b)| {
+                a.is_finite() && b.is_finite() && (a.to_f32() - b.to_f32()).abs() < 0.005
+            }));
         }
     }
     Ok(())

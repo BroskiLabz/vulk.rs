@@ -212,10 +212,35 @@ impl Cuda {
                 let parts = plan.parts;
                 let len =
                     plan.active * plan.heads as usize * parts as usize * (plan.dim as usize + 2);
-                let mut cfg = grid(n / width, plan.heads, plan.dim);
-                cfg.grid_dim.2 = parts;
+                let cfg = if plan.wide {
+                    let Some((heads_y, parts_z, threads)) =
+                        attention::parts4_grid(plan.heads, plan.groups, plan.dim, parts)
+                    else {
+                        return Err(CudaError::Layout);
+                    };
+                    if plan.active != 1
+                        || !Arc::ptr_eq(plan.pages.stream(), &self.stream)
+                        || plan.rows.len() < 2
+                    {
+                        return Err(CudaError::Layout);
+                    }
+                    LaunchConfig {
+                        grid_dim: (1, heads_y, parts_z),
+                        block_dim: (threads, 1, 1),
+                        shared_mem_bytes: 0,
+                    }
+                } else {
+                    let mut c = grid(n / width, plan.heads, plan.dim);
+                    c.grid_dim.2 = parts;
+                    c
+                };
                 // SAFETY: the full CUDA allocation is aligned and exclusively borrowed.
                 // The first launch initializes each FP32 record before the merge reads it.
+                // For wide_scan (paged_gqa_parts4), upload validated page/row bounds and
+                // checks above enforce single-row, dim == 128, parts == 8, 2-head alignment
+                // without crossing KV heads, and matching stream/row extent; callers pass
+                // width-aligned f16 slices (8-byte aligned for uint2 loads in q/k/v), and
+                // smem is 8,320 B <= SM75 48 KiB default.
                 unsafe {
                     let mut tmp = scratch.transmute_mut::<f32>(len).ok_or(CudaError::Layout)?;
                     self.stream
