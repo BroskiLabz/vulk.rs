@@ -12,6 +12,7 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::Path,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Deserialize)]
@@ -85,6 +86,7 @@ fn header(file: &mut impl Read, length: u64) -> Result<(u64, Metadata), Error> {
 }
 
 struct Location {
+    dtype: Dtype,
     shard: usize,
     offset: u64,
     elements: usize,
@@ -93,7 +95,7 @@ struct Location {
 
 /// Holds the same file handles used for validation. Load one tensor at a time.
 pub struct Checkpoint {
-    shards: Vec<File>,
+    shards: Vec<Arc<Mutex<File>>>,
     tensors: BTreeMap<String, Location>,
     bytes: u64,
     artifact: Option<artifact::Artifact>,
@@ -102,6 +104,32 @@ pub struct Checkpoint {
 
 impl Checkpoint {
     pub fn open(dir: &Path, config: &Config) -> Result<Self, Error> {
+        if let Some(source) = config.gguf(dir)? {
+            let mut tensors = BTreeMap::new();
+            let mut bytes = 0_u64;
+            for (name, tensor) in &source.tensors {
+                let loc = Location {
+                    dtype: match tensor.kind {
+                        super::gguf::Kind::F16 => Dtype::F16,
+                        super::gguf::Kind::F32 => Dtype::F32,
+                    },
+                    shard: 0,
+                    offset: tensor.offset,
+                    elements: tensor.elements,
+                    width: *tensor.shape.last().unwrap(),
+                };
+                // Account for device FP16, including vectors stored as F32.
+                bytes += 2 * loc.elements as u64;
+                tensors.insert(name.clone(), loc);
+            }
+            return Ok(Self {
+                shards: vec![Arc::clone(&source.file)],
+                tensors,
+                bytes,
+                artifact: None,
+                balance: None,
+            });
+        }
         let index_path = dir.join("model.safetensors.index.json");
         let index = if index_path.try_exists()? {
             Some(serde_json::from_reader::<_, Index>(File::open(
@@ -143,6 +171,7 @@ impl Checkpoint {
                 }
                 let (lo, hi) = info.data_offsets;
                 let loc = Location {
+                    dtype: info.dtype,
                     shard: shards.len(),
                     offset: base + lo as u64,
                     elements: (hi - lo) / 2,
@@ -158,7 +187,7 @@ impl Checkpoint {
                     )));
                 }
             }
-            shards.push(file);
+            shards.push(Arc::new(Mutex::new(file)));
         }
         // Seven matrices, two RMS norms and optional QKV biases. The head is tied.
         if config
@@ -184,7 +213,7 @@ impl Checkpoint {
         })
     }
 
-    /// BF16 on disk and FP16 on device have the same size. Tied weights count once.
+    /// Dense FP16 bytes on device. Tied weights count once.
     pub fn weight_bytes(&self) -> u64 {
         self.bytes
     }
@@ -203,28 +232,24 @@ impl Checkpoint {
             .tensors
             .get(name)
             .ok_or_else(|| Error::Weights(format!("missing {name}")))?;
-        let file = &mut self.shards[loc.shard];
+        // GGUF config clones share one validated handle. Seek and read atomically.
+        let mut file = self.shards[loc.shard]
+            .lock()
+            .map_err(|_| Error::Config("checkpoint read lock poisoned"))?;
         file.seek(SeekFrom::Start(loc.offset))?;
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(loc.elements)
-            .map_err(|e| Error::Weights(e.to_string()))?;
-        let mut chunk = [0; 32768];
-        while values.len() < loc.elements {
-            let n = chunk.len().min((loc.elements - values.len()) * 2);
-            file.read_exact(&mut chunk[..n])?;
-            for &bytes in chunk[..n].as_chunks::<2>().0 {
-                let x = bf16::from_le_bytes(bytes).to_f32();
-                let y = f16::from_f32(x);
-                if !y.is_finite() {
-                    return Err(Error::Weights(format!(
-                        "nonfinite FP16 at {name}[{}]",
-                        values.len()
-                    )));
-                }
-                values.push(y)
+        let mut values = match loc.dtype {
+            Dtype::BF16 => read_values::<2, false>(&mut *file, name, loc.elements, |bytes| {
+                f16::from_f32(bf16::from_le_bytes(bytes).to_f32())
+            })?,
+            Dtype::F16 => {
+                read_values::<2, true>(&mut *file, name, loc.elements, f16::from_le_bytes)?
             }
-        }
+            Dtype::F32 => read_values::<4, false>(&mut *file, name, loc.elements, |bytes| {
+                f16::from_f32(f32::from_le_bytes(bytes))
+            })?,
+            _ => return Err(Error::Weights(format!("unsupported dtype for {name}"))),
+        };
+        drop(file);
         if let Some(profile) = &self.balance {
             profile.fold(name, &mut values)?;
         }
@@ -232,10 +257,65 @@ impl Checkpoint {
     }
 }
 
+fn read_values<const N: usize, const DIRECT: bool>(
+    mut file: impl Read,
+    name: &str,
+    count: usize,
+    decode: impl Fn([u8; N]) -> f16,
+) -> Result<Vec<f16>, Error> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|e| Error::Weights(e.to_string()))?;
+    let mut chunk = [0; 32768];
+    while values.len() < count {
+        let n = (chunk.len() / N).min(count - values.len()) * N;
+        file.read_exact(&mut chunk[..n]).map_err(|e| {
+            Error::Weights(format!("reading {name} at element {}: {e}", values.len()))
+        })?;
+        let words = chunk[..n].as_chunks::<N>().0;
+        // BF16 and F32 need conversion. Check the converted value in the same pass.
+        if !DIRECT {
+            for &bytes in words {
+                let value = decode(bytes);
+                if !value.is_finite() {
+                    return Err(Error::Weights(format!(
+                        "nonfinite FP16 at {name}[{}]",
+                        values.len()
+                    )));
+                }
+                values.push(value);
+            }
+            continue;
+        }
+        let start = values.len();
+        values.extend(words.iter().copied().map(&decode));
+        // Reduce the magnitude bits in one pass. Find the offending index only
+        // on error. Both infinity and NaNs have an all-ones FP16 exponent.
+        let block = &values[start..];
+        if block.iter().map(|x| x.to_bits() & 0x7fff).max() >= Some(0x7c00) {
+            let i = block.iter().position(|x| !x.is_finite()).unwrap();
+            return Err(Error::Weights(format!(
+                "nonfinite FP16 at {name}[{}]",
+                start + i
+            )));
+        }
+    }
+    Ok(values)
+}
+
 fn valid_shape(config: &Config, name: &str, shape: &[usize]) -> bool {
-    let p = &config.0;
+    valid_tensor_shape(&config.0, config.attention_bias(), name, shape)
+}
+
+pub(super) fn valid_tensor_shape(
+    p: &super::Parameters,
+    attention_bias: bool,
+    name: &str,
+    shape: &[usize],
+) -> bool {
     let h = p.hidden_size;
-    let kv = config.head_dim() * p.num_key_value_heads;
+    let kv = h / p.num_attention_heads * p.num_key_value_heads;
     let m = p.intermediate_size;
     match name {
         "model.embed_tokens.weight" => return shape == [p.vocab_size, h],
@@ -256,10 +336,8 @@ fn valid_shape(config: &Config, name: &str, shape: &[usize]) -> bool {
     }
     match key {
         "input_layernorm.weight" | "post_attention_layernorm.weight" => shape == [h],
-        "self_attn.q_proj.bias" => config.attention_bias() && shape == [h],
-        "self_attn.k_proj.bias" | "self_attn.v_proj.bias" => {
-            config.attention_bias() && shape == [kv]
-        }
+        "self_attn.q_proj.bias" => attention_bias && shape == [h],
+        "self_attn.k_proj.bias" | "self_attn.v_proj.bias" => attention_bias && shape == [kv],
         "self_attn.q_proj.weight" | "self_attn.o_proj.weight" => shape == [h, h],
         "self_attn.k_proj.weight" | "self_attn.v_proj.weight" => shape == [kv, h],
         "mlp.gate_proj.weight" | "mlp.up_proj.weight" => shape == [m, h],
@@ -271,6 +349,23 @@ fn valid_shape(config: &Config, name: &str, shape: &[usize]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_blocks_preserve_finite_bits_and_report_first_invalid_index() {
+        let bits: Vec<_> = (0..=u16::MAX)
+            .filter(|&x| f16::from_bits(x).is_finite())
+            .collect();
+        let mut bytes: Vec<_> = bits.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let read = |b: &[u8]| read_values::<2, true>(b, "gguf", bits.len(), f16::from_le_bytes);
+        let got = read(&bytes).unwrap();
+        assert!(got.iter().map(|x| x.to_bits()).eq(bits.iter().copied()));
+        for (i, word) in [(16385, 0xfc00_u16), (16384, 0x7c01), (16383, 0xfe00)] {
+            bytes[2 * i..2 * i + 2].copy_from_slice(&word.to_le_bytes());
+            let expected = format!("nonfinite FP16 at gguf[{i}]");
+            assert!(matches!(read(&bytes), Err(Error::Weights(e)) if e == expected));
+        }
+    }
+
     #[test]
     fn reject_bad_headers() {
         let tensor = r#"{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}"#;

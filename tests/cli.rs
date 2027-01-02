@@ -34,6 +34,31 @@ fn help_without_a_device() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[test]
+fn invalid_gguf_fails_before_device_initialization() -> Result<(), Box<dyn Error>> {
+    let path = std::env::temp_dir().join(format!("vulk-cli-{}.gguf", std::process::id()));
+    std::fs::write(&path, b"GGUF\x02\0\0\0")?;
+    let check = |program: &str, args: &[&str]| -> Result<(), Box<dyn Error>> {
+        let output = Command::new(program)
+            .arg("--model")
+            .arg(&path)
+            .args(args)
+            .env_remove("VULK_API_KEY")
+            .output()?;
+        let error = String::from_utf8(output.stderr)?;
+        assert!(!output.status.success());
+        assert!(error.contains("expected little-endian GGUF v3"), "{error}");
+        Ok(())
+    };
+    check(env!("CARGO_BIN_EXE_vulk"), &["--backend", "cpu"])?;
+    #[cfg(feature = "cuda")]
+    check(env!("CARGO_BIN_EXE_vulk"), &["--backend", "cuda"])?;
+    #[cfg(feature = "server")]
+    check(env!("CARGO_BIN_EXE_vulk-server"), &["--port", "0"])?;
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires T4 and pinned 0.5B model"]

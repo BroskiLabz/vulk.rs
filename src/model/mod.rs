@@ -1,9 +1,18 @@
 //! Dense Qwen2.5 and SmolLM2 decoders with tied embeddings.
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::Arc};
 use thiserror::Error;
 use tokenizers::{DecodeOptions, EncodeOptions};
+
+fn hex(digest: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(text, "{byte:02x}").expect("formatting into String");
+    }
+    text
+}
 
 #[derive(Debug, Error)]
 pub enum ModelError {
@@ -57,15 +66,31 @@ pub enum ModelFamily {
 }
 
 #[derive(Debug, Clone)]
-pub struct Config(Parameters, ModelFamily, [u8; 32]);
+pub struct Config(Parameters, ModelFamily, Origin);
+
+#[derive(Debug, Clone)]
+enum Origin {
+    Directory([u8; 32]),
+    Gguf(Arc<gguf::Source>),
+}
 
 impl Config {
     pub fn load(dir: &Path) -> Result<Self, ModelError> {
+        if !fs::metadata(dir)?.is_dir() {
+            return gguf::open(dir);
+        }
         Self::parse(&fs::read(dir.join("config.json"))?)
     }
 
     pub fn parse(json: &[u8]) -> Result<Self, ModelError> {
         let p: Parameters = serde_json::from_slice(json)?;
+        if p.torch_dtype != "bfloat16" {
+            return Err(ModelError::Config("directory checkpoints require bfloat16"));
+        }
+        Self::validate(p, Origin::Directory(Sha256::digest(json).into()))
+    }
+
+    fn validate(p: Parameters, origin: Origin) -> Result<Self, ModelError> {
         // The Llama architecture label alone does not determine the chat template
         // or even the projection layout. Accept the tested SmolLM2-135M profile.
         let family = match p.model_type.as_str() {
@@ -90,7 +115,6 @@ impl Config {
             _ => return Err(ModelError::Config("architecture or attention layout")),
         };
         if p.hidden_act != "silu"
-            || p.torch_dtype != "bfloat16"
             || !p.tie_word_embeddings
             || p.mlp_bias
             || p.rope_interleaved
@@ -132,8 +156,46 @@ impl Config {
                 "dimensions, special token IDs, epsilon or RoPE",
             ));
         }
-        // Bind sidecars to the exact configuration parsed, even if the file changes later.
-        Ok(Self(p, family, Sha256::digest(json).into()))
+        Ok(Self(p, family, origin))
+    }
+
+    pub(crate) fn is_gguf(&self) -> bool {
+        matches!(self.2, Origin::Gguf(_))
+    }
+
+    pub(crate) fn gguf_stops(&self) -> Option<[u32; 2]> {
+        // These Instruct profiles also stop on endoftext, stored as the BOS ID.
+        self.is_gguf()
+            .then_some([self.0.eos_token_id, self.0.bos_token_id])
+    }
+
+    fn directory_hash(&self) -> Result<&[u8; 32], ModelError> {
+        match &self.2 {
+            Origin::Directory(hash) => Ok(hash),
+            Origin::Gguf(_) => Err(ModelError::Config("GGUF does not support sidecars")),
+        }
+    }
+
+    fn gguf(&self, path: &Path) -> Result<Option<&gguf::Source>, ModelError> {
+        match &self.2 {
+            Origin::Directory(_) => Ok(None),
+            Origin::Gguf(source) if source.path == path => Ok(Some(source)),
+            Origin::Gguf(_) => Err(ModelError::Config("GGUF source path changed")),
+        }
+    }
+
+    pub(crate) fn check_storage(
+        &self,
+        precision: WeightPrecision,
+        kv: KvPrecision,
+    ) -> Result<(), ModelError> {
+        if self.is_gguf() && precision != WeightPrecision::Fp16 {
+            return Err(ModelError::Config("GGUF requires --weight-precision fp16"));
+        }
+        if self.is_gguf() && kv != KvPrecision::Fp16 {
+            return Err(ModelError::Config("GGUF requires --kv-precision fp16"));
+        }
+        Ok(())
     }
 
     pub fn family(&self) -> ModelFamily {
@@ -182,16 +244,19 @@ impl Config {
     }
 }
 
-pub struct Tokenizer(tokenizers::Tokenizer, ModelFamily);
+pub struct Tokenizer(Arc<tokenizers::Tokenizer>, ModelFamily);
 
 impl Tokenizer {
     #[cfg(all(test, feature = "cuda"))]
     pub(crate) fn test_bpe() -> Self {
-        Self(tokenizers::from_str(r#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2},"merges":[]},"decoder":{"type":"ByteLevel"}}"#).unwrap(), ModelFamily::Qwen2)
+        Self(tokenizers::from_str(r#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2},"merges":[]},"decoder":{"type":"ByteLevel"}}"#).unwrap().into(), ModelFamily::Qwen2)
     }
 
     pub fn load(dir: &Path, config: &Config) -> Result<Self, ModelError> {
-        let tokenizer = tokenizers::from_file(dir.join("tokenizer.json"))?;
+        let tokenizer = match config.gguf(dir)? {
+            Some(source) => Arc::clone(&source.tokenizer),
+            None => Arc::new(tokenizers::from_file(dir.join("tokenizer.json"))?),
+        };
         let bos = match config.family() {
             ModelFamily::Qwen2 => "<|endoftext|>",
             ModelFamily::SmolLm2 => "<|im_start|>",
@@ -227,6 +292,7 @@ impl Tokenizer {
 
 pub(crate) mod angles;
 mod chat;
+mod gguf;
 pub use chat::{Message, render_chat};
 pub(crate) mod cache;
 pub use cache::{KvFootprint, KvLayout, KvPrecision};

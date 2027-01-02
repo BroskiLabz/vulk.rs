@@ -14,7 +14,7 @@ use vulk::{
     model::{KvLayout, KvPrecision, Message, WeightPrecision},
 };
 
-const USAGE: &str = "vulk --model DIR [--prompt TEXT] [--max-new-tokens N] [--context N]\n\
+const USAGE: &str = "vulk --model DIR|FILE.gguf [--prompt TEXT] [--max-new-tokens N] [--context N]\n\
     [--backend cpu|cuda] [--kv-precision fp16|int8|int8-balanced] [--weight-precision fp16|int8|int4|packed-int8|packed-int4|mixed-int4-int8] [--quant-group-size 32|64|128]\n\
 Without --prompt, read one user turn per line. Use /reset to clear history or /quit to exit.\n\
 Defaults: 128 new tokens, 4096 total positions, fp16, cuda if compiled and cpu otherwise.";
@@ -123,14 +123,14 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         #[cfg(feature = "cuda")]
         Backend::Cuda => {
-            let gpu = vulk::cuda::Cuda::new(0)?;
-            let mut worker = vulk::generation::Generator::load_with_kv(
-                &gpu,
+            let plan = vulk::generation::GeneratorPlan::new(
                 &opts.model,
                 opts.context,
                 opts.precision,
                 opts.kv_precision,
             )?;
+            let gpu = vulk::cuda::Cuda::new(0)?;
+            let mut worker = plan.load(&gpu)?;
             chat(opts.prompt, |messages, emit| {
                 worker.generate(messages, opts.limit, &cancel, emit)
             })

@@ -76,6 +76,7 @@ pub struct PlacementPlan {
 pub(crate) struct ReplicaPlan {
     devices: Vec<usize>,
     dir: PathBuf,
+    config: Config,
     cfg: EngineConfig,
     options: ExecutionOptions,
     spec: SpeculationConfig,
@@ -125,6 +126,7 @@ impl PlacementPlan {
         cfg.check()?;
         options.check(&spec)?;
         let config = Config::load(dir)?;
+        spec.check_target(&config, options, placement.devices.len() == 1)?;
         let minimum = cfg.pages.unwrap_or(cfg.context.div_ceil(BLOCK) as u32);
         let capacities = (cfg.max_active, spec.scores(cfg));
         let target = Qwen2::required(dir, &config, cfg.context, capacities, minimum, options)?;
@@ -140,6 +142,7 @@ impl PlacementPlan {
         let replica = |devices, pipeline| ReplicaPlan {
             devices,
             dir: dir.to_owned(),
+            config: config.clone(),
             cfg,
             options,
             spec: spec.clone(),
@@ -304,8 +307,15 @@ impl ReplicaPlan {
         } else {
             None
         };
-        let mut engine =
-            Engine::load_inner(&gpu, &self.dir, self.cfg, self.options, self.spec, pipeline)?;
+        let mut engine = Engine::load_inner(
+            &gpu,
+            &self.dir,
+            self.config,
+            self.cfg,
+            self.options,
+            self.spec,
+            pipeline,
+        )?;
         ready(engine.client())?;
         engine.run()
     }

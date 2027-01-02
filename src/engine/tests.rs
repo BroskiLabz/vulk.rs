@@ -18,6 +18,90 @@ fn tick(s: &mut Scheduler) -> bool {
 }
 
 #[test]
+fn trial_samples_exclude_warmup_after_ring_wrap() {
+    let mut times = Timings::default();
+    for _ in 0..1023 {
+        times.record(Duration::from_millis(10));
+    }
+    let before = times.clone();
+    assert!(times.new_samples(&before).is_empty());
+    for nanos in 1..=3 {
+        times.record(Duration::from_nanos(nanos));
+    }
+    assert_eq!(times.since_ns(&before, 3), [1, 2, 3]);
+    assert_eq!(times.percentile(95), Some(Duration::from_millis(10)));
+}
+
+#[test]
+#[should_panic]
+fn trial_samples_reject_stale_values() {
+    let mut times = Timings::default();
+    times.record(Duration::from_millis(10));
+    let before = times.clone();
+    times.record(Duration::from_nanos(5));
+    times.since_ns(&before, 2);
+}
+
+#[test]
+fn trial_samples_preserve_pressure_and_reuse_accounting() {
+    let config = EngineConfig {
+        context: 1088,
+        max_active: 2,
+        ..Default::default()
+    };
+    for pages in [64, 68] {
+        let (mut s, c) = replica(config, pages);
+        if pages == 64 {
+            assert!(matches!(
+                c.submit_ids(vec![0; 1024], 1),
+                Err(GenerationError::Budget { capacity: 1024, .. })
+            ));
+        }
+        for _ in 0..2 {
+            let b = s.metrics();
+            let requests = [0, 1].map(|id| c.submit_ids(vec![id; 512], 12).unwrap());
+            while tick(&mut s) {}
+            for stream in requests {
+                let got = stream.result.try_recv().unwrap().unwrap();
+                assert_eq!(got.finish, Finish::Length);
+                assert_eq!(got.request.output(), [1; 12]);
+            }
+            let m = s.metrics();
+            let pressure = u64::from(pages == 64);
+            assert_eq!(m.preemptions - b.preemptions, pressure);
+            assert_eq!(m.replayed_positions - b.replayed_positions, pressure * 512);
+            assert_eq!(m.prefilled - b.prefilled, 1024);
+            assert_eq!(m.itl.new_samples(&b.itl).len(), 22);
+            let first_tokens = m.probe.first_token.new_samples(&b.probe.first_token);
+            assert_eq!(first_tokens.len(), 2);
+            assert_eq!(m.pages.live + m.pages.reserved, 0);
+        }
+        for n in [256, 257] {
+            let key = n as u64 * 2;
+            for (scope, skipped) in [
+                (Some(key), 0),
+                (Some(key), (n - 1) / 16 * 16),
+                (Some(key + 1), 0),
+                (None, 0),
+            ] {
+                let b = s.metrics();
+                let cfg = GenerationConfig {
+                    max_new_tokens: 4,
+                    ..Default::default()
+                };
+                let request = c.submit_ids_with(vec![0; n], cfg, scope).unwrap();
+                while tick(&mut s) {}
+                let got = request.result.try_recv().unwrap().unwrap();
+                assert_eq!(got.finish, Finish::Length);
+                let m = s.metrics();
+                assert_eq!(m.reused_positions - b.reused_positions, skipped as u64);
+                assert_eq!(m.prefilled - b.prefilled, (n - skipped) as u64);
+            }
+        }
+    }
+}
+
+#[test]
 fn staggered_mixed_batch_and_independent_cancellation() {
     let (mut s, c) = replica(
         EngineConfig {

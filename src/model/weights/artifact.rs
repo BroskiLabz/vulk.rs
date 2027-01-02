@@ -2,7 +2,7 @@
 //! normalization weights. The BF16 checkpoint remains the source of all other tensors.
 use super::*;
 use crate::model::{
-    KvPrecision, WeightPrecision,
+    KvPrecision, WeightPrecision, hex,
     quantization::{PackedWeight, WeightLayout},
 };
 use sha2::{Digest, Sha256};
@@ -27,15 +27,6 @@ const PINNED: [(&str, &str, &str); 3] = [
 ];
 const QWEN_CALIBRATION: &str = "5dd0ae470d78043b67bd3ff7aa03b53861c0a2dc755a7b17e0faed9da0a21011";
 
-fn hex(digest: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut text = String::with_capacity(64);
-    for byte in digest {
-        write!(text, "{byte:02x}").expect("formatting into String");
-    }
-    text
-}
-
 fn validate_identity(
     meta: &std::collections::HashMap<String, String>,
     precision: WeightPrecision,
@@ -55,7 +46,7 @@ fn validate_identity(
     };
     if meta.len() != 7
         || field("format") != "vulk-v1"
-        || !PINNED.contains(&(source, field("revision"), &hex(&config.2)))
+        || !PINNED.contains(&(source, field("revision"), &hex(config.directory_hash()?)))
         || field("source_sha256") != source
         || !layout_matches
         || field("group") != precision.group_size().to_string()
@@ -206,7 +197,7 @@ impl Profile {
         };
         if self.format != "vulk-kv-v1"
             || self.source_sha256 != source
-            || !PINNED.contains(&(source, &self.revision, &hex(&config.2)))
+            || !PINNED.contains(&(source, &self.revision, &hex(config.directory_hash()?)))
             || self.calibration_sha256 != calibration
             || self.exponents.len() != config.layers() * heads * pairs
             || self.exponents.iter().any(|e| !(-6..=6).contains(e))
@@ -272,6 +263,9 @@ impl Checkpoint {
         let mut hasher = Sha256::new();
         let mut chunk = vec![0; 1024 * 1024];
         for shard in &mut self.shards {
+            let mut shard = shard
+                .lock()
+                .map_err(|_| Error::Config("checkpoint read lock poisoned"))?;
             shard.rewind()?;
             loop {
                 let n = shard.read(&mut chunk)?;
@@ -290,6 +284,7 @@ impl Checkpoint {
         precision: WeightPrecision,
         kv: KvPrecision,
     ) -> Result<Self, Error> {
+        config.check_storage(precision, kv)?;
         kv.check_weights(precision)?;
         let mut original = Self::open(dir, config)?;
         if kv == KvPrecision::Int8Balanced {
@@ -402,6 +397,7 @@ mod tests {
         let mut data = vec![(norm.to_owned(), TensorView::new(Dtype::F16, vec![1], &one)?)];
         let mut tensors = BTreeMap::new();
         let loc = |width| Location {
+            dtype: Dtype::BF16,
             shard: 0,
             offset: 0,
             width,

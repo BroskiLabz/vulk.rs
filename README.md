@@ -15,8 +15,9 @@ Python is used for independent validation and optional offline calibration.
 
 ## Run the HTTP server
 
-Build the server with the pinned toolchain. Use one of the checkpoint directories
-from the [T4 setup](#reproduce-the-checks-on-a-t4). When using system CUDA 12.8
+Build the server with the pinned toolchain. Use a checkpoint directory from
+the [T4 setup](#reproduce-the-checks-on-a-t4) or a
+[single Qwen2.5 F16 GGUF file](docs/gguf.md). When using system CUDA 12.8
 libraries, run the binary directly. In the pinned Kaggle environment use
 
 ```sh
@@ -27,7 +28,7 @@ bash tools/reference/cuda12.sh target/release/vulk-server \
 ```
 
 The server logs readiness after loading the model. The default model name is
-the checkpoint directory's last component. To stream a chat response, run
+the last component of the model path. To stream a chat response, run
 
 ```sh
 curl -N http://127.0.0.1:8000/v1/chat/completions \
@@ -177,8 +178,9 @@ speculation and multi-GPU execution require CUDA.
 * [Config](src/model/mod.rs) selects Qwen2 or the supported, bias-free
   SmolLM2 Llama profile. Use `Tokenizer::render_chat` for that checkpoint's
   default system message. The standalone `render_chat` retains Qwen defaults.
-  Both use tied embeddings and checked BF16 safetensors. Other Llama variants,
-  third-party packed formats and custom chat templates are unsupported.
+  Both directory formats use tied embeddings and checked BF16 safetensors.
+  The GGUF reader accepts Qwen2.5 Instruct 0.5B and 3B with FP16 execution.
+  Other Llama variants, quantized GGUF and custom chat templates are unsupported.
 * [CPU](src/cpu.rs) exposes `CpuModel::forward`. [CpuGenerator](src/generation.rs)
   exposes the same streaming and cancellation semantics as `Generator`, plus
   `generate_with` for seeded sampling, scores and stop strings. CUDA callers can

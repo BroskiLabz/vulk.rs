@@ -41,8 +41,29 @@ impl SpeculationConfig {
         }
     }
     pub fn check(&self) -> Result<(), ModelError> {
+        if self.model().is_some_and(Path::is_file) {
+            return Err(ModelError::Config("--draft-model requires a directory"));
+        }
         if !matches!(self, Self::Off) && !matches!(self.width(), 1 | 2 | 4 | 8) {
             return Err(ModelError::Config("draft width must be 1, 2, 4 or 8"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_target(
+        &self,
+        config: &Config,
+        options: ExecutionOptions,
+        single_device: bool,
+    ) -> Result<(), ModelError> {
+        config.check_storage(options.precision, options.kv_precision)?;
+        if config.is_gguf() {
+            if !single_device {
+                return Err(ModelError::Config("GGUF requires a single --device"));
+            }
+            if !matches!(self, Self::Off) {
+                return Err(ModelError::Config("GGUF requires --speculation off"));
+            }
         }
         Ok(())
     }

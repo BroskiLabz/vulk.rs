@@ -16,7 +16,9 @@ tests=(cargo test --locked --release --all-features)
 # A substring filter on dual_ also matches residual_support.
 dual=(--skip dual_return_failure --skip dual_trans --skip dual_deployment --skip dual_speculative
       --skip dual_page_pressure --skip dual_rejection --skip dual_soak --skip dual_throughput)
-"${tests[@]}" --lib --tests -- --include-ignored --skip phase8_ --skip phase81_ --skip phase9_ --skip quantized_projection_profile "${dual[@]}" --skip replay_latency --skip execution_latency --skip batching_latency --skip serving_soak --skip sampling_latency --skip speculation_latency --skip speculation_soak --test-threads=1 --nocapture
+# The separate GGUF parity suite also requires the two converted files.
+gguf=(--skip model::gguf::parity::)
+"${tests[@]}" --lib --tests -- --include-ignored "${gguf[@]}" --skip phase8_ --skip phase81_ --skip phase9_ --skip quantized_projection_profile "${dual[@]}" --skip replay_latency --skip execution_latency --skip batching_latency --skip serving_soak --skip sampling_latency --skip speculation_latency --skip speculation_soak --test-threads=1 --nocapture
 cargo build --locked --release --all-features --bin vulk-server
 if [[ ${VULK_BENCH:-0} == 1 ]]; then
     VULK_EXECUTION=direct VULK_HTTP_SOAK_SECONDS=0 python tools/reference/serving.py
@@ -62,6 +64,6 @@ if [[ ${VULK_SANITIZE:-0} == 1 ]]; then
         fi
         echo "Testing $tool"
         CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="compute-sanitizer $opts" \
-            "${tests[@]}" --lib --test cuda --test checkpoint -- --include-ignored "${skip[@]}" --test-threads=1
+            "${tests[@]}" --lib --test cuda --test checkpoint -- --include-ignored "${gguf[@]}" "${skip[@]}" --test-threads=1
     done
 fi
