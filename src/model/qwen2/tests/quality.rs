@@ -338,16 +338,24 @@ fn runtime_quality(
                     assert!(fp.packed(&batch)?.is_none());
                     let before = gpu.direct_tiles();
                     let flash_before = gpu.direct_flash();
+                    let (mlp_before, mlp_fallback_before) = gpu.direct_mlp();
                     assert!(candidate.packed(&batch)?.is_none());
                     if matches!(check, QualityCheck::Window(3968)) {
                         // Only successful direct launches from this cold prefix count.
                         let after = gpu.direct_tiles();
                         let after_flash = gpu.direct_flash();
+                        let (mlp_after, mlp_fallback_after) = gpu.direct_mlp();
                         let flash_launches = [
                             after_flash[0] - flash_before[0],
                             after_flash[1] - flash_before[1],
                         ];
                         let launches = [after[0] - before[0], after[1] - before[1]];
+                        let mlp_launches =
+                            [mlp_after[0] - mlp_before[0], mlp_after[1] - mlp_before[1]];
+                        let mlp_fallback_delta = [
+                            mlp_fallback_after[0] - mlp_fallback_before[0],
+                            mlp_fallback_after[1] - mlp_fallback_before[1],
+                        ];
                         let layers = candidate.layers();
                         let flash_mode = if size == "3B" && start >= 256 {
                             gpu.flash_mode()
@@ -355,21 +363,35 @@ fn runtime_quality(
                             None
                         };
                         let wide = size == "3B" && start >= 2048 && gpu.prefill_enabled();
+                        let chunk2 = start == 128 && chunk.len() == 128 && gpu.chunk2_enabled();
                         let (expected, expected_flash) = match flash_mode {
                             Some(crate::cuda::Flash::Group4) => ([0, 0], [0, layers]),
                             Some(crate::cuda::Flash::Single) => ([0, 0], [layers, 0]),
+                            None if chunk2 => ([layers, 0], [0, 0]),
                             None if start < 256 => ([0, 0], [0, 0]),
                             None if wide => ([0, layers], [0, 0]),
                             None => ([layers, 0], [0, 0]),
                         };
                         assert_eq!(launches, expected, "{size} chunk {start}");
                         assert_eq!(flash_launches, expected_flash, "{size} chunk {start}");
-                        if matches!(start, 1920 | 2048 | 3840) {
+                        if start == 128 {
+                            assert_eq!(
+                                mlp_launches,
+                                [0, 0],
+                                "chunk 2 must not change MLP projection dispatch"
+                            );
+                            assert_eq!(
+                                mlp_fallback_delta,
+                                [0, 0],
+                                "chunk 2 must not trigger MLP fallback"
+                            );
+                        }
+                        if matches!(start, 128 | 1920 | 2048 | 3840) {
                             observed.push(start);
                         }
-                        if matches!(start, 256 | 1920 | 2048 | 3840) {
+                        if matches!(start, 128 | 256 | 1920 | 2048 | 3840) {
                             println!(
-                                "direct_tiles model={size} prompt=3968 start={start} regular={} wide={} flash={} flash4={}",
+                                "direct_tiles model={size} prompt=3968 start={start} regular={} wide={} flash={} flash4={} mlp_accepted={mlp_launches:?} mlp_fallback={mlp_fallback_delta:?}",
                                 launches[0], launches[1], flash_launches[0], flash_launches[1]
                             );
                         }
@@ -400,7 +422,7 @@ fn runtime_quality(
                 start = end;
             }
             if matches!(check, QualityCheck::Window(3968)) {
-                assert_eq!(observed, [1920, 2048, 3840]);
+                assert_eq!(observed, [128, 1920, 2048, 3840]);
             }
         }
         assert_eq!(

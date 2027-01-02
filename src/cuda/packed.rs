@@ -57,6 +57,7 @@ impl DeviceBatch {
                 prefill: false,
                 fast: false,
                 tiles: 0,
+                mlp_tiles: false,
                 parts: 0,
                 split: false,
                 cache,
@@ -114,11 +115,16 @@ impl DeviceBatch {
         p.split = b.split_attention();
         let mut packed = [0; 3 * 256];
         p.parts = if p.fast { attention::partitions(b) } else { 0 };
+        let rows_pairs = b.rows.as_chunks::<2>().0;
+        let has_256 = attention::has_pos_256(rows_pairs);
         p.tiles = if p.fast {
-            attention::tiles(b.rows.as_chunks::<2>().0, &mut packed[2 * n..])
+            attention::tiles(rows_pairs, &mut packed[2 * n..], gpu.experiment.chunk2)
         } else {
             0
         };
+        // Hold Qwen MLP projection selection constant at the original >=256 boundary
+        // so enabling chunk2 isolates attention dispatch from GEMM overrides.
+        p.mlp_tiles = p.tiles != 0 && has_256;
         p.flash = if p.fast {
             attention::flash(gpu.experiment, (p.heads, p.groups, p.dim), b, p.tiles)
         } else {
@@ -603,6 +609,16 @@ fn long_attention_matches_independent_rows() -> Result<(), Box<dyn std::error::E
         let mut batch = Batch::new(8193);
         for spans in [
             &[(2048usize, 1usize), (0, 3), (253, 61), (509, 17)][..],
+            &[(0, 127)],
+            &[(0, 128)],
+            &[(128, 1)],
+            &[(128, 63)],
+            &[(128, 64)],
+            &[(128, 127)],
+            &[(128, 128)],
+            &[(128, 127), (10, 1)],
+            &[(128, 127), (256, 1)],
+            &[(128, 128), (10, 1)],
             &[(256, 63)],
             &[(256, 64)],
             &[(255, 65)],
@@ -661,7 +677,18 @@ fn long_attention_matches_independent_rows() -> Result<(), Box<dyn std::error::E
                 s.memcpy_htod(&vec![f16::NAN; n], &mut out)?;
                 device.plan.fast = fast;
                 device.upload(&gpu, &batch, &table, &mut ids)?;
-                assert_eq!(device.plan.tiles != 0, fast && batch.ids.len() >= 64);
+                let rows_pairs = batch.rows.as_chunks::<2>().0;
+                let has_256 = attention::has_pos_256(rows_pairs);
+                let expect_tiles = fast
+                    && batch.ids.len() >= 64
+                    && (has_256
+                        || (gpu.chunk2_enabled() && attention::is_second_chunk(rows_pairs)));
+                assert_eq!(device.plan.tiles != 0, expect_tiles, "{spans:?}");
+                assert_eq!(
+                    device.plan.mlp_tiles,
+                    expect_tiles && has_256,
+                    "mlp_tiles must stay pinned to >=256 for {spans:?}"
+                );
                 let expect_parts = fast
                     && batch.ids.len() <= 4
                     && batch.sequences == batch.ids.len()
@@ -696,12 +723,15 @@ fn long_attention_matches_independent_rows() -> Result<(), Box<dyn std::error::E
             let before_flash = gpu.direct_flash();
             let actual = run(true)?;
             let after_flash = gpu.direct_flash();
-            let expect_flash =
-                if (heads, dim) == (16, 128) && spans.len() == 1 && device.plan.tiles != 0 {
-                    gpu.flash_mode()
-                } else {
-                    None
-                };
+            let expect_flash = if (heads, dim) == (16, 128)
+                && spans.len() == 1
+                && device.plan.tiles != 0
+                && attention::has_pos_256(batch.rows.as_chunks::<2>().0)
+            {
+                gpu.flash_mode()
+            } else {
+                None
+            };
             assert_eq!(device.plan.flash, expect_flash, "flash flag for {spans:?}");
             let expected_delta = match expect_flash {
                 None => [0, 0],
