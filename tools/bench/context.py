@@ -34,7 +34,7 @@ def metrics():
     return result
 
 
-def measure(pool, engine, prompts, length, outputs):
+def measure(pool, engine, prompts, length, outputs, *, offsets_ms=None):
     clients = len(prompts)
     vulk = engine == "vulk"
     cache = (
@@ -42,7 +42,7 @@ def measure(pool, engine, prompts, length, outputs):
     )
     cached = bench.metric(cache)
     before = metrics() if vulk else {}
-    seconds, rows = bench.burst(pool, prompts, outputs)
+    seconds, rows = bench.burst(pool, prompts, outputs, offsets_ms=offsets_ms)
     assert cached == bench.metric(cache)
     lengths = [length] * clients if isinstance(length, int) else length
     for r, expected in zip(rows, lengths, strict=True):
@@ -78,9 +78,8 @@ def main(args):
     if not __debug__:
         raise RuntimeError("run with assertions enabled")
     bench.nv.nvmlInit()
-    device = bench.nv.nvmlDeviceGetHandleByIndex(
-        int(os.environ.get("CUDA_VISIBLE_DEVICES", "0"))
-    )
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
+    device = bench.gpu_handle(bench.nv)
     bench.CASES = CASES
     examples, _ = bench.prepare()
     if args.mode == "mixed":
@@ -106,9 +105,13 @@ def main(args):
                 assert not bench.nv.nvmlDeviceGetComputeRunningProcesses(device)
                 print("starting", label, flush=True)
                 with (
-                    bench.server(engine, size, group, Path(label + ".log")),
+                    bench.server(engine, size, group, Path(label + ".log")) as (
+                        proc,
+                        _,
+                    ),
                     Path(label + ".jsonl").open("x") as out,
                 ):
+                    bench.check_residency(bench.nv, device, proc)
                     cmd = command(engine, size, group)
                     cases = CASES[group]
                     indices = list(range(len(cases)))
@@ -171,8 +174,11 @@ def main(args):
                                         1,
                                     ),
                                     round(
-                                        row["metrics"].get(
-                                            "device_attention_seconds", 0
+                                        sum(
+                                            row["metrics"].get(
+                                                f"device_{stage}_seconds", 0
+                                            )
+                                            for stage in ("attention", "kv_scan")
                                         )
                                         * 1000,
                                         1,

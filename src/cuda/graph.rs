@@ -215,7 +215,18 @@ fn capture_keys_require_exact_decode_shapes() {
         })
     );
     b.clear();
-    for (pos, parts) in [(511, 0), (512, 8), (2048, 8), (8192, 8)] {
+    for (pos, parts) in [
+        (511, 0),
+        (512, 8),
+        (2047, 8),
+        (2048, 8),
+        (3967, 8),
+        (3968, 8),
+        (4095, 8),
+        (4096, 8),
+        (8192, 8),
+        (16384, 8),
+    ] {
         b.push(&[1], pos, 0..=(pos / 16) as u32, true).unwrap();
         assert_eq!(Shape::decode(&b, true).unwrap().parts, parts);
         assert_eq!(Shape::decode(&b, false).unwrap().parts, 0);

@@ -706,10 +706,16 @@ impl Layer {
         step.timeline.layer(gpu, "norm")?;
         trace("norm", w.norm.slice(..n));
         let fused = matches!(self.attention, AttentionProjections::Fused { .. });
+        let tiled = gpu.experimental_mlp()
+            && t == 128
+            && w.packed.as_ref().is_some_and(|b| b.plan.tiles != 0);
         let mut project = |x: CudaView<'_, f16>,
                            weight: &LinearWeight,
                            width,
                            out: cudarc::driver::CudaViewMut<'_, f16>| {
+            if tiled && let LinearWeight::Fp16(dense) = weight {
+                return gpu.prefill_linear_into(x, dense, width, out);
+            }
             gpu.project_into(
                 x,
                 weight,
@@ -824,7 +830,7 @@ impl Layer {
                 w.q.slice(..n),
                 cache,
                 w.norm.slice_mut(..n),
-                Some(&mut w.gate),
+                Some((&mut w.gate, step.timeline)),
             )
             .map_err(check("tiled attention"))?;
         }

@@ -1,0 +1,1681 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2420" height="7554" viewBox="0 0 2420 7554" role="img" aria-labelledby="title desc" style="background:#071220">
+<title id="title">vulk.rs • Inference control-flow graph</title><desc id="desc">Start at A1. Follow the middle decision to its left or right outcome and continue at the indicated node. Find 60 decisions on startup, scheduling, CUDA, memory pressure, commit and termination.</desc>
+<defs><marker id="tip" markerWidth="4.4" markerHeight="4.4" refX="4" refY="2.2" orient="auto"><path d="M0 0L4.4 2.2 0 4.4Z" fill="#f5faff"/></marker></defs>
+<rect width="100%" height="100%" fill="#071220"/>
+<text x="42" y="58" font-family="Menlo,monospace" font-size="23" font-weight="700" text-anchor="start" fill="#54efd0" data-w="2300">VULK.RS    /    RUNTIME ARCHITECTURE</text>
+<text x="2378" y="58" font-family="Menlo,monospace" font-size="23" font-weight="700" text-anchor="end" fill="#54efd0" data-w="2300">CONTROL-FLOW GRAPH     •     60 DECISIONS</text>
+<text x="40" y="144" font-family="Arial,sans-serif" font-size="78" font-weight="700" text-anchor="start" fill="#f5faff" data-w="2300">From a request to the next token</text>
+<text x="42" y="192" font-family="Arial,sans-serif" font-size="30" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="2300">Read the overview first. Start at A1 for a new deployment, C1 for a live server, or D1 for a single scheduler step.</text>
+<a href="#A1">
+<rect x="44" y="241" width="384" height="102" rx="14" fill="#10253b" stroke="#8ac4ff" stroke-width="1.8"/>
+<text x="65" y="281" font-family="Arial,sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#8ac4ff" data-w="350">A1   Choose entry</text>
+<text x="65" y="318" font-family="Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#f5faff" data-w="350">Local loop or batched service</text>
+</a>
+<a href="#B1">
+<rect x="531" y="241" width="384" height="102" rx="14" fill="#10253b" stroke="#8ac4ff" stroke-width="1.8"/>
+<text x="552" y="281" font-family="Arial,sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#8ac4ff" data-w="350">B1   Place weights</text>
+<text x="552" y="318" font-family="Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#f5faff" data-w="350">Replica copies or a layer split</text>
+</a>
+<path d="M428 282 H526" stroke="#f5faff" stroke-width="3.3" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#C1">
+<rect x="1018" y="241" width="384" height="102" rx="14" fill="#10253b" stroke="#8ac4ff" stroke-width="1.8"/>
+<text x="1039" y="281" font-family="Arial,sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#8ac4ff" data-w="350">C1   Route a request</text>
+<text x="1039" y="318" font-family="Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#f5faff" data-w="350">Validate, rank and enqueue</text>
+</a>
+<path d="M915 282 H1013" stroke="#f5faff" stroke-width="3.3" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#D1">
+<rect x="1505" y="241" width="384" height="102" rx="14" fill="#10253b" stroke="#54efd0" stroke-width="1.8"/>
+<text x="1526" y="281" font-family="Arial,sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#54efd0" data-w="350">D1   Prepare</text>
+<text x="1526" y="318" font-family="Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#f5faff" data-w="350">Protect decodes and admit</text>
+</a>
+<path d="M1402 282 H1500" stroke="#f5faff" stroke-width="3.3" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#E1">
+<rect x="1992" y="241" width="384" height="102" rx="14" fill="#10253b" stroke="#ffcc70" stroke-width="1.8"/>
+<text x="2013" y="281" font-family="Arial,sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#ffcc70" data-w="350">E1   Recover KV</text>
+<text x="2013" y="318" font-family="Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#f5faff" data-w="350">Pause, save or recompute</text>
+</a>
+<path d="M1889 282 H1987" stroke="#f5faff" stroke-width="3.3" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<path d="M1992 316H1894" stroke="#f5faff" stroke-width="3.3" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#J6">
+<rect x="44" y="491" width="384" height="102" rx="14" fill="#10253b" stroke="#cdb7ff" stroke-width="1.8"/>
+<text x="65" y="531" font-family="Arial,sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#cdb7ff" data-w="350">J6   Return result</text>
+<text x="65" y="568" font-family="Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#f5faff" data-w="350">Stream or buffer the reply</text>
+</a>
+<a href="#I1">
+<rect x="531" y="491" width="384" height="102" rx="14" fill="#10253b" stroke="#54efd0" stroke-width="1.8"/>
+<text x="552" y="531" font-family="Arial,sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#54efd0" data-w="350">I1   Commit by job</text>
+<text x="552" y="568" font-family="Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#f5faff" data-w="350">Filter stops, trim and publish</text>
+</a>
+<path d="M531 542H433" stroke="#f5faff" stroke-width="3.3" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#H1">
+<rect x="1018" y="491" width="384" height="102" rx="14" fill="#10253b" stroke="#54efd0" stroke-width="1.8"/>
+<text x="1039" y="531" font-family="Arial,sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#54efd0" data-w="350">H1   Pick tokens</text>
+<text x="1039" y="568" font-family="Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#f5faff" data-w="350">Select IDs and synchronize</text>
+</a>
+<path d="M1018 542H920" stroke="#f5faff" stroke-width="3.3" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#G1">
+<rect x="1505" y="491" width="384" height="102" rx="14" fill="#10253b" stroke="#54efd0" stroke-width="1.8"/>
+<text x="1526" y="531" font-family="Arial,sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#54efd0" data-w="350">G1   Run layers</text>
+<text x="1526" y="568" font-family="Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#f5faff" data-w="350">Dispatch the packed forward pass</text>
+</a>
+<path d="M1505 542H1407" stroke="#f5faff" stroke-width="3.3" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#F1">
+<rect x="1992" y="491" width="384" height="102" rx="14" fill="#10253b" stroke="#54efd0" stroke-width="1.8"/>
+<text x="2013" y="531" font-family="Arial,sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#54efd0" data-w="350">F1   Pack rows</text>
+<text x="2013" y="568" font-family="Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#f5faff" data-w="350">Decode, replay, then prefill</text>
+</a>
+<path d="M1992 542H1894" stroke="#f5faff" stroke-width="3.3" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<path d="M1780 343V416H2184V486" stroke="#f5faff" stroke-width="3.3" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="1860" y="401" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="start" fill="#54efd0" data-w="2300">Active work</text>
+<path d="M723 491V416H1605V348" stroke="#f5faff" stroke-width="3.3" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="785" y="401" font-family="Arial,sans-serif" font-size="22" font-weight="700" text-anchor="start" fill="#54efd0" data-w="2300">More input or another token needed</text>
+<path d="M232 343V486" stroke="#f5faff" stroke-width="3.3" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="250" y="394" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="start" fill="#8ac4ff" data-w="2300">Local path</text>
+<text x="250" y="422" font-family="Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="2300">A2–A6</text>
+<text x="42" y="650" font-family="Menlo,monospace" font-size="21" font-weight="700" text-anchor="start" fill="#54efd0" data-w="2300">G  /  EACH TRANSFORMER LAYER</text>
+<text x="450" y="650" font-family="Arial,sans-serif" font-size="26" font-weight="600" text-anchor="start" fill="#f5faff" data-w="1920">RMSNorm → Q/K/V projections → rotary positions → write KV → causal attention → output + residual → norm → gated MLP + residual</text>
+<text x="42" y="712" font-family="Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="2300">Read each row from the center outward. Follow the destination ID. D1 is the return point after all jobs in a step resolve.</text>
+<text x="2380" y="712" font-family="Arial,sans-serif" font-size="22" font-weight="700" text-anchor="end" fill="#ff939f" data-w="2300">Fatal step error in D–I → J1</text>
+<g transform="translate(36 772)">
+<rect x="0" y="0" width="1160" height="1250" rx="24" fill="#0b1a2c" stroke="#2a425d" stroke-width="1.8"/>
+<rect x="20" y="20" width="62" height="56" rx="14" fill="#153249" stroke="#2e5368" stroke-width="1.8"/>
+<text x="51" y="59" font-family="Arial,sans-serif" font-size="33" font-weight="600" text-anchor="middle" fill="#54efd0" data-w="340">A</text>
+<text x="103" y="55" font-family="Arial,sans-serif" font-size="32" font-weight="700" text-anchor="start" fill="#f5faff" data-w="545">Entry and local inference</text>
+<text x="1138" y="55" font-family="Menlo,monospace" font-size="14.5" font-weight="500" text-anchor="end" fill="#8ac4ff" data-w="600">src/bin/vulk.rs · src/generation.rs</text>
+<text x="24" y="101" font-family="Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1112">Local calls use Run::drive. Rust clients can join an existing deployment at C4.</text>
+<g id="A1" transform="translate(0 126)">
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">A1</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Use the batched CUDA</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">engine?</text>
+<a href="#B1">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Plan a deployment</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Each replica has one owner thread.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ B1</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#A2">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Run one local request</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">The CLI selects CPU or CUDA.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ A2</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Local</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">The local generators avoid the server queue. They process one request at a time, so unrelated requests cannot share a forward pass.</text>
+</g>
+<g id="A2" transform="translate(0 313)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">A2</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Is the local backend</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">CPU?</text>
+<a href="#A3">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Load into system RAM</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">CPU weights and KV live in RAM.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ A3</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#A3">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Load onto GPU 0</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Upload weights and allocate device</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">KV.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ A3</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">CUDA</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Checkpoints are read from storage. CUDA stages weight data through host memory. During inference, weights stay resident. There is no</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">SSD tier for KV or weights.</text>
+</g>
+<g id="A3" transform="translate(0 500)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">A3</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Model and input valid?</text>
+<a href="#A4">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Prepare a request</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Validate the token budget and IDs.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ A4</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<g>
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">Return a local error</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Loading or validation failed.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">→ FAIL</text>
+</g>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">The CLI defaults to CUDA in a CUDA build and CPU otherwise. A GPU error does not trigger a CPU retry. Experimental quantization can</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">reduce memory and affect quality.</text>
+</g>
+<g id="A4" transform="translate(0 687)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">A4</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Cancelled before work?</text>
+<g>
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#cdb7ff" data-w="316">Stop the request</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Return a cancelled generation.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#cdb7ff" data-w="316">→ CANCEL</text>
+</g>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#A5">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Begin a step ticket</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Choose prompt or pending input.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ A5</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">The CPU processes one token at a time. The local CUDA generator can append prompt chunks and selects greedily. The Rust CPU API also</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">offers configurable sampling.</text>
+</g>
+<g id="A5" transform="translate(0 874)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">A5</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Execution and delivery</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">OK?</text>
+<a href="#A6">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Advance local history</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Score the final prompt row or</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">decode.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ A6</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<g>
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">Stop or report the error</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">GPU failure can end this session.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">→ FAIL</text>
+</g>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Unfinished prompt chunks build the key/value cache without a token. Check cancellation again before commit. Emit only committed,</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">stop-filtered text. Emit failure cancels the job and returns an output error.</text>
+</g>
+<g id="A6" transform="translate(0 1061)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">A6</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">End token, stop or</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">limit?</text>
+<g>
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#cdb7ff" data-w="316">Return the generation</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Include the finish reason.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#cdb7ff" data-w="316">→ DONE</text>
+</g>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#A4">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Continue the local loop</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Feed the next input into</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Run::drive.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ A4</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">The latest sampled token remains pending until the next forward pass. An end token may complete a request without producing any visible</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">text.</text>
+</g>
+</g>
+<g transform="translate(1224 772)">
+<rect x="0" y="0" width="1160" height="1250" rx="24" fill="#0b1a2c" stroke="#2a425d" stroke-width="1.8"/>
+<rect x="20" y="20" width="62" height="56" rx="14" fill="#153249" stroke="#2e5368" stroke-width="1.8"/>
+<text x="51" y="59" font-family="Arial,sans-serif" font-size="33" font-weight="600" text-anchor="middle" fill="#54efd0" data-w="340">B</text>
+<text x="103" y="55" font-family="Arial,sans-serif" font-size="32" font-weight="700" text-anchor="start" fill="#f5faff" data-w="545">CUDA startup and placement</text>
+<text x="1138" y="55" font-family="Menlo,monospace" font-size="14.5" font-weight="500" text-anchor="end" fill="#8ac4ff" data-w="600">src/distributed.rs · src/engine.rs · src/cuda/graph.rs</text>
+<text x="24" y="101" font-family="Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1112">Auto uses the devices that fit full replicas first. Explicit data mode requires two full copies.</text>
+<g id="B1" transform="translate(0 126)">
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">B1</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Configuration and</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">inputs valid?</text>
+<a href="#B2">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Inspect GPU topology</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Check device IDs, model and limits.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ B2</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<g>
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">Stop before serving</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Reject invalid placement or</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">settings.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">→ FAIL</text>
+</g>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">The server binds its listener, then plans a checkpoint. Non-loopback serving requires a bearer key. Invalid model settings, feature</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">combinations and transfer choices can stop startup.</text>
+</g>
+<g id="B2" transform="translate(0 313)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">B2</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Full replicas selected?</text>
+<a href="#B4">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Load one or two copies</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Each owner has its own KV pool.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ B4</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#B3">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Consider a layer split</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Only pipeline or two-device auto.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ B3</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Single needs one device. Data needs two. With two selected devices, auto can use just the one that fits. A second replica can raise</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">throughput for concurrent requests by duplicating weights.</text>
+</g>
+<g id="B3" transform="translate(0 500)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">B3</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Feasible two-stage</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">split?</text>
+<a href="#B4">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Use one owner and two GPUs</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Keep each layer’s KV on its device.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ B4</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<g>
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">Reject the placement</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">No permitted layout fits.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">→ FAIL</text>
+</g>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Each device must fit its layers, workspace, cache and transfer buffers. A split can fit a larger model but adds synchronization and</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">transfer time. A failed placement ends startup.</text>
+</g>
+<g id="B4" transform="translate(0 687)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">B4</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Configured draft fits?</text>
+<a href="#B5">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Load requested models</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Allocate sampler and reusable</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">buffers.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ B5</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes / off</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#B5">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Auto can omit the draft</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Required draft → FAIL.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ B5</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">When allocation estimates exceed free memory, automatic speculation may proceed without the draft. Explicit model mode fails. A</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">mismatched vocabulary, tokenizer or EOS configuration is an error in either mode.</text>
+</g>
+<g id="B5" transform="translate(0 874)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">B5</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Capture enabled and</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">eligible?</text>
+<a href="#B6">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Warm up and test replay</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Compare output against direct</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">execution.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ B6</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#C1">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Use direct launches</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Ready once every owner loads.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ C1</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">NVRTC compiles embedded CUDA kernels. Dense projections use cuBLAS. Optimized execution requests fusion, optimized attention, compact</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">sampling, graphs and overlap. Direct mode starts with these disabled.</text>
+</g>
+<g id="B6" transform="translate(0 1061)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">B6</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Startup checks pass?</text>
+<a href="#C1">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Publish the clients</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Serve after all owners are ready.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ C1</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<g>
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">Unwind the deployment</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Abort and join initialized</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">siblings.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">→ FAIL</text>
+</g>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Unsupported captures and certain memory limits skip individual graphs. A replay mismatch or another fatal loading error prevents</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">serving. Graph setup adds cold-start work to reduce repeat launch overhead.</text>
+</g>
+</g>
+<g transform="translate(36 2050)">
+<rect x="0" y="0" width="1160" height="1250" rx="24" fill="#0b1a2c" stroke="#2a425d" stroke-width="1.8"/>
+<rect x="20" y="20" width="62" height="56" rx="14" fill="#153249" stroke="#2e5368" stroke-width="1.8"/>
+<text x="51" y="59" font-family="Arial,sans-serif" font-size="33" font-weight="600" text-anchor="middle" fill="#54efd0" data-w="340">C</text>
+<text x="103" y="55" font-family="Arial,sans-serif" font-size="32" font-weight="700" text-anchor="start" fill="#f5faff" data-w="545">Intake and routing</text>
+<text x="1138" y="55" font-family="Menlo,monospace" font-size="14.5" font-weight="500" text-anchor="end" fill="#8ac4ff" data-w="600">src/server/mod.rs · src/server/api.rs · src/engine/router.rs</text>
+<text x="24" y="101" font-family="Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1112">An HTTP rejection occurs before generation. A queued request still needs cache admission at D.</text>
+<g id="C1" transform="translate(0 126)">
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">C1</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">HTTP generation</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">request?</text>
+<a href="#C2">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Check the listener and key</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Chat and plain text use separate</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">routes.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ C2</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#C4">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Submit directly</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Messages, text or legal token IDs.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ C4</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Rust</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">POST /v1/chat/completions applies the family template. POST /v1/completions accepts a plain prompt. GET /health, /ready, /metrics and</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">/v1/models bypass token generation.</text>
+</g>
+<g id="C2" transform="translate(0 313)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">C2</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Authentication and body</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">OK?</text>
+<a href="#C3">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Parse the request</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Check model and supported options.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ C3</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<g>
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">HTTP 401, 408, 413 or 400</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Key, body timeout, size or format.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">→ REJECT</text>
+</g>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">The body limit is 1 MiB and the JSON read deadline is 15 seconds. Checks short-circuit. Early rejections avoid model work.</text>
+</g>
+<g id="C3" transform="translate(0 500)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">C3</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Request and admission</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">valid?</text>
+<a href="#C4">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Tokenize on the CPU</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Run submit_text off the async</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">thread.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ C4</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<g>
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">HTTP 400, 404, 429 or 503</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Bad input, model, load or closure.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">→ REJECT</text>
+</g>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">One choice is supported. The server validates chat roles, option combinations and log probability limits. Closed workers reject</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">admission. The HTTP concurrency gate can fill before the model queue does.</text>
+</g>
+<g id="C4" transform="translate(0 687)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">C4</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">IDs, settings and</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">budget fit?</text>
+<a href="#C5">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Create request state</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Own draws, cancellation and output.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ C5</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<g>
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">Invalid request</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">HTTP 400 or a Rust error.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">→ REJECT</text>
+</g>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Prompt length plus output limit must fit min(context, 16 × pool pages). Context defaults to 4,096. A grouped client checks the largest</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">capacity first, then filters each owner.</text>
+</g>
+<g id="C5" transform="translate(0 874)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">C5</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">An eligible owner is</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">open?</text>
+<a href="#C6">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Rank eligible queues</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Adaptive, least loaded or</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">round-robin.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ C6</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<g>
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">Model unavailable</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">HTTP 503 or Closed.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">→ REJECT</text>
+</g>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Adaptive routing estimates queued work, active context and uncached prompt length. With fresh timings across candidates it compares</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">predicted delay. Prefix estimates are hints. Only the scheduler can pin pages.</text>
+</g>
+<g id="C6" transform="translate(0 1061)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">C6</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Any queue passes</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">recheck?</text>
+<a href="#D1">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Enqueue and wake owner</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Wait for cache admission.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ D1</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<g>
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">Reject before enqueue</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Full gives 429. Closed gives 503.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">→ REJECT</text>
+</g>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Defaults cap each queue at 128 waiting jobs and 65,536 prompt tokens. The router can try another candidate before ownership transfers.</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Accepted jobs stay with their assigned replica.</text>
+</g>
+</g>
+<g transform="translate(1224 2050)">
+<rect x="0" y="0" width="1160" height="1250" rx="24" fill="#0b1a2c" stroke="#2a425d" stroke-width="1.8"/>
+<rect x="20" y="20" width="62" height="56" rx="14" fill="#153249" stroke="#2e5368" stroke-width="1.8"/>
+<text x="51" y="59" font-family="Arial,sans-serif" font-size="33" font-weight="600" text-anchor="middle" fill="#54efd0" data-w="340">D</text>
+<text x="103" y="55" font-family="Arial,sans-serif" font-size="32" font-weight="700" text-anchor="start" fill="#f5faff" data-w="545">Owner loop and admission</text>
+<text x="1138" y="55" font-family="Menlo,monospace" font-size="14.5" font-weight="500" text-anchor="end" fill="#8ac4ff" data-w="600">src/engine.rs · src/engine/scheduler.rs · src/engine/offload.rs</text>
+<text x="24" y="101" font-family="Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1112">Each Engine::step starts here. Decisions apply to the whole replica unless a single job is named.</text>
+<g id="D1" transform="translate(0 126)">
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">D1</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Fatal error in this</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">step?</text>
+<a href="#J1">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">Quarantine the replica</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">This exit applies throughout D to</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">I.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">→ J1</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#D2">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Prepare the next step</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Settle transfers and retire</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">cancellations.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ D2</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">An error propagated by prepare, plan or the GPU executor stops the owner. A per-job commit error is handled separately at I. Cancelled</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">jobs release pins only at a safe boundary.</text>
+</g>
+<g id="D2" transform="translate(0 313)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">D2</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Room for each next</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">decode?</text>
+<a href="#D3">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Protect current progress</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Reserve imminent page crossings.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ D3</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#E1">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">Relieve memory pressure</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Prefer existing decodes over</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">arrivals.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">→ E1</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">A partially filled 16-position page can absorb another input. Crossing the boundary needs capacity. Reservations count against the pool</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">before physical pages are assigned.</text>
+</g>
+<g id="D3" transform="translate(0 500)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">D3</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Paused job at the</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">front?</text>
+<a href="#E5">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">Check whether it can resume</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Saved histories may need</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">restoration.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">→ E5</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#D4">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Consider queued requests</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Use available slots and pages.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ D4</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">During a drain, existing jobs make progress before victims resume. A restoration may start early if the remaining jobs can still</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">finish. This limits repeated eviction and recomputation.</text>
+</g>
+<g id="D4" transform="translate(0 687)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">D4</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Can a waiting job</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">enter?</text>
+<a href="#D5">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Admit while space remains</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Reserve its prompt footprint.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ D5</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#D6">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Keep waiting jobs queued</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Run the active jobs first.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ D6</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">One smaller job may pass a blocked queue head. After a bypass, later arrivals must wait behind the head until it enters. This protects</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">long prompts from starvation.</text>
+</g>
+<g id="D5" transform="translate(0 874)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">D5</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Scoped full-page prefix</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">hit?</text>
+<a href="#D6">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Pin reusable prompt pages</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Skip those input positions.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ D6</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#D6">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Start a fresh prompt</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Ordinary HTTP requests take this</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">path.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ D6</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Sharing requires a trusted Rust scope and matching 16-token blocks with the same ancestry. A fully cached 128-token prompt skips 112</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">positions. The last block runs to score the final position. Idle leaves are evictable.</text>
+</g>
+<g id="D6" transform="translate(0 1061)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">D6</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Any active work?</text>
+<a href="#F1">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Build a packed step</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Mix eligible jobs within the</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">budget.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ F1</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#J3">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Idle or closed</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Wait for work or leave the loop.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ J3</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">One replica executes at most one packed step per call. A busy step updates load estimates. The worker sleeps on a condition variable</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">when the queue is empty and still open.</text>
+</g>
+</g>
+<g transform="translate(36 3328)">
+<rect x="0" y="0" width="1160" height="1250" rx="24" fill="#0b1a2c" stroke="#2a425d" stroke-width="1.8"/>
+<rect x="20" y="20" width="62" height="56" rx="14" fill="#153249" stroke="#2e5368" stroke-width="1.8"/>
+<text x="51" y="59" font-family="Arial,sans-serif" font-size="33" font-weight="600" text-anchor="middle" fill="#54efd0" data-w="340">E</text>
+<text x="103" y="55" font-family="Arial,sans-serif" font-size="32" font-weight="700" text-anchor="start" fill="#f5faff" data-w="545">KV pressure and recovery</text>
+<text x="1138" y="55" font-family="Menlo,monospace" font-size="14.5" font-weight="500" text-anchor="end" fill="#8ac4ff" data-w="600">src/kv.rs · src/engine/offload.rs · src/cuda/residency.rs</text>
+<text x="24" y="101" font-family="Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1112">KV means keys and values. Only eligible paused histories can move to RAM. There is no SSD spill.</text>
+<g id="E1" transform="translate(0 126)">
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">E1</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Can a pending copy free</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">pages?</text>
+<a href="#D2">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">Settle the transfer first</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Retry decode reservations.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">→ D2</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#E2">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">Pause a job that frees pages</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Drain survivors before resuming it.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">→ E2</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">The scheduler favors low valid-history length per exclusive page freed, breaking ties against newer arrivals. If there is no possible</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">victim under a real shortage, a layout error reaches J1.</text>
+</g>
+<g id="E2" transform="translate(0 313)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">E2</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Offload enabled and</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">eligible?</text>
+<a href="#E3">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">Evaluate the copy policy</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Require private, nonempty valid KV.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">→ E3</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#D2">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">Release and rebuild later</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Off is the default. Retain token</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">IDs.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">→ D2</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">The job must fit the remaining host budget. Pages visible to other owners of the prefix cannot be moved this way. Host space is divided</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">among replicas. Pinned staging is additional.</text>
+</g>
+<g id="E3" transform="translate(0 500)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">E3</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Always or auto</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">approves?</text>
+<a href="#E4">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">Allocate host history</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Copy committed positions only.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">→ E4</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#D2">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">Choose replay instead</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Avoid a late or costly transfer.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">→ D2</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Always still requires eligibility and a successful allocation. Auto checks remaining gap slack against the slower copy and requires</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">estimated save plus restore time at most 80% of replay time. Allocation failure also selects replay.</text>
+</g>
+<g id="E4" transform="translate(0 687)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">E4</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Save completes safely?</text>
+<a href="#D2">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">Keep history in host RAM</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Unpin GPU pages after completion.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">→ D2</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#D2">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">Recoverable copy error</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Discard saved data and replay</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">later.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">→ D2</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">A dedicated transfer stream may overlap with surviving work. A fenced transfer failure permits replay. An unsafe driver failure or</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">stale ownership check reaches J1. No sampled-but-uncommitted tail is saved.</text>
+</g>
+<g id="E5" transform="translate(0 874)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">E5</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Can a paused job</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">progress?</text>
+<a href="#E6">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">Resume or restore</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Respect survivor growth and time</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">limits.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">→ E6</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#D6">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">Defer the paused job</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Keep running the surviving batch.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">→ D6</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Saved jobs require free GPU capacity and may wait for transfer slack. An unsaved job restarts from any eligible cached prefix when the</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">drain ends. The owner can schedule a restore before revealing its rows.</text>
+</g>
+<g id="E6" transform="translate(0 1061)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">E6</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Saved KV available and</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">valid?</text>
+<a href="#D6">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">Restore and resume decoding</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Check IDs and page generations</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">first.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">→ D6</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#D6">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">Rebuild from retained IDs</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Replay old inputs without new</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">output.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ffcc70" data-w="316">→ D6</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">A pending copy can finish in a later step. On a recoverable transfer failure rebuild the history. A mismatched ticket or page</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">generation reaches J1. The latest sampled ID stays pending across restoration.</text>
+</g>
+</g>
+<g transform="translate(1224 3328)">
+<rect x="0" y="0" width="1160" height="1250" rx="24" fill="#0b1a2c" stroke="#2a425d" stroke-width="1.8"/>
+<rect x="20" y="20" width="62" height="56" rx="14" fill="#153249" stroke="#2e5368" stroke-width="1.8"/>
+<text x="51" y="59" font-family="Arial,sans-serif" font-size="33" font-weight="600" text-anchor="middle" fill="#54efd0" data-w="340">F</text>
+<text x="103" y="55" font-family="Arial,sans-serif" font-size="32" font-weight="700" text-anchor="start" fill="#f5faff" data-w="545">Packing a GPU step</text>
+<text x="1138" y="55" font-family="Menlo,monospace" font-size="14.5" font-weight="500" text-anchor="end" fill="#8ac4ff" data-w="600">src/engine/scheduler.rs · src/engine/planning.rs · src/batch.rs</text>
+<text x="24" y="101" font-family="Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1112">Each position is an input token at a sequence offset. Batch size counts requests. Row count measures work.</text>
+<g id="F1" transform="translate(0 126)">
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">F1</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Any decodes ready?</text>
+<a href="#F2">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Reserve decode rows first</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Oldest visible progress goes first.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ F2</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#F5">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Replay before prefill</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Spend available rows on history and</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">prompts.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ F5</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Order is decode, replay, then prefill. Within a group the oldest visible output or arrival comes first, then the request ID. Defaults</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">allow 32 active jobs and 256 positions per step.</text>
+</g>
+<g id="F2" transform="translate(0 313)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">F2</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Gap target configured?</text>
+<a href="#F3">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Limit optional work</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Estimate how many extra rows fit.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ F3</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#F3">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Use the full row budget</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Spare rows can advance new prompts.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ F3</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">The latency target is soft. Estimates use the oldest decode, context length, sampling cost and measured service times. Tight slack can</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">postpone prompt work. It cannot bound GPU execution time.</text>
+</g>
+<g id="F3" transform="translate(0 500)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">F3</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Any proposals fit?</text>
+<a href="#F4">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Append draft candidates</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Use history or a small draft model.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ F4</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#F4">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Use one row per decode</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Ordinary decoding is the default.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ F4</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Widths are 1, 2, 4 or 8 before clamping for pages, scores and remaining output. Auto tries history then draft, avoids busy or mixed</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">batches, waiting or paused work and sensitive sampling. With a gap target, mixed work disables speculation.</text>
+</g>
+<g id="F4" transform="translate(0 687)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">F4</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Reusable decode</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">preview?</text>
+<a href="#G1">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Patch pending IDs</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Reuse the checked CPU batch layout.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ G1</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#F5">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Rebuild batch metadata</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Include current pages and score</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">indices.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ F5</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Overlap can prepare the next layout during a prior readback. Reuse requires zero proposals and matching owners, positions, page</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">identities and generations. This saves CPU planning. CUDA graph replay is a separate decision.</text>
+</g>
+<g id="F5" transform="translate(0 874)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">F5</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Packing a decode row?</text>
+<a href="#F6">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Feed the pending token</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Score it and any proposals in</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">order.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ F6</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#F6">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Pack a contiguous chunk</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Cap each job at 128 rows by</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">default.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ F6</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">A packed batch stores token IDs, table bases, absolute positions, physical slots and score indices. For replay or prompt input the</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">chunk also respects the remaining step budget and input length.</text>
+</g>
+<g id="F6" transform="translate(0 1061)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">F6</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">More jobs and budget?</text>
+<a href="#F5">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Pack the next job</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Each job receives its own step</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">ticket.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ F5</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#G1">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Submit one batch</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Upload current IDs and page</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">metadata.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ G1</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Only a final prompt position needs a score. Earlier prompt chunks and rebuilt history write KV without generating text. Verification</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">needs a score for every proposed position plus the pending token.</text>
+</g>
+</g>
+<g transform="translate(36 4606)">
+<rect x="0" y="0" width="1160" height="1250" rx="24" fill="#0b1a2c" stroke="#2a425d" stroke-width="1.8"/>
+<rect x="20" y="20" width="62" height="56" rx="14" fill="#153249" stroke="#2e5368" stroke-width="1.8"/>
+<text x="51" y="59" font-family="Arial,sans-serif" font-size="33" font-weight="600" text-anchor="middle" fill="#54efd0" data-w="340">G</text>
+<text x="103" y="55" font-family="Arial,sans-serif" font-size="32" font-weight="700" text-anchor="start" fill="#f5faff" data-w="545">Transformer execution</text>
+<text x="1138" y="55" font-family="Menlo,monospace" font-size="14.5" font-weight="500" text-anchor="end" fill="#8ac4ff" data-w="600">src/engine/pipeline.rs · src/model/qwen2.rs · src/cuda/attention.rs</text>
+<text x="24" y="101" font-family="Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1112">Repeat the layer block above for each assigned layer. G3 through G5 describe dispatch choices per stage.</text>
+<g id="G1" transform="translate(0 126)">
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">G1</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Two pipeline stages?</text>
+<a href="#G2">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Split by layers</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Send hidden rows to the second GPU.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ G2</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#G3">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Stay on one GPU</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Run all layers on the selected GPU.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ G3</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Data parallelism routes separate jobs to independent copies. Pipeline parallelism runs one job across both devices. Each stage owns its</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">layers’ KV. Hidden activations cross the link, weights stay resident.</text>
+</g>
+<g id="G2" transform="translate(0 313)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">G2</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Overlap and split</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">eligible?</text>
+<a href="#G3">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Use two microbatches</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Split at a sequence boundary.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ G3</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#G3">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Send one packed batch</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Run stage one then stage two.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ G3</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">The split needs multiple sequences and some unscored work. Stage one can start the next part while stage two finishes the first. Auto</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">prefers bidirectional peer access, else pinned host staging. NCCL is an explicit build and runtime option.</text>
+</g>
+<g id="G3" transform="translate(0 500)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">G3</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Captured shape matches?</text>
+<a href="#G4">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Replay a CUDA graph</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Refresh input and page data first.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ G4</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#G4">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Launch kernels directly</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Same model work, more launch calls.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ G4</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">A match requires 1, 2, 4, 8, 16 or 32 rows, all scored, every position above zero, and a captured split and partition key. Replay cuts</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">launch overhead. A fatal launch failure reaches J1.</text>
+</g>
+<g id="G4" transform="translate(0 687)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">G4</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Eligible FP16 tiles?</text>
+<a href="#G6">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Reuse KV across queries</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Group up to eight adjacent</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">positions.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ G6</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#G5">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Check long decodes</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Use the selected KV precision.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ G5</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Optimized tiles require at least 64 rows, a position of 256 or more and a contiguous pair from one sequence. In a graph the kernel</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">choice is already recorded. Weight precision and KV precision are separate settings.</text>
+</g>
+<g id="G5" transform="translate(0 874)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">G5</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">FP16 split path</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">eligible?</text>
+<a href="#G6">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Reduce eight partitions</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Parallelize a small, long decode.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ G6</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#G6">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Use other paged kernels</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Includes the INT8 KV paths.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ G6</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">The optimized eight-way path needs at most four rows, one per sequence, all scored at positions of at least 512. More parallel reads</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">can help here but reduction costs work. INT8 KV adds scales and conversion work while reducing storage.</text>
+</g>
+<g id="G6" transform="translate(0 1061)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">G6</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Any rows need logits?</text>
+<a href="#H1">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Project selected rows</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">If split, send these back to stage</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">one.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ H1</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#H5">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Skip head and sampling</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Still wait before committing KV.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ H5</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Final norm and projection serve selected rows. Pipeline transfer for FP16 hidden width d is 2 × d × (input rows + scored rows) bytes of</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">logical payload, before staging overhead. No score means no return payload.</text>
+</g>
+</g>
+<g transform="translate(1224 4606)">
+<rect x="0" y="0" width="1160" height="1250" rx="24" fill="#0b1a2c" stroke="#2a425d" stroke-width="1.8"/>
+<rect x="20" y="20" width="62" height="56" rx="14" fill="#153249" stroke="#2e5368" stroke-width="1.8"/>
+<text x="51" y="59" font-family="Arial,sans-serif" font-size="33" font-weight="600" text-anchor="middle" fill="#54efd0" data-w="340">H</text>
+<text x="103" y="55" font-family="Arial,sans-serif" font-size="32" font-weight="700" text-anchor="start" fill="#f5faff" data-w="545">Selection and synchronization</text>
+<text x="1138" y="55" font-family="Menlo,monospace" font-size="14.5" font-weight="500" text-anchor="end" fill="#8ac4ff" data-w="600">src/cuda/distribution.rs · src/sampling.rs · src/engine.rs</text>
+<text x="24" y="101" font-family="Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1112">Sampling operates on scored rows. The CPU waits for the GPU before it can publish the result.</text>
+<g id="H1" transform="translate(0 126)">
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">H1</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">All rows simple greedy?</text>
+<a href="#H4">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Pick the best legal ID</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Reduce logits without general</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">ranking.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ H4</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#H2">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Use the general picker</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Apply bans and penalties as</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">requested.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ H2</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">The simple path requires zero temperature and no log probabilities, banned IDs or active penalties. A single general row changes the</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">batch dispatch. Each request still has its own settings and random draws.</text>
+</g>
+<g id="H2" transform="translate(0 313)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">H2</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Small rank bound?</text>
+<a href="#H3">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Limit merge width</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Preserve the requested top ranks.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ H3</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#H3">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Merge a wider ranking</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">May span the entire vocabulary.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ H3</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">The largest rank limit across scored rows sets the merge width. The scheduler distinguishes limits up to 256 from wider work. Even a</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">small top-k requires scanning vocabulary logits.</text>
+</g>
+<g id="H3" transform="translate(0 500)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">H3</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Stochastic model draft?</text>
+<a href="#H4">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Verify with distributions</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Accept or sample a residual</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">correction.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ H4</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#H4">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Select target tokens</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Use the requested sampling rules.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ H4</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">For positive temperature and a model draft, the verifier compares target and draft probabilities. History proposals and greedy drafts</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">are checked by token agreement at commit. A rejection discards later candidates.</text>
+</g>
+<g id="H4" transform="translate(0 687)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">H4</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Compact output enabled?</text>
+<a href="#H5">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Pack required fields</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">One word for a plain token ID.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ H5</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#H5">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Use standard output</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">General results use a fixed stride.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ H5</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Compact output reduces readback when little detail is requested. Extra log probabilities increase the stride. The noncompact simple</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">greedy path also returns just IDs.</text>
+</g>
+<g id="H5" transform="translate(0 874)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">H5</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Overlap and readback</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">pending?</text>
+<a href="#H6">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Preview the next layout</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Only independent host work can run.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ H6</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#H6">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Wait directly</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">No useful overlap in this step.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ H6</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">The preview cannot commit an unknown token or trust future page ownership. F4 rechecks the layout after this step. A pure prefill step</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">without scores still reaches the synchronization boundary.</text>
+</g>
+<g id="H6" transform="translate(0 1061)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">H6</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">GPU work and unpack OK?</text>
+<a href="#I1">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Resolve each job</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Use only that job’s score range.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ I1</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#J1">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">Stop the owner</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Do not publish uncertain results.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">→ J1</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">The owner waits and unpacks sampling results before scheduler commit. A propagated execution, synchronization or layout error can</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">invalidate the replica. Completed text from earlier steps may be visible.</text>
+</g>
+</g>
+<g transform="translate(36 5884)">
+<rect x="0" y="0" width="1160" height="1250" rx="24" fill="#0b1a2c" stroke="#2a425d" stroke-width="1.8"/>
+<rect x="20" y="20" width="62" height="56" rx="14" fill="#153249" stroke="#2e5368" stroke-width="1.8"/>
+<text x="51" y="59" font-family="Arial,sans-serif" font-size="33" font-weight="600" text-anchor="middle" fill="#54efd0" data-w="340">I</text>
+<text x="103" y="55" font-family="Arial,sans-serif" font-size="32" font-weight="700" text-anchor="start" fill="#f5faff" data-w="545">Commit one request</text>
+<text x="1138" y="55" font-family="Menlo,monospace" font-size="14.5" font-weight="500" text-anchor="end" fill="#8ac4ff" data-w="600">src/engine/scheduler.rs · src/generation.rs</text>
+<text x="24" y="101" font-family="Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1112">Repeat for every packed job, then return to D1. A terminal job releases its pages or prefix pins.</text>
+<g id="I1" transform="translate(0 126)">
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">I1</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Job cancelled or</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">dropped?</text>
+<g>
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#cdb7ff" data-w="316">Retire just this job</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Discard uncommitted output.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#cdb7ff" data-w="316">→ CANCEL</text>
+</g>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#I2">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Inspect its work ticket</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Check replay, prefill or</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">generation.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ I2</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Cancellation is checked before scheduling and again near commit. A cancelled row in a submitted batch can consume GPU time. Other jobs</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">in the batch can still commit.</text>
+</g>
+<g id="I2" transform="translate(0 313)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">I2</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Any scores for this</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">job?</text>
+<a href="#I3">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Process candidates</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Advance through valid IDs in order.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ I3</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#D1">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Advance KV only</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Replay or a partial prompt. No</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">output.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ D1</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Replay reconstructs previously committed history without emitting duplicates. Prompt chunks before the final position also produce no</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">new token. A different request may still emit text in this very batch.</text>
+</g>
+<g id="I3" transform="translate(0 500)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">I3</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Verifying proposals?</text>
+<a href="#I4">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Accept the matching prefix</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Stop at a correction or terminal</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">token.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ I4</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#I4">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Stage one target token</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Decode text and filter stop</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">strings.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ I4</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">With k proposals the target processes k + 1 rows. A first mismatch yields one corrected token. Full acceptance can yield k + 1</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">including a bonus. A stop condition can truncate either outcome. Trim unused speculative KV after commit.</text>
+</g>
+<g id="I4" transform="translate(0 687)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">I4</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Candidate sequence</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">valid?</text>
+<a href="#I5">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Check delivery capacity</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Hold incomplete stop-string</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">prefixes.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ I5</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#J5">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">Report a job error</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Illegal ID or decoding error.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">→ J5</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">The code checks each consumed token and stops at EOS, output limit or matched stop text. Bytes that could start a stop string are held</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">back. A committed ID need not produce a text fragment.</text>
+</g>
+<g id="I5" transform="translate(0 874)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">I5</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Can this job commit?</text>
+<a href="#I6">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Commit then send</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Reserve space if text is ready.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ I6</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#J5">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">Resolve this job alone</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Full, closed or invalid ticket.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">→ J5</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">A full output channel returns Backpressure. A closed channel or a cancellation retires the request. A stale job ticket fails commit.</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">The worker can continue serving other jobs without blocking on a slow reader.</text>
+</g>
+<g id="I6" transform="translate(0 1061)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">I6</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">EOS, stop string or</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">limit?</text>
+<a href="#J6">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#cdb7ff" data-w="316">Finish and release pins</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Return the appropriate finish</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">reason.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#cdb7ff" data-w="316">→ J6</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#D1">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Repeat the owner loop</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Newest sampled ID is the next</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">input.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ D1</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">For a continuing request after ordinary generation, valid KV positions equal prompt length plus generated IDs minus one. The newest ID</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">has been sampled but has not entered the transformer yet.</text>
+</g>
+</g>
+<g transform="translate(1224 5884)">
+<rect x="0" y="0" width="1160" height="1250" rx="24" fill="#0b1a2c" stroke="#2a425d" stroke-width="1.8"/>
+<rect x="20" y="20" width="62" height="56" rx="14" fill="#153249" stroke="#2e5368" stroke-width="1.8"/>
+<text x="51" y="59" font-family="Arial,sans-serif" font-size="33" font-weight="600" text-anchor="middle" fill="#54efd0" data-w="340">J</text>
+<text x="103" y="55" font-family="Arial,sans-serif" font-size="32" font-weight="700" text-anchor="start" fill="#f5faff" data-w="545">Outcomes and shutdown</text>
+<text x="1138" y="55" font-family="Menlo,monospace" font-size="14.5" font-weight="500" text-anchor="end" fill="#8ac4ff" data-w="600">src/engine/scheduler.rs · src/server/mod.rs · src/engine.rs</text>
+<text x="24" y="101" font-family="Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1112">A process signal closes admission and starts a drain. Existing work can keep cycling through D to I.</text>
+<g id="J1" transform="translate(0 126)">
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">J1</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">What triggered the</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">exit?</text>
+<a href="#J2">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Close and fence this owner</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Queued jobs close. Live jobs fail.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ J2</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Fault</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#J4">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Close new admissions</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Let accepted requests drain.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ J4</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Signal</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">A propagated step error quarantines the pool. Waiting requests receive Closed and active or paused requests receive Unhealthy. No</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">in-flight request migrates. The signal path is an independent external entry.</text>
+</g>
+<g id="J2" transform="translate(0 313)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">J2</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Another healthy owner?</text>
+<a href="#C1">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Accept new work there</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Only future requests can reroute.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ C1</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<g>
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">No healthy owner remains</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Generation becomes unavailable.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">→ FAIL</text>
+</g>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Each full replica has independent scheduling and cache. Losing one reduces available capacity. Two pipeline GPUs share one owner, so a</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">stage failure can remove the whole pipeline.</text>
+</g>
+<g id="J3" transform="translate(0 500)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">J3</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Admission still open?</text>
+<a href="#D1">
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">Sleep until notified</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Wake for work or closure.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#54efd0" data-w="316">→ D1</text>
+</a>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<a href="#J4">
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">Leave the idle loop</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">The owner has drained.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="316">→ J4</text>
+</a>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Engine::run waits on a condition variable when there is no work. An empty queue does not force a busy polling loop. When shutdown has</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">begun, idle workers can exit.</text>
+</g>
+<g id="J4" transform="translate(0 687)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">J4</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">HTTP drain completed in</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">time?</text>
+<g>
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#cdb7ff" data-w="316">Finish shutdown</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Return from serving and join</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">workers.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#cdb7ff" data-w="316">→ DONE</text>
+</g>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<g>
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">Abort outstanding work</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Report a drain timeout.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">→ FAIL</text>
+</g>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">The graceful Axum shutdown path allows 30 seconds for the server future to finish after the shutdown signal. This is a drain deadline,</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">separate from per-request token latency. A direct Rust owner has no HTTP deadline.</text>
+</g>
+<g id="J5" transform="translate(0 874)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">J5</text>
+<text x="580" y="56" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Consumer gone or</text>
+<text x="580" y="80" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">cancelled?</text>
+<g>
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#cdb7ff" data-w="316">Discard pending text</text>
+<text x="183.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Resolve the cancelled request.</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#cdb7ff" data-w="316">→ CANCEL</text>
+</g>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<g>
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">Report the job failure</text>
+<text x="976.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">HTTP error or a final SSE error</text>
+<text x="976.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">event.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#ff939f" data-w="316">→ FAIL</text>
+</g>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">Before headers, a stalled output channel maps to HTTP 503. After streaming starts an engine failure becomes an error event and the</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">stream ends without a success marker. A Rust client receives its result directly.</text>
+</g>
+<g id="J6" transform="translate(0 1061)">
+<path d="M18 -10H1142" stroke="#2a425d"/>
+<rect x="437" y="5" width="286" height="96" rx="14" fill="#1a324d" stroke="#426184" stroke-width="1.8"/>
+<text x="580" y="33" font-family="Menlo,monospace" font-size="18" font-weight="700" text-anchor="middle" fill="#8ac4ff" data-w="260">J6</text>
+<text x="580" y="68" font-family="Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="274">Streaming over HTTP?</text>
+<g>
+<rect x="18" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="183.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#cdb7ff" data-w="316">Finish the event stream</text>
+<text x="183.5" y="46" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Finish reason, optional usage,</text>
+<text x="183.5" y="66" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">[DONE].</text>
+<text x="183.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#cdb7ff" data-w="316">→ DONE</text>
+</g>
+<text x="393" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">Yes</text>
+<path d="M437 61H355" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<g>
+<rect x="811" y="0" width="331" height="106" rx="14" fill="#10243a" stroke="#26445d" stroke-width="1.8"/>
+<text x="976.5" y="25" font-family="Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#cdb7ff" data-w="316">Return the final result</text>
+<text x="976.5" y="56" font-family="Arial,sans-serif" font-size="17.5" font-weight="400" text-anchor="middle" fill="#f5faff" data-w="313">Buffered JSON or Rust Generation.</text>
+<text x="976.5" y="96" font-family="Menlo,monospace" font-size="17" font-weight="700" text-anchor="middle" fill="#cdb7ff" data-w="316">→ DONE</text>
+</g>
+<text x="767" y="42" font-family="Arial,sans-serif" font-size="16" font-weight="700" text-anchor="middle" fill="#f5faff" data-w="83">No</text>
+<path d="M723 61H805" stroke="#f5faff" stroke-width="3.1" fill="none" stroke-linejoin="round" marker-end="url(#tip)"/>
+<text x="22" y="134" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">SSE sends committed fragments during the loop, with an initial role event for chat. Buffered HTTP waits for completion. Streaming</text>
+<text x="22" y="156" font-family="Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="1116">exposes progress sooner without reducing the number of model steps.</text>
+</g>
+</g>
+<text x="42" y="7224" font-family="Arial,sans-serif" font-size="36" font-weight="700" text-anchor="start" fill="#f5faff" data-w="2300">How to estimate the work</text>
+<text x="2375" y="7221" font-family="Arial,sans-serif" font-size="20" font-weight="500" text-anchor="end" fill="#8ac4ff" data-w="2300">Illustrative counts under default limits   /   No measured timings</text>
+<rect x="38" y="7254" width="762" height="196" rx="14" fill="#102239" stroke="#2a425d" stroke-width="1.8"/>
+<text x="60" y="7296" font-family="Arial,sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#54efd0" data-w="2300">01   /   A 300-token prompt</text>
+<text x="60" y="7334" font-family="Arial,sans-serif" font-size="21" font-weight="400" text-anchor="start" fill="#f5faff" data-w="720">An idle owner uses 128 + 128 + 44 input rows in three steps. Only</text>
+<text x="60" y="7363" font-family="Arial,sans-serif" font-size="21" font-weight="400" text-anchor="start" fill="#f5faff" data-w="720">the final row is scored. For 20 generated IDs, ordinary decode then</text>
+<text x="60" y="7392" font-family="Arial,sans-serif" font-size="21" font-weight="400" text-anchor="start" fill="#f5faff" data-w="720">needs 19 more steps, giving 22 total.</text>
+<rect x="830" y="7254" width="762" height="196" rx="14" fill="#102239" stroke="#2a425d" stroke-width="1.8"/>
+<text x="852" y="7296" font-family="Arial,sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#54efd0" data-w="2300">02   /   One mixed batch</text>
+<text x="852" y="7334" font-family="Arial,sans-serif" font-size="21" font-weight="400" text-anchor="start" fill="#f5faff" data-w="720">Eight ordinary decodes and two fresh 300-token prompts fit as 8 +</text>
+<text x="852" y="7363" font-family="Arial,sans-serif" font-size="21" font-weight="400" text-anchor="start" fill="#f5faff" data-w="720">128 + 120 rows. That fills 256 positions but scores only eight rows.</text>
+<text x="852" y="7392" font-family="Arial,sans-serif" font-size="21" font-weight="400" text-anchor="start" fill="#f5faff" data-w="720">Both prompts still need another step.</text>
+<rect x="1622" y="7254" width="762" height="196" rx="14" fill="#102239" stroke="#2a425d" stroke-width="1.8"/>
+<text x="1644" y="7296" font-family="Arial,sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#54efd0" data-w="2300">03   /   Four proposed IDs</text>
+<text x="1644" y="7334" font-family="Arial,sans-serif" font-size="21" font-weight="400" text-anchor="start" fill="#f5faff" data-w="720">Verification scores five rows. First mismatch gives one correction.</text>
+<text x="1644" y="7363" font-family="Arial,sans-serif" font-size="21" font-weight="400" text-anchor="start" fill="#f5faff" data-w="720">All four matches can give five tokens including a bonus. Compare</text>
+<text x="1644" y="7392" font-family="Arial,sans-serif" font-size="21" font-weight="400" text-anchor="start" fill="#f5faff" data-w="720">total draft and verification time per committed ID.</text>
+<text x="42" y="7511" font-family="Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#bfd1e6" data-w="2300">Throughput ≈ committed output IDs ÷ elapsed time. First-token latency includes queueing and prefill. A visible fragment may lag a sampled ID.</text>
+</svg>

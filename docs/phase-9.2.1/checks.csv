@@ -1,0 +1,19 @@
+group,check,passed
+local,default,45
+local,all features,124
+local,Python reference and benchmark tests,86
+T4,initial release suite before final decode shortcut,164
+T4,release suite on final candidate,164
+T4,focused CUDA checks,6
+T4,SmolLM2 CPU and execution parity,2
+T4,FP16 and INT8 pressure and replay and transfer,3
+T4,graph transition and mixed window tests,3
+T4,8K and 16K windows per model,2
+T4,128 and 256 prefill per model,2
+T4,decode and extended windows per model,4
+T4,FP16 Transformer boundaries,54
+T4,memcheck racecheck synccheck initcheck,4
+T4,HTTP and SSE including INT8 offload,11
+T4,legacy engine comparison,15
+dual T4,Rust integration,6
+dual T4,HTTP and SSE,6
