@@ -103,12 +103,12 @@ impl Cuda {
         if fused_supported(path.0, tokens as usize, width) {
             let (kernel, grid_dim) = if tensor_core(tokens as usize, width) {
                 (
-                    &self.quantized_gemm,
+                    &self.ops.quantized_gemm,
                     (w.rows.div_ceil(8), tokens.div_ceil(32), 1),
                 )
             } else {
                 (
-                    &self.quantized_product,
+                    &self.ops.quantized_product,
                     (w.rows.div_ceil(4), tokens.div_ceil(4), 1),
                 )
             };
@@ -153,7 +153,7 @@ impl Cuda {
         // allocation for whole vectors, or one value on the scalar path.
         unsafe {
             self.stream
-                .launch_builder(&self.dequantize)
+                .launch_builder(&self.ops.dequantize)
                 .arg(&w.data)
                 .arg(&w.scales)
                 .arg(&w.bits)

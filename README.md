@@ -1,5 +1,7 @@
 # vulk.rs
 
+[![Regression checks](https://github.com/BroskiLabz/vulk.rs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/BroskiLabz/vulk.rs/actions/workflows/ci.yml)
+
 Rust inference engine for text generation. [Architecture](docs/architecture.md) · [Diagram](Architecture.svg)
 
 [Phase 9.2](docs/phase-9.2.md) covers long-context attention and the updated T4 benchmarks.
@@ -527,7 +529,7 @@ the p95 between nonempty updates sent to the local channel.
 ## Generate text
 
 Use a local checkpoint directory containing the files in the [Qwen manifest](tools/reference/SHA256SUMS)
-or the [SmolLM2 manifest](tools/reference/quality.py).
+or the [SmolLM2 manifest](tools/reference/model_snapshot.py).
 The [T4 setup](#reproduce-the-checks-on-a-t4) below downloads both pinned snapshots.
 Make CUDA 12.8 NVRTC, cuBLAS and the CUDA headers available to the process.
 
@@ -600,12 +602,105 @@ The default build runs on Apple silicon without CUDA, Python or checkpoint downl
 cargo build --locked --release
 cargo test --locked
 cargo test --locked --all-features
-cargo fmt --check
+cargo fmt --all --check
 cargo clippy --locked --all-features --all-targets -- -D warnings
+cargo check --locked --all-targets --features cuda
+cargo check --locked --all-targets --features server
+cargo check --locked --all-targets --features nccl
+cargo run --locked --features server --bin vulk-server -- --help
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
 ```
 
 The all-features command also runs the host layout, capacity and RoPE tests.
-Tests marked ignored need external files or a CUDA device. Run the suite below to include them.
+Ignored tests need external files, NVRTC or a CUDA device.
+
+### Continuous integration
+
+[Regression checks](.github/workflows/ci.yml) run on pull requests and pushes to
+`main`. Linux runners check the Rust feature combinations and server CLI.
+The `macos` job runs Clippy and the default tests on native Apple Silicon,
+then builds the release CLI and runs its help command without a model.
+The `cuda-compile` job runs on the same standard CPU runners. Reproduce it on
+Linux x86-64 with Rust, Python 3.11 and pip by running
+
+```sh
+tools/reference/check-nvrtc.sh
+```
+
+The script installs only the pinned CUDA 12.8 NVRTC and runtime wheels into a
+temporary directory. It uses the server's compiler and headers to build the
+production bundle and the test bundle with `quality.cu`. Both must emit
+`sm_75` PTX with the expected kernel names. Compiler errors point to the
+original files under `kernels/`. No driver, GPU or model downloads are needed.
+Module loading, launch arguments, numerical results and performance still
+need the T4 checks below.
+
+To reproduce the Python checks
+on Linux x86-64 with Python 3.11, ShellCheck and actionlint installed, run
+
+```sh
+python3.11 -m venv .venv
+. .venv/bin/activate
+export PIP_CONSTRAINT=tools/reference/requirements-ci.txt
+python -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu torch
+grep -Ev '^(--|torch==|nvidia-)' tools/reference/requirements.txt > .venv/reference.txt
+python -m pip install --only-binary=:all: -r .venv/reference.txt pytest ruff
+unset PIP_CONSTRAINT
+python -m pip check
+ruff check tools/reference tools/bench
+ruff format --check tools/reference tools/bench
+shellcheck tools/reference/*.sh
+OMP_NUM_THREADS=2 python -m pytest -q tools/reference tools/bench
+actionlint
+```
+
+### Real CPU inference
+
+The Linux `cpu-model` job runs ten release tests against the pinned
+SmolLM2-135M-Instruct checkpoint. From the repository root, use the CPU
+Python environment above and run
+
+```sh
+tools/reference/check-cpu-model.sh
+```
+
+On Apple Silicon, the [weekly and manual model workflow](.github/workflows/model-validation.yml)
+runs the eight portable tests. To reproduce them with Python 3.11 in a virtual
+environment, run
+
+```sh
+python3 -m pip install --only-binary=:all: "$(grep '^huggingface-hub==' tools/reference/requirements.txt)"
+tools/reference/check-cpu-model.sh --portable
+```
+
+The script downloads about 270 MB into a temporary directory. Set
+`VULK_MODELS` to a snapshot parent to reuse its `SmolLM2/` directory.
+Every run verifies the six [pinned hashes](tools/reference/model_snapshot.py)
+before loading the model. A missing directory triggers a download. An
+incomplete or modified directory fails validation. Use a dedicated snapshot
+with only the six pinned files and optional Hub `.cache` metadata. Only successful Linux
+pushes to `main` populate the shared model cache.
+
+Both suites cover tokenizer and checkpoint structure, finite logits,
+INT8 KV reset, greedy token IDs, worker reuse, streaming and CLI output.
+The full suite also checks packing and compares 49,152 logits on IDs
+`[1, 10, 42]` in FP16, INT8 and INT4 against fresh eager Transformers CPU
+references. Limits are 0.35 maximum absolute error and 3% relative L2.
+The reference generator checks the [greedy fixture](tests/fixtures/reference/SmolLM2.json)
+independently. Review the revision, IDs and decoded text together when
+updating the model. Generated tensors are temporary and separate from T4 fixtures.
+
+The workflow also validates the recorded Phase 9 and 9.1 CSVs. Dependency review
+blocks new high and critical advisories on pull requests. Dependabot proposes
+weekly version updates. Review changes to reference libraries and CUDA wheels
+against the pinned models before merging.
+
+The [security audit](.github/workflows/security.yml) runs on Mondays and on
+manual dispatch. Cargo changes also trigger the Rust audit. Use
+`cargo deny --locked check -W unmaintained advisories bans sources` to reproduce
+it and `cargo deny --locked list` to inspect licenses. The Python audit checks
+the installed CPU environment and direct CUDA pins against PyPI advisories.
+Check the run summary and logs for affected versions or scanner failures.
 
 ## Reproduce the checks on a T4
 
