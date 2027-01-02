@@ -19,6 +19,8 @@ pub(crate) use residency::Staging;
 pub use topology::{DeviceInfo, Topology};
 pub use transfer::{DeviceLink, TransferMode};
 mod attention;
+#[cfg(test)]
+pub(crate) use attention::Flash;
 mod graph;
 pub(crate) use graph::Graphs;
 mod quantization;
@@ -289,8 +291,8 @@ impl Cuda {
     }
 
     #[cfg(test)]
-    pub(crate) fn flash_enabled(&self) -> bool {
-        self.experiment.flash
+    pub(crate) fn flash_mode(&self) -> Option<attention::Flash> {
+        self.experiment.flash_mode()
     }
 
     #[cfg(test)]
@@ -299,7 +301,7 @@ impl Cuda {
     }
 
     #[cfg(test)]
-    pub(crate) fn direct_flash(&self) -> usize {
+    pub(crate) fn direct_flash(&self) -> [usize; 2] {
         self.routes.lock().unwrap().flash
     }
 
@@ -310,11 +312,13 @@ impl Cuda {
             "attention routes {routes:?} experiment={:?}",
             self.experiment
         );
-        if large && self.experiment.flash {
-            assert!(routes.flash > 0);
+        if let Some(mode) = large.then(|| self.experiment.flash_mode()).flatten() {
+            let slot = mode.slot();
+            assert!(routes.flash[slot] > 0);
+            assert_eq!(routes.flash[1 - slot], 0);
             assert_eq!(routes.tiles, [0, 0]);
         } else {
-            assert_eq!(routes.flash, 0);
+            assert_eq!(routes.flash, [0, 0]);
             assert!(routes.tiles[0] > 0);
             assert_eq!(
                 routes.tiles[1] > 0,

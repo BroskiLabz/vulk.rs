@@ -72,6 +72,8 @@ def kernel(root=Path("run/kernels")):
         names += [b"tile4", b"parts4"]
     if b"paged_gqa_flash(" in source:
         names += [b"flash"]
+    if b"paged_gqa_flash4(" in source:
+        names += [b"flash4"]
     return {name: lookup(name) for name in names}
 
 
@@ -100,7 +102,7 @@ def test(fn, heads, dim, n, t, writer, *, sweep=False, contiguous=False):
     out = torch.empty_like(q)
     stream = ptr(torch.cuda.current_stream().cuda_stream)
 
-    def launch(name, blocks, warps, args, z=1):
+    def launch(name, blocks, warps, args, z=1, *, heads=heads):
         params = [
             ptr(a.data_ptr()) if isinstance(a, torch.Tensor) else c.c_uint(a)
             for a in args
@@ -130,6 +132,19 @@ def test(fn, heads, dim, n, t, writer, *, sweep=False, contiguous=False):
             (
                 "flash",
                 lambda: launch(b"flash", (t + 15) // 16, 2, [*args, t, 2, dim, out]),
+            )
+        )
+    if b"flash4" in fn and t == 128 and dim == 128 and heads == 16 and n - t >= 256:
+        extra.append(
+            (
+                "flash4",
+                lambda: launch(
+                    b"flash4",
+                    (t + 15) // 16,
+                    8,
+                    [*args, t, 2, dim, out],
+                    heads=heads // 4,
+                ),
             )
         )
     if b"parts" in fn and t == 1:
@@ -184,6 +199,7 @@ def test(fn, heads, dim, n, t, writer, *, sweep=False, contiguous=False):
         controls = [controls[-1 if t == 1 else 0]]
     else:
         controls.append(("gather_sdpa", efficient))
+    flash_ref = None
     for label, op in controls + extra:
         # scan() returns its reusable FP32 scratch, so float() alone aliases replay.
         y = op().float().clone()
@@ -195,6 +211,10 @@ def test(fn, heads, dim, n, t, writer, *, sweep=False, contiguous=False):
             single = y
         elif label == "tile":
             assert torch.equal(y, single), (dim, n, "prefill drift")
+        elif label == "flash":
+            flash_ref = y
+        elif label == "flash4" and flash_ref is not None:
+            assert torch.equal(y, flash_ref), (dim, n, "flash4 drift")
         check_out = merge().float() if label == "scan" else y
         if label in ("scan", "merge"):
             assert torch.equal(check_out, split)

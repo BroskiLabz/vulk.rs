@@ -9,9 +9,35 @@ pub(super) struct Experiment {
     pub decode: bool,
     pub mlp: bool,
     pub flash: bool,
+    pub flash4: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Flash {
+    Single,
+    Group4,
+}
+
+#[cfg(test)]
+impl Flash {
+    pub(crate) fn slot(self) -> usize {
+        match self {
+            Self::Single => 0,
+            Self::Group4 => 1,
+        }
+    }
 }
 
 impl Experiment {
+    pub fn flash_mode(self) -> Option<Flash> {
+        if self.flash4 {
+            Some(Flash::Group4)
+        } else if self.flash {
+            Some(Flash::Single)
+        } else {
+            None
+        }
+    }
     pub fn select(spec: Option<&str>, t4: bool) -> Result<Self, super::CudaError> {
         let mut selected = Self::default();
         let spec = spec.unwrap_or("prefill");
@@ -22,6 +48,7 @@ impl Experiment {
                     "decode" if !selected.decode => selected.decode = true,
                     "mlp" if !selected.mlp => selected.mlp = true,
                     "flash" if !selected.flash => selected.flash = true,
+                    "flash4" if !selected.flash4 => selected.flash4 = true,
                     _ => return Err(super::CudaError::Devices("invalid VULK_T4_EXPERIMENT")),
                 }
             }
@@ -45,7 +72,8 @@ pub(crate) struct Routes {
     // Count successful host launches. Replaying a captured graph does not
     // issue a second host launch for every layer.
     pub tiles: [usize; 2],
-    pub flash: usize,
+    // [single, group4]
+    pub flash: [usize; 2],
     pub scans: [usize; 2],
     pub accepted: [usize; 2],
     pub fallback: [usize; 2],
@@ -102,12 +130,40 @@ pub(super) fn flash(
     shape: (u32, u32, u32),
     batch: &Batch,
     tiles: usize,
-) -> bool {
-    experiment.flash
-        && shape == (16, 2, 128)
+) -> Option<Flash> {
+    if !(shape == (16, 2, 128)
         && batch.sequences == 1
         && tiles != 0
-        && contiguous(batch.rows.as_chunks::<2>().0)
+        && contiguous(batch.rows.as_chunks::<2>().0))
+    {
+        return None;
+    }
+    experiment.flash_mode()
+}
+
+pub(super) fn flash_grid(
+    kind: Flash,
+    active: usize,
+    heads: u32,
+    groups: u32,
+    dim: u32,
+) -> Option<(u32, u32, u32)> {
+    if dim != 128 || groups == 0 || !heads.is_multiple_of(groups) || heads > 65535 {
+        return None;
+    }
+    let blocks = u32::try_from(active).ok()?.div_ceil(16);
+    if blocks == 0 {
+        return None;
+    }
+    match kind {
+        Flash::Single => Some((blocks, heads, 64)),
+        Flash::Group4 => {
+            if !heads.is_multiple_of(4) || !(heads / groups).is_multiple_of(4) {
+                return None;
+            }
+            Some((blocks, heads / 4, 256))
+        }
+    }
 }
 
 pub(super) fn contiguous(rows: &[[u32; 2]]) -> bool {
@@ -239,9 +295,9 @@ mod tests {
                 assert!(Experiment::select(Some(bad), t4).is_err());
             }
         }
-        for mask in 1..16 {
-            let names = ["prefill", "decode", "mlp", "flash"];
-            let list = (0..4)
+        for mask in 1..32 {
+            let names = ["prefill", "decode", "mlp", "flash", "flash4"];
+            let list = (0..5)
                 .filter(|&i| mask & (1 << i) != 0)
                 .map(|i| names[i])
                 .collect::<Vec<_>>()
@@ -253,6 +309,7 @@ mod tests {
             assert_eq!(selected.decode, mask & 2 != 0);
             assert_eq!(selected.mlp, mask & 4 != 0);
             assert_eq!(selected.flash, mask & 8 != 0);
+            assert_eq!(selected.flash4, mask & 16 != 0);
             assert_eq!(
                 selected.defines().contains("VULK_PREFILL"),
                 selected.prefill
@@ -264,13 +321,18 @@ mod tests {
     #[test]
     fn t4_flash_attention_requires_single_contiguous_tiled_sequence() {
         let on = Experiment::select(Some("flash"), true).unwrap();
+        let g4 = Experiment::select(Some("flash4"), true).unwrap();
+        let both = Experiment::select(Some("flash,flash4"), true).unwrap();
+        let both_rev = Experiment::select(Some("flash4,flash"), true).unwrap();
         let off = Experiment::select(None, true).unwrap();
-        let non_t4 = Experiment::select(Some("flash"), false).unwrap();
+        let non_t4_f = Experiment::select(Some("flash"), false).unwrap();
+        let non_t4 = Experiment::select(Some("flash4"), false).unwrap();
         let shape = (16, 2, 128);
         let mut work = [0; 256];
         let mut b = Batch::new(8192);
         for (start, n, eligible) in [
             (0, 128, false),
+            (0, 256, false),
             (128, 128, false),
             (200, 128, true),
             (256, 63, false),
@@ -286,16 +348,47 @@ mod tests {
             b.push(&vec![1; n], start, 0..(start + n).div_ceil(16) as u32, true)
                 .unwrap();
             let count = tiles(b.rows.as_chunks::<2>().0, &mut work);
-            assert_eq!(flash(on, shape, &b, count), eligible);
-            assert!(!flash(off, shape, &b, count));
-            assert!(!flash(non_t4, shape, &b, count));
-            assert!(!flash(on, (14, 2, 64), &b, count));
+            assert_eq!(
+                flash(on, shape, &b, count),
+                eligible.then_some(Flash::Single)
+            );
+            assert_eq!(
+                flash(g4, shape, &b, count),
+                eligible.then_some(Flash::Group4)
+            );
+            assert_eq!(
+                flash(both, shape, &b, count),
+                eligible.then_some(Flash::Group4)
+            );
+            assert_eq!(
+                flash(both_rev, shape, &b, count),
+                eligible.then_some(Flash::Group4)
+            );
+            assert_eq!(flash(off, shape, &b, count), None);
+            assert_eq!(flash(non_t4_f, shape, &b, count), None);
+            assert_eq!(flash(non_t4, shape, &b, count), None);
+            assert_eq!(flash(on, (14, 2, 64), &b, count), None);
+            assert_eq!(flash(g4, (14, 2, 64), &b, count), None);
         }
+        assert_eq!(
+            flash_grid(Flash::Single, 128, 16, 2, 128),
+            Some((8, 16, 64))
+        );
+        assert_eq!(
+            flash_grid(Flash::Group4, 128, 16, 2, 128),
+            Some((8, 4, 256))
+        );
+        assert_eq!(flash_grid(Flash::Group4, 128, 12, 6, 128), None);
+        assert_eq!(flash_grid(Flash::Group4, 128, 14, 2, 128), None);
+        assert_eq!(flash_grid(Flash::Single, 128, 16, 0, 128), None);
+        assert_eq!(flash_grid(Flash::Single, 128, 16, 2, 64), None);
+        assert_eq!(flash_grid(Flash::Group4, 0, 16, 2, 128), None);
         b.clear();
         b.push(&vec![1; 64], 256, 0..20, true).unwrap();
         b.push(&[1], 1024, 300..365, true).unwrap();
         let count = tiles(b.rows.as_chunks::<2>().0, &mut work);
-        assert!(!flash(on, shape, &b, count));
+        assert_eq!(flash(on, shape, &b, count), None);
+        assert_eq!(flash(g4, shape, &b, count), None);
         assert!(contiguous(&[[0, 10], [0, 11], [0, 12]]));
         assert!(!contiguous(&[[0, 10], [0, 12]]));
         assert!(!contiguous(&[[0, 10], [1, 11]]));
