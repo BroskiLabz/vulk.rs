@@ -166,6 +166,26 @@ pub(super) fn flash_grid(
     }
 }
 
+pub(super) fn parts4_grid(
+    heads: u32,
+    groups: u32,
+    dim: u32,
+    parts: u32,
+) -> Option<(u32, u32, u32)> {
+    if dim != 128
+        || parts != 8
+        || heads == 0
+        || groups == 0
+        || heads > 65535
+        || !heads.is_multiple_of(groups)
+        || !heads.is_multiple_of(2)
+        || !(heads / groups).is_multiple_of(2)
+    {
+        return None;
+    }
+    Some((heads / 2, parts, 512))
+}
+
 pub(super) fn contiguous(rows: &[[u32; 2]]) -> bool {
     let Some(&[table, start]) = rows.first() else {
         return false;
@@ -383,6 +403,16 @@ mod tests {
         assert_eq!(flash_grid(Flash::Single, 128, 16, 0, 128), None);
         assert_eq!(flash_grid(Flash::Single, 128, 16, 2, 64), None);
         assert_eq!(flash_grid(Flash::Group4, 0, 16, 2, 128), None);
+        assert_eq!(parts4_grid(16, 2, 128, 8), Some((8, 8, 512)));
+        assert_eq!(parts4_grid(0, 2, 128, 8), None);
+        assert_eq!(parts4_grid(14, 2, 128, 8), None);
+        assert_eq!(parts4_grid(15, 3, 128, 8), None);
+        assert_eq!(parts4_grid(6, 6, 128, 8), None);
+        assert_eq!(parts4_grid(16, 3, 128, 8), None);
+        assert_eq!(parts4_grid(65536, 2, 128, 8), None);
+        assert_eq!(parts4_grid(16, 0, 128, 8), None);
+        assert_eq!(parts4_grid(16, 2, 64, 8), None);
+        assert_eq!(parts4_grid(16, 2, 128, 4), None);
         b.clear();
         b.push(&vec![1; 64], 256, 0..20, true).unwrap();
         b.push(&[1], 1024, 300..365, true).unwrap();

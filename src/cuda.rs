@@ -291,6 +291,11 @@ impl Cuda {
     }
 
     #[cfg(test)]
+    pub(crate) fn decode_enabled(&self) -> bool {
+        self.experiment.decode
+    }
+
+    #[cfg(test)]
     pub(crate) fn flash_mode(&self) -> Option<attention::Flash> {
         self.experiment.flash_mode()
     }

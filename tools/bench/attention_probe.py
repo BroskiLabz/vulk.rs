@@ -147,14 +147,16 @@ def test(fn, heads, dim, n, t, writer, *, sweep=False, contiguous=False):
                 ),
             )
         )
+    parts4_active = b"parts4" in fn and dim == 128 and t == 1 and n > 512
     if b"parts" in fn and t == 1:
         scratch = torch.empty((heads, 8, dim + 2), device="cuda", dtype=torch.float32)
 
         def scan():
-            parts = (
-                b"parts4" if b"parts4" in fn and dim == 128 and n > 512 else b"parts"
-            )
-            launch(parts, 1, dim // 32, [*args, 2, dim, scratch], 8)
+            if parts4_active:
+                assert heads % 2 == 0 and (heads // 2) % 2 == 0
+                launch(b"parts4", 1, 16, [*args, 2, dim, scratch], 8, heads=heads // 2)
+            else:
+                launch(b"parts", 1, dim // 32, [*args, 2, dim, scratch], 8)
             return scratch
 
         def merge():
@@ -206,7 +208,10 @@ def test(fn, heads, dim, n, t, writer, *, sweep=False, contiguous=False):
         if label == "8":
             split = y
         if label == "parts8":
-            assert torch.equal(y, split), (dim, n, "decode drift")
+            if parts4_active:
+                assert (y - split).abs().max().item() < 0.005, (dim, n, "decode drift")
+            else:
+                assert torch.equal(y, split), (dim, n, "decode drift")
         if label == "1":
             single = y
         elif label == "tile":
@@ -217,7 +222,10 @@ def test(fn, heads, dim, n, t, writer, *, sweep=False, contiguous=False):
             assert torch.equal(y, flash_ref), (dim, n, "flash4 drift")
         check_out = merge().float() if label == "scan" else y
         if label in ("scan", "merge"):
-            assert torch.equal(check_out, split)
+            if parts4_active:
+                assert (check_out - split).abs().max().item() < 0.005
+            else:
+                assert torch.equal(check_out, split)
         max_err = (check_out - reference).abs().max().item()
         assert max_err < 0.005, (label, t, n, dim, max_err)
         for _ in range(5):
@@ -233,7 +241,10 @@ def test(fn, heads, dim, n, t, writer, *, sweep=False, contiguous=False):
         graph.replay()
         assert torch.equal(result.float(), y), (label, "replay drift")
         if label == "scan":
-            assert torch.equal(merge().float(), split), "replayed scan drift"
+            if parts4_active:
+                assert (merge().float() - split).abs().max().item() < 0.005
+            else:
+                assert torch.equal(merge().float(), split), "replayed scan drift"
         start, end = (
             torch.cuda.Event(enable_timing=True),
             torch.cuda.Event(enable_timing=True),

@@ -197,7 +197,7 @@ extern "C" __global__ void paged_gqa_int8_prefill(const half *q, const signed ch
 
 // Each block owns exactly the positions of one original decode warp.
 // Keep the order of all eight reductions, even at partition boundaries.
-template <unsigned D, bool Wide = false>
+template <unsigned D>
 __device__ void ordered_parts(const half *q, const half *k, const half *v,
         const unsigned *pages, unsigned end, unsigned groups, float inv_scale, float *tmp) {
     constexpr unsigned W = D/32, T = 16;
@@ -213,7 +213,6 @@ __device__ void ordered_parts(const half *q, const half *k, const half *v,
     unsigned bank = 0;
     for (unsigned base = part; base <= end; base += 8*T) {
         half values[T], keys[T/W][W];
-#ifndef VULK_DECODE
         #pragma unroll
         for (unsigned i = 0; i < T; ++i) {
             const unsigned pos = min(base + 8*i, end);
@@ -227,42 +226,6 @@ __device__ void ordered_parts(const half *q, const half *k, const half *v,
             #pragma unroll
             for (unsigned j = 0; j < W; ++j) keys[i][j] = k[at + lane + 32*j];
         }
-#else
-        // A round begins at slot 0..7. Consecutive samples eight apart
-        // share one page, including a tail clamped to the last valid key.
-        unsigned slots[T/2];
-        // Each full round visits eight pages. Single-row uploads start at
-        // offset zero. Keep the scalar path for tails and unaligned tables.
-        const bool full = Wide && end - base >= 8*(T-1);
-        const unsigned *page = pages + base/16;
-        if (full && (reinterpret_cast<size_t>(page) & 15) == 0) {
-            #pragma unroll
-            for (unsigned i = 0; i < T/2; i += 4) {
-                const uint4 ids = *reinterpret_cast<const uint4 *>(page+i);
-                slots[i] = ids.x * 16;
-                slots[i+1] = ids.y * 16;
-                slots[i+2] = ids.z * 16;
-                slots[i+3] = ids.w * 16;
-            }
-        } else {
-            #pragma unroll
-            for (unsigned i = 0; i < T/2; ++i)
-                slots[i] = pages[min(base/16 + i, end/16)] * 16;
-        }
-        #pragma unroll
-        for (unsigned i = 0; i < T; ++i) {
-            const unsigned pos = full ? base + 8*i : min(base + 8*i, end);
-            const unsigned at = ((slots[i/2] + pos%16)*groups + group)*D;
-            values[i] = v[at + tid];
-        }
-        #pragma unroll
-        for (unsigned i = 0; i < T/W; ++i) {
-            const unsigned pos = full ? base + 8*(warp + W*i) : min(base + 8*(warp + W*i), end);
-            const unsigned at = ((slots[(warp + W*i)/2] + pos%16)*groups + group)*D;
-            #pragma unroll
-            for (unsigned j = 0; j < W; ++j) keys[i][j] = k[at + lane + 32*j];
-        }
-#endif
         #pragma unroll
         for (unsigned i = 0; i < T/W; ++i) {
             const float dot = attention_dot<W>(query, keys[i]);
@@ -271,33 +234,19 @@ __device__ void ordered_parts(const half *q, const half *k, const half *v,
         __syncthreads();
         const float score = lane < T && base + lane*8 <= end
             ? scores[bank][lane%T] : -CUDART_INF_F;
-#ifdef VULK_DECODE
-        // A masked tail contributes zero. Match the explicit rounding in prefill.
-        if (__all_sync(0xffffffff, score <= maximum)) {
-            const float b = expf(score - maximum);
-            #pragma unroll
-            for (unsigned j = 0; j < T; ++j) {
-                const float weight = __shfl_sync(0xffffffff, b, j);
-                acc += __fmul_rn(weight, __half2float(values[j]));
-                sum += weight;
-            }
-        } else
-#endif
-        {
-            float next = fmaxf(maximum, score);
-            #pragma unroll
-            for (unsigned d = 1; d < T; d *= 2)
-                next = fmaxf(next, __shfl_up_sync(0xffffffff, next, d));
-            const float prev = __shfl_up_sync(0xffffffff, next, 1);
-            const float a = expf((lane ? prev : maximum) - next), b = expf(score - next);
-            maximum = __shfl_sync(0xffffffff, next, T-1);
-            #pragma unroll
-            for (unsigned j = 0; j < T; ++j) {
-                const float scale = __shfl_sync(0xffffffff, a, j);
-                const float weight = __shfl_sync(0xffffffff, b, j);
-                acc = acc * scale + weight * __half2float(values[j]);
-                sum = sum * scale + weight;
-            }
+        float next = fmaxf(maximum, score);
+        #pragma unroll
+        for (unsigned d = 1; d < T; d *= 2)
+            next = fmaxf(next, __shfl_up_sync(0xffffffff, next, d));
+        const float prev = __shfl_up_sync(0xffffffff, next, 1);
+        const float a = expf((lane ? prev : maximum) - next), b = expf(score - next);
+        maximum = __shfl_sync(0xffffffff, next, T-1);
+        #pragma unroll
+        for (unsigned j = 0; j < T; ++j) {
+            const float scale = __shfl_sync(0xffffffff, a, j);
+            const float weight = __shfl_sync(0xffffffff, b, j);
+            acc = acc * scale + weight * __half2float(values[j]);
+            sum = sum * scale + weight;
         }
         bank ^= 1;
     }
@@ -318,9 +267,137 @@ extern "C" __global__ void paged_gqa_parts(const half *q, const half *k, const h
     else ordered_parts<128>(q,k,v,pages,end,kv_heads,scale,tmp);
 }
 
-extern "C" __global__ void paged_gqa_parts4(const half *q, const half *k, const half *v,
+// Two grouped query heads share each coalesced 128-dim K/V row read (uint2 = 4 halfs/lane).
+// Sixteen warps (one per slot in a 16-token page) scan balanced contiguous-page slices across
+// the 8 partitions with 2-page unrolling and zero barriers inside the loop, staying at 64 regs
+// (2 blocks/SM on SM75) and writing the existing tmp[1, heads, 8, 130] layout for paged_gqa_merge.
+// Host checks enforce single-row, dim == 128, parts == 8, heads % 2 == 0 and (heads/kv_heads) % 2 == 0.
+extern "C" __global__ void __launch_bounds__(512, 2) paged_gqa_parts4(
+        const half *q, const half *k, const half *v,
         const unsigned *tables, const unsigned *rows, unsigned kv_heads, unsigned dim, float *tmp) {
-    ordered_parts<128, true>(q,k,v,tables+rows[0],rows[1],kv_heads,rsqrtf(float(dim)),tmp);
+    if (dim != 128u) return;
+    constexpr unsigned G = 2u;
+    constexpr unsigned WARPS = 16u;
+    constexpr unsigned D = 128u;
+    const unsigned *pages = tables + rows[0];
+    const unsigned end = rows[1];
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned total_q = gridDim.y * G;
+    const unsigned head0 = blockIdx.y * G;
+    const unsigned group = head0 / (total_q / kv_heads);
+    const unsigned part = blockIdx.z;
+    const float q_mul = rsqrtf(128.f);
+
+    float query[G][4], acc[G][4] = {}, m[G], l[G] = {};
+    #pragma unroll
+    for (unsigned h = 0; h < G; ++h) {
+        m[h] = -CUDART_INF_F;
+        const unsigned index = (blockIdx.x * total_q + head0 + h) * D + lane * 4u;
+        const uint2 qv = *reinterpret_cast<const uint2 *>(q + index);
+        const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&qv.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&qv.y));
+        query[h][0] = f0.x * q_mul;
+        query[h][1] = f0.y * q_mul;
+        query[h][2] = f1.x * q_mul;
+        query[h][3] = f1.y * q_mul;
+    }
+
+    auto update = [&](uint2 kv, uint2 vv) {
+        const float2 kf0 = __half22float2(*reinterpret_cast<const half2 *>(&kv.x));
+        const float2 kf1 = __half22float2(*reinterpret_cast<const half2 *>(&kv.y));
+        const float2 vf0 = __half22float2(*reinterpret_cast<const half2 *>(&vv.x));
+        const float2 vf1 = __half22float2(*reinterpret_cast<const half2 *>(&vv.y));
+        #pragma unroll
+        for (unsigned h = 0; h < G; ++h) {
+            float dot = (query[h][0] * kf0.x + query[h][1] * kf0.y)
+                      + (query[h][2] * kf1.x + query[h][3] * kf1.y);
+            #pragma unroll
+            for (unsigned d = 16; d; d >>= 1)
+                dot += __shfl_xor_sync(0xffffffff, dot, d);
+            const float nm = fmaxf(m[h], dot);
+            const float sc = (m[h] == nm) ? 1.f : ((m[h] == -CUDART_INF_F) ? 0.f : expf(m[h] - nm));
+            const float wt = expf(dot - nm);
+            m[h] = nm;
+            l[h] = l[h] * sc + wt;
+            acc[h][0] = acc[h][0] * sc + wt * vf0.x;
+            acc[h][1] = acc[h][1] * sc + wt * vf0.y;
+            acc[h][2] = acc[h][2] * sc + wt * vf1.x;
+            acc[h][3] = acc[h][3] * sc + wt * vf1.y;
+        }
+    };
+
+    const unsigned num_pages = (end >> 4) + 1u;
+    const unsigned base_per = num_pages >> 3;
+    const unsigned rem = num_pages & 7u;
+    const unsigned p_start = part * base_per + min(part, rem);
+    const unsigned p_end = p_start + base_per + (part < rem ? 1u : 0u);
+
+    unsigned pg = p_start;
+    for (; pg + 1u < p_end; pg += 2u) {
+        const unsigned a0 = ((pages[pg] * 16u + warp) * kv_heads + group) * D + lane * 4u;
+        const unsigned a1 = ((pages[pg + 1u] * 16u + warp) * kv_heads + group) * D + lane * 4u;
+        const uint2 k0 = *reinterpret_cast<const uint2 *>(k + a0);
+        const uint2 v0 = *reinterpret_cast<const uint2 *>(v + a0);
+        // Never read masked tail rows on the final partial page.
+        const bool ok1 = (pg + 2u < num_pages) || (warp <= (end & 15u));
+        uint2 k1 = {}, v1 = {};
+        if (ok1) {
+            k1 = *reinterpret_cast<const uint2 *>(k + a1);
+            v1 = *reinterpret_cast<const uint2 *>(v + a1);
+        }
+        update(k0, v0);
+        if (ok1) update(k1, v1);
+    }
+    if (pg < p_end) {
+        const unsigned pg_end = (pg + 1u < num_pages) ? 15u : (end & 15u);
+        if (warp <= pg_end) {
+            const unsigned a0 = ((pages[pg] * 16u + warp) * kv_heads + group) * D + lane * 4u;
+            update(*reinterpret_cast<const uint2 *>(k + a0), *reinterpret_cast<const uint2 *>(v + a0));
+        }
+    }
+
+    __shared__ float sm_max[WARPS];
+    __shared__ float sm_sum[WARPS];
+    __shared__ float sm_acc[WARPS][D];
+    #pragma unroll
+    for (unsigned h = 0; h < G; ++h) {
+        if (lane == 0) {
+            sm_max[warp] = m[h];
+            sm_sum[warp] = l[h];
+        }
+        sm_acc[warp][lane * 4u + 0] = acc[h][0];
+        sm_acc[warp][lane * 4u + 1] = acc[h][1];
+        sm_acc[warp][lane * 4u + 2] = acc[h][2];
+        sm_acc[warp][lane * 4u + 3] = acc[h][3];
+        __syncthreads();
+        if (warp == 0) {
+            float mall = sm_max[0];
+            #pragma unroll
+            for (unsigned w = 1; w < WARPS; ++w) mall = fmaxf(mall, sm_max[w]);
+            float lall = 0.f, o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
+            #pragma unroll
+            for (unsigned w = 0; w < WARPS; ++w) {
+                const float mw = sm_max[w];
+                const float sw = (mw == -CUDART_INF_F) ? 0.f : expf(mw - mall);
+                lall += sm_sum[w] * sw;
+                o0 += sm_acc[w][lane * 4u + 0] * sw;
+                o1 += sm_acc[w][lane * 4u + 1] * sw;
+                o2 += sm_acc[w][lane * 4u + 2] * sw;
+                o3 += sm_acc[w][lane * 4u + 3] * sw;
+            }
+            float *record = tmp + ((blockIdx.x * total_q + head0 + h) * 8u + part) * (D + 2u);
+            record[lane * 4u + 0] = o0;
+            record[lane * 4u + 1] = o1;
+            record[lane * 4u + 2] = o2;
+            record[lane * 4u + 3] = o3;
+            if (lane == 0) {
+                record[D] = mall;
+                record[D + 1] = lall;
+            }
+        }
+        if (h + 1 < G) __syncthreads();
+    }
 }
 
 extern "C" __global__ void paged_gqa_merge(const float *tmp, unsigned parts, unsigned dim, half *out) {
