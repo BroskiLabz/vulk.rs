@@ -21,6 +21,101 @@ __device__ __forceinline__ float dot_tree(const float *query, const half *key) {
     }
 }
 
+template <unsigned D>
+__device__ __forceinline__ void prefill_load_page(
+        half (*keys)[D + 2], half (*values)[D],
+        const half *k, const half *v, unsigned page, unsigned max_r,
+        unsigned groups, unsigned group) {
+    // Clamp reads from a partial page. Stale NaNs must never enter a masked update.
+    #pragma unroll
+    for (unsigned i = 0; i < 16 * D; i += 256 * 2) {
+        const unsigned at = i + threadIdx.x * 2, r = at / D, col = at % D;
+        const unsigned slot = page + min(r, max_r);
+        const unsigned src = (slot * groups + group) * D + col;
+        *reinterpret_cast<unsigned *>(&keys[r][col]) = *reinterpret_cast<const unsigned *>(k + src);
+        *reinterpret_cast<unsigned *>(&values[r][col]) = *reinterpret_cast<const unsigned *>(v + src);
+    }
+}
+
+#ifdef VULK_PREFILL
+template <unsigned D>
+__device__ __forceinline__ void prefill_load_regs(
+        unsigned *kreg, unsigned *vreg,
+        const half *k, const half *v, unsigned page, unsigned max_r,
+        unsigned groups, unsigned group) {
+    constexpr unsigned STEPS = (16 * D) / (256 * 2);
+    #pragma unroll
+    for (unsigned s = 0; s < STEPS; ++s) {
+        const unsigned at = s * 512 + threadIdx.x * 2, r = at / D, col = at % D;
+        const unsigned slot = page + min(r, max_r);
+        const unsigned src = (slot * groups + group) * D + col;
+        kreg[s] = *reinterpret_cast<const unsigned *>(k + src);
+        vreg[s] = *reinterpret_cast<const unsigned *>(v + src);
+    }
+}
+
+template <unsigned D>
+__device__ __forceinline__ void prefill_store_regs(
+        half (*keys)[D + 2], half (*values)[D],
+        const unsigned *kreg, const unsigned *vreg) {
+    constexpr unsigned STEPS = (16 * D) / (256 * 2);
+    #pragma unroll
+    for (unsigned s = 0; s < STEPS; ++s) {
+        const unsigned at = s * 512 + threadIdx.x * 2, r = at / D, col = at % D;
+        *reinterpret_cast<unsigned *>(&keys[r][col]) = kreg[s];
+        *reinterpret_cast<unsigned *>(&values[r][col]) = vreg[s];
+    }
+}
+#endif
+
+template <unsigned D, bool Wide>
+__device__ __forceinline__ void prefill_update_page(
+        const float *query, const half (*keys)[D + 2], const half (*values)[D],
+        unsigned base, unsigned end, unsigned lane, float inv_scale,
+        float *acc, float &maximum, float &sum) {
+    const unsigned col = lane % 16;
+    float dot = dot_tree<D>(query, &keys[col][lane / 16]);
+    dot += __shfl_xor_sync(0xffffffff, dot, 16);
+    const float score = base + col <= end ? dot * inv_scale : -CUDART_INF_F;
+#ifdef VULK_PREFILL
+    // On a complete page below the running maximum every scale is one.
+    // Keep the reference product rounding even when the multiply by one
+    // disappears. A contracted FMA here changes some FP16 results.
+    if (base + 15 <= end && __all_sync(0xffffffff, score <= maximum)) {
+        const float b = expf(score - maximum);
+        #pragma unroll
+        for (unsigned j = 0; j < 16; ++j) {
+            const float weight = __shfl_sync(0xffffffff, b, j);
+            #pragma unroll
+            for (unsigned i = 0; i < D / 32; ++i)
+                acc[i] += __fmul_rn(weight, __half2float(values[j][value_channel<Wide>(lane, i)]));
+            sum += weight;
+        }
+    } else
+#endif
+    {
+        // Compute rescaling factors together and accumulate in causal order.
+        float next = fmaxf(maximum, score);
+        #pragma unroll
+        for (unsigned d = 1; d < 16; d *= 2)
+            next = fmaxf(next, __shfl_up_sync(0xffffffff, next, d, 16));
+        const float prev = __shfl_up_sync(0xffffffff, next, 1, 16);
+        const float a = expf((col ? prev : maximum) - next);
+        const float b = expf(score - next);
+        maximum = __shfl_sync(0xffffffff, next, 15);
+        #pragma unroll
+        for (unsigned j = 0; j < 16; ++j) {
+            if (base + j > end) break;
+            const float scale = __shfl_sync(0xffffffff, a, j);
+            const float weight = __shfl_sync(0xffffffff, b, j);
+            #pragma unroll
+            for (unsigned i = 0; i < D / 32; ++i)
+                acc[i] = acc[i] * scale + weight * __half2float(values[j][value_channel<Wide>(lane, i)]);
+            sum = sum * scale + weight;
+        }
+    }
+}
+
 // Eight query warps share a physical page. Lanes 0..15 and 16..31 each
 // compute half a score for one key. They then own channels of the output.
 template <unsigned D, bool Wide = false>
@@ -36,63 +131,40 @@ __device__ void prefill_tile(const half *q, const half *k, const half *v,
     #pragma unroll
     for (unsigned i = 0; i < D/2; ++i)
         query[i] = __half2float(q[index + 2*i + lane/16]);
-    __shared__ __align__(4) half keys[16][D+2], values[16][D];
     float maximum = -CUDART_INF_F, sum = 0.f;
-    for (unsigned base = 0; base <= last; base += 16) {
-        const unsigned page = pages[base/16]*16;
-        // Clamp reads from a partial page. Stale NaNs must never enter a masked update.
-        #pragma unroll
-        for (unsigned i = 0; i < 16*D; i += 256*2) {
-            const unsigned at = i + threadIdx.x*2, r = at/D;
-            const unsigned slot = page + min(r, last-base);
-            const unsigned src = (slot*groups + group)*D + at%D;
-            *reinterpret_cast<unsigned *>(&keys[r][at%D]) = *reinterpret_cast<const unsigned *>(k+src);
-            *reinterpret_cast<unsigned *>(&values[r][at%D]) = *reinterpret_cast<const unsigned *>(v+src);
-        }
-        __syncthreads();
-        const unsigned col = lane%16;
-        float dot = dot_tree<D>(query, &keys[col][lane/16]);
-        dot += __shfl_xor_sync(0xffffffff, dot, 16);
-        const float score = base + col <= end ? dot * inv_scale : -CUDART_INF_F;
 #ifdef VULK_PREFILL
-        // On a complete page below the running maximum every scale is one.
-        // Keep the reference product rounding even when the multiply by one
-        // disappears. A contracted FMA here changes some FP16 results.
-        if (base + 15 <= end && __all_sync(0xffffffff, score <= maximum)) {
-            const float b = expf(score - maximum);
-            #pragma unroll
-            for (unsigned j = 0; j < 16; ++j) {
-                const float weight = __shfl_sync(0xffffffff, b, j);
-                #pragma unroll
-                for (unsigned i = 0; i < D/32; ++i)
-                    acc[i] += __fmul_rn(weight, __half2float(values[j][value_channel<Wide>(lane, i)]));
-                sum += weight;
-            }
-        } else
-#endif
-        {
-            // Compute rescaling factors together and accumulate in causal order.
-            float next = fmaxf(maximum, score);
-            #pragma unroll
-            for (unsigned d = 1; d < 16; d *= 2)
-                next = fmaxf(next, __shfl_up_sync(0xffffffff, next, d, 16));
-            const float prev = __shfl_up_sync(0xffffffff, next, 1, 16);
-            const float a = expf((col ? prev : maximum) - next);
-            const float b = expf(score - next);
-            maximum = __shfl_sync(0xffffffff, next, 15);
-            #pragma unroll
-            for (unsigned j = 0; j < 16; ++j) {
-                if (base + j > end) break;
-                const float scale = __shfl_sync(0xffffffff, a, j);
-                const float weight = __shfl_sync(0xffffffff, b, j);
-                #pragma unroll
-                for (unsigned i = 0; i < D/32; ++i)
-                    acc[i] = acc[i] * scale + weight * __half2float(values[j][value_channel<Wide>(lane, i)]);
-                sum = sum * scale + weight;
-            }
+    // Double-buffer shared pages to cut block syncs from 2/page to 1/page and
+    // overlap next-page global loads with compute. Iteration m reads only bank
+    // `buf = m & 1` and writes page m+1 into `buf ^ 1`; the single barrier at
+    // the end of iteration m completes both before bank `buf ^ 1` is read or
+    // bank `buf` is reused by iteration m+1.
+    constexpr unsigned STEPS = (16 * D) / (256 * 2);
+    __shared__ __align__(4) half keys[2][16][D+2], values[2][16][D];
+    unsigned buf = 0;
+    prefill_load_page<D>(keys[0], values[0], k, v, pages[0]*16, last, groups, group);
+    __syncthreads();
+    for (unsigned base = 0; base <= last; base += 16) {
+        const unsigned next_base = base + 16;
+        unsigned kreg[STEPS], vreg[STEPS];
+        if (next_base <= last) {
+            prefill_load_regs<D>(kreg, vreg, k, v, pages[next_base/16]*16, last-next_base, groups, group);
         }
+        prefill_update_page<D, Wide>(query, keys[buf], values[buf], base, end, lane, inv_scale, acc, maximum, sum);
+        if (next_base <= last) {
+            prefill_store_regs<D>(keys[buf ^ 1], values[buf ^ 1], kreg, vreg);
+            __syncthreads();
+        }
+        buf ^= 1;
+    }
+#else
+    __shared__ __align__(4) half keys[16][D+2], values[16][D];
+    for (unsigned base = 0; base <= last; base += 16) {
+        prefill_load_page<D>(keys, values, k, v, pages[base/16]*16, last-base, groups, group);
+        __syncthreads();
+        prefill_update_page<D, Wide>(query, keys, values, base, end, lane, inv_scale, acc, maximum, sum);
         __syncthreads();
     }
+#endif
     if (warp < count)
         for (unsigned i = 0; i < D/32; ++i)
             out[index + value_channel<Wide>(lane, i)] = __float2half_rn(acc[i] / sum);
