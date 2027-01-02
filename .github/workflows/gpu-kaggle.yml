@@ -1,0 +1,199 @@
+name: Kaggle T4 validation
+
+# Intentionally manual-only until Kaggle environments and KAGGLE_API_TOKEN are
+# configured and two live runs pass. See docs/gpu-ci.md to enable weekly runs.
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Validation profile to run on Kaggle T4
+        type: choice
+        required: true
+        default: smoke
+        options:
+          - smoke
+          - correctness
+          - dual
+          - perf
+          - quant-kv
+          - sanitize
+          - collect
+      candidate_sha:
+        description: 40-char commit SHA in this repository (defaults to HEAD)
+        type: string
+        required: false
+        default: ""
+      baseline_sha:
+        description: 40-char baseline SHA (required for perf)
+        type: string
+        required: false
+        default: ""
+      pairs:
+        description: Even pair count for perf (4..12)
+        type: number
+        required: false
+        default: 6
+      cooldown_seconds:
+        description: Idle cooldown seconds between paired runs (0..120)
+        type: number
+        required: false
+        default: 10
+      allow_identical:
+        description: Allow baseline_sha == candidate_sha for A/A calibration
+        type: boolean
+        required: false
+        default: false
+      kernel_version:
+        description: Optional Kaggle kernel version for profile=collect
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kaggle-t4
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      profile: ${{ steps.check.outputs.profile }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Validate dispatch parameters and commit SHAs
+        id: check
+        env:
+          INPUT_PROFILE: ${{ inputs.profile }}
+          INPUT_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          INPUT_BASELINE_SHA: ${{ inputs.baseline_sha }}
+          INPUT_PAIRS: ${{ inputs.pairs }}
+          INPUT_COOLDOWN: ${{ inputs.cooldown_seconds }}
+          INPUT_ALLOW_IDENTICAL: ${{ inputs.allow_identical }}
+          INPUT_KERNEL_VERSION: ${{ inputs.kernel_version }}
+          DEFAULT_SHA: ${{ github.sha }}
+          KAGGLE_KERNEL_SLUG: ${{ vars.KAGGLE_KERNEL_SLUG }}
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$KAGGLE_KERNEL_SLUG" ]]; then
+            echo "::error::Repository variable KAGGLE_KERNEL_SLUG is not set. See docs/gpu-ci.md."
+            exit 1
+          fi
+          candidate="$INPUT_CANDIDATE_SHA"
+          if [[ "$INPUT_PROFILE" != "collect" && -z "$candidate" ]]; then
+            candidate="$DEFAULT_SHA"
+          fi
+          args=(
+            validate
+            --profile "$INPUT_PROFILE"
+            --candidate-sha "$candidate"
+            --baseline-sha "$INPUT_BASELINE_SHA"
+            --kernel-slug "$KAGGLE_KERNEL_SLUG"
+            --pairs "$INPUT_PAIRS"
+            --cooldown-seconds "$INPUT_COOLDOWN"
+            --repository "$REPO"
+            --verify-github
+            --output "$RUNNER_TEMP/config.json"
+          )
+          if [[ "$INPUT_ALLOW_IDENTICAL" == "true" ]]; then
+            args+=(--allow-identical)
+          fi
+          if [[ -n "$INPUT_KERNEL_VERSION" ]]; then
+            args+=(--kernel-version "$INPUT_KERNEL_VERSION")
+          fi
+          python3 tools/ci/kaggle_dispatch.py "${args[@]}"
+          echo "profile=$INPUT_PROFILE" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kaggle-config
+          path: ${{ runner.temp }}/config.json
+          if-no-files-found: error
+          retention-days: 7
+
+  dispatch-kaggle:
+    needs: validate
+    runs-on: ubuntu-24.04
+    environment: kaggle-t4-manual
+    timeout-minutes: 105
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kaggle-config
+          path: ${{ runner.temp }}/config
+      - name: Install isolated Kaggle CLI
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/kaggle-venv"
+          "$RUNNER_TEMP/kaggle-venv/bin/python" -m pip install --quiet --only-binary=:all: kaggle==2.2.6
+          echo "$RUNNER_TEMP/kaggle-venv/bin" >> "$GITHUB_PATH"
+      - name: Push, poll, and collect Kaggle output
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${KAGGLE_API_TOKEN:-}" ]]; then
+            echo "::error::Secret KAGGLE_API_TOKEN is not configured in environment kaggle-t4-manual. See docs/gpu-ci.md."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/kaggle-out"
+          python3 tools/ci/kaggle_dispatch.py execute \
+            --config "$RUNNER_TEMP/config/config.json" \
+            --output "$RUNNER_TEMP/kaggle-out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kaggle-raw-output
+          path: ${{ runner.temp }}/kaggle-out
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 14
+
+  verify-and-report:
+    needs: [validate, dispatch-kaggle]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kaggle-config
+          path: ${{ runner.temp }}/config
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kaggle-raw-output
+          path: ${{ runner.temp }}/kaggle-out
+      - name: Verify checksums, schema, hardware identity, and verdicts
+        run: |
+          set -euo pipefail
+          python3 tools/ci/kaggle_dispatch.py verify \
+            --config "$RUNNER_TEMP/config/config.json" \
+            --input "$RUNNER_TEMP/kaggle-out" \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --report "$RUNNER_TEMP/verified-report.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: kaggle-verified-report
+          path: ${{ runner.temp }}/verified-report.json
+          if-no-files-found: warn
+          retention-days: 30

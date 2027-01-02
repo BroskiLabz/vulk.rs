@@ -85,9 +85,9 @@ jobs:
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
           grep -Ev '^(--|torch==|nvidia-)' tools/reference/requirements.txt > "$RUNNER_TEMP/reference.txt"
           python -m pip install -r "$RUNNER_TEMP/reference.txt" pytest ruff
-      - run: ruff check tools/reference tools/bench && ruff format --check tools/reference tools/bench
+      - run: ruff check tools/reference tools/bench tools/ci && ruff format --check tools/reference tools/bench tools/ci
       - run: shellcheck tools/reference/*.sh
-      - run: python -m pytest -q tools/reference tools/bench
+      - run: python -m pytest -q tools/reference tools/bench tools/ci
         env:
           OMP_NUM_THREADS: 2
       - run: python -m pip check

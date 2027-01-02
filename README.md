@@ -700,6 +700,11 @@ it and `cargo deny --locked list` to inspect licenses. The Python audit checks
 the installed CPU environment and direct CUDA pins against PyPI advisories.
 Check the run summary and logs for affected versions or scanner failures.
 
+The manual [Kaggle T4 workflow](.github/workflows/gpu-kaggle.yml) and
+[runbook](docs/gpu-ci.md) cover real single- and dual-T4 GPU validation and
+counterbalanced paired performance checks. It stays manual-only until Kaggle
+credentials and environments are configured.
+
 ## Reproduce the checks on a T4
 
 Use a Linux x86-64 environment with rustup, uv, an NVIDIA T4 and a driver that can load
